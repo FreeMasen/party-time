@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, bail};
 use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
-use jiff::{civil::DateTime, tz::TimeZone};
+use jiff::{SignedDuration, civil::DateTime, tz::TimeZone};
 use party::{
     admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
@@ -67,6 +67,11 @@ enum Command {
         /// Defaults to this machine's zone.
         #[arg(long, env = "PARTY_TZ")]
         timezone: Option<String>,
+        /// How long guests can still RSVP after an event ends (or, with no
+        /// end time, starts), e.g. "24h", "90m" or "0s" to close RSVPs
+        /// right away. Lets people say they went, or fix a missed answer.
+        #[arg(long, env = "PARTY_RSVP_GRACE", default_value = "24h", value_parser = parse_grace)]
+        rsvp_grace: SignedDuration,
     },
     /// Show or change the site's CSS framework. Takes effect immediately.
     #[command(subcommand)]
@@ -290,7 +295,7 @@ fn main() -> anyhow::Result<()> {
             };
             init(&cli.db, &cli.public_url, spec)
         }
-        Command::Serve { listen, admin_listen, timezone } => {
+        Command::Serve { listen, admin_listen, timezone, rsvp_grace } => {
             let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
                 Some(name) => TimeZone::get(&name)
@@ -303,6 +308,7 @@ fn main() -> anyhow::Result<()> {
                 &db,
                 &public_url,
                 tz,
+                rsvp_grace,
                 &cli.admin_token_file,
             ))
         }
@@ -311,6 +317,15 @@ fn main() -> anyhow::Result<()> {
             AdminClient::new(&cli.admin_url, &cli.admin_token_file)?,
         ),
     }
+}
+
+/// A non-negative duration like "24h" or "PT24H".
+fn parse_grace(s: &str) -> Result<SignedDuration, String> {
+    let d: SignedDuration = s.trim().parse().map_err(|e| format!("{e} (try something like 24h or 90m)"))?;
+    if d.is_negative() {
+        return Err("can't be negative".into());
+    }
+    Ok(d)
 }
 
 /// Opens the database directly (not through the server), so it must run
@@ -361,6 +376,7 @@ async fn serve(
     db: &Path,
     public_url: &str,
     tz: TimeZone,
+    rsvp_grace: SignedDuration,
     token_file: &Path,
 ) -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -386,7 +402,8 @@ async fn serve(
         "event times are in {}",
         tz.iana_name().unwrap_or("this machine's local time zone")
     );
-    let state = AppState::new(db, templates, public_url, admin_token, tz)
+    tracing::info!("RSVPs stay open for {rsvp_grace:#} after an event ends");
+    let state = AppState::new(db, templates, public_url, admin_token, tz, rsvp_grace)
         .await
         .with_context(|| format!("opening database {}", db.display()))?;
     tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);

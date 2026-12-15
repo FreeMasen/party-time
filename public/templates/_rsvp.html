@@ -1,12 +1,12 @@
-{#- The guest's RSVP for `invite`: a form while the event is still ahead,
-    their answer once it's over. Set `rsvp_from` to "event" on the event
+{#- The guest's RSVP for `invite`: a form until RSVPs close (a grace
+    period after the event), then their answer. Set `rsvp_from` to "event" on the event
     page so the form returns there. -#}
 <p class="event-counts">
     <strong>{{ invite.counts.yes }}</strong> going ·
     <strong>{{ invite.counts.maybe }}</strong> maybe ·
     <strong>{{ invite.counts.no }}</strong> can't make it
 </p>
-{% if invite.over %}
+{% if not invite.rsvp_open %}
 <p class="event-response">
     {% if invite.response == "yes" %}You went.
     {% elif invite.response == "maybe" %}You said maybe.
@@ -17,7 +17,7 @@
 <form method="post" action="/events/{{ invite.id }}/rsvp">
     <input type="hidden" name="from" value="{{ rsvp_from | default('list') }}" />
     <fieldset>
-        <legend>Will you be there?</legend>
+        <legend>{% if invite.over %}Did you make it?{% else %}Will you be there?{% endif %}</legend>
         {% for value, label in [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]] %}
         <label>
             <input type="radio" name="response" value="{{ value }}" required

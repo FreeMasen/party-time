@@ -14,7 +14,7 @@ use axum_extra::extract::{
     Form,
     cookie::{Cookie, CookieJar, SameSite},
 };
-use jiff::{Timestamp, ToSpan, ZonedDateTime, civil::DateTime, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, civil::DateTime, tz::TimeZone};
 use minijinja::value::Serde;
 use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
@@ -227,6 +227,9 @@ struct InviteView {
     over: bool,
     #[serde(skip)]
     over_at: DateTime,
+    /// The guest can still answer: not cancelled, and not over for longer
+    /// than the RSVP grace period.
+    rsvp_open: bool,
     /// "Alice and Bob", "Alice, Bob and You" and so on.
     hosts: String,
     /// The guest viewing the page hosts this event.
@@ -336,16 +339,17 @@ impl InviteView {
         viewer_name: &str,
         now: DateTime,
         changes: &[data::EventChange],
-        tz: &TimeZone,
+        state: &AppState,
     ) -> Self {
         let e = invite.event;
         let over = e.over_at() <= now;
         Self {
-            banner: Banner::for_event(&e, changes, over, tz),
+            banner: Banner::for_event(&e, changes, over, &state.tz),
+            rsvp_open: !e.cancelled && now < state.rsvps_close_at(e.over_at()),
             cancelled: e.cancelled,
             is_host: invite.is_host,
             hosts: describe_hosts(&e.hosts, viewer_name, invite.is_host),
-            over: e.over_at() <= now,
+            over,
             over_at: e.over_at(),
             starts: describe_when(e.starts_at, None),
             when: describe_when(e.starts_at, e.ends_at),
@@ -374,9 +378,9 @@ fn invite_views(
     viewer_name: &str,
     now: DateTime,
     changes: &[data::EventChange],
-    tz: &TimeZone,
+    state: &AppState,
 ) -> Vec<InviteView> {
-    invites.into_iter().map(|i| InviteView::new(i, viewer_name, now, changes, tz)).collect()
+    invites.into_iter().map(|i| InviteView::new(i, viewer_name, now, changes, state)).collect()
 }
 
 /// The banner-worthy changes for a page of invitations.
@@ -475,7 +479,7 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
     // Upcoming events go first, soonest first. Events that ended this week
     // start the "past" section, newest first, so they line up with the
     // lazily loaded older ones that follow.
-    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime(), &changes, &state.tz)
+    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime(), &changes, &state)
         .into_iter()
         .partition(|i| i.over);
     ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
@@ -755,7 +759,7 @@ async fn past_events(
         &state,
         "past_events.html",
         minijinja::context! {
-            invites => Serde(invite_views(page.invites, &guest.name, now.datetime(), &changes, &state.tz)),
+            invites => Serde(invite_views(page.invites, &guest.name, now.datetime(), &changes, &state)),
             next_offset => next_offset,
         },
     )
@@ -798,7 +802,7 @@ async fn event_page(
         "event.html",
         minijinja::context! {
             guest => Serde(&guest),
-            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state.tz)),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz)),
@@ -1197,6 +1201,19 @@ fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, 
     Ok(ValidEvent { title, starts_at, ends_at, location, description })
 }
 
+/// "a day", "36 hours", "90 minutes": a grace period in words.
+fn describe_duration(d: SignedDuration) -> String {
+    let mins = d.as_secs() / 60;
+    let plural = |n: i64, unit: &str| if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") };
+    match mins {
+        1440 => "a day".into(),
+        m if m % 1440 == 0 => plural(m / 1440, "day"),
+        m if m % 60 == 0 => plural(m / 60, "hour"),
+        m if m > 0 => plural(m, "minute"),
+        _ => plural(d.as_secs(), "second"),
+    }
+}
+
 /// Back to the event's own page, optionally at an anchor.
 fn back_to_event_page(event_id: i64, anchor: &str) -> Response {
     Redirect::to(&format!("/events/{event_id}{anchor}")).into_response()
@@ -1220,14 +1237,15 @@ async fn rsvp(
     let guest_id = guest.id;
     let now = state.now().datetime();
     let response = form.response.clone();
+    let grace = state.rsvp_grace;
     let outcome = state
-        .db(move |c| data::set_rsvp(c, event_id, guest_id, &response, now))
+        .db(move |c| data::set_rsvp(c, event_id, guest_id, &response, now, grace))
         .await?;
     Ok(match outcome {
         data::RsvpOutcome::Saved if form.from == "event" => back_to_event_page(event_id, ""),
         data::RsvpOutcome::Saved => back_to_list(event_id),
         data::RsvpOutcome::NotInvited => ErrorPage::not_found().into_response(),
-        data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id).into_response(),
+        data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id, state.rsvp_grace).into_response(),
         data::RsvpOutcome::Cancelled => ErrorPage::event_cancelled(event_id).into_response(),
     })
 }
@@ -1341,12 +1359,17 @@ impl ErrorPage {
         }
     }
 
-    fn event_over(event_id: i64) -> Self {
+    fn event_over(event_id: i64, grace: SignedDuration) -> Self {
+        let message = if grace.is_zero() {
+            "RSVPs close once an event ends.".to_string()
+        } else {
+            format!("RSVPs close {} after an event ends.", describe_duration(grace))
+        };
         Self {
             status: StatusCode::CONFLICT,
             template: "error.html",
             title: "That event is already over".into(),
-            message: "RSVPs close once an event ends.".into(),
+            message,
             back: Some((format!("/events/{event_id}"), "Back to the event".into())),
         }
     }
@@ -1482,5 +1505,28 @@ mod invite_tests {
         assert!(parse_invite_lines("Sam <sam @example.test>").is_err());
         let many: String = (0..=MAX_INVITES_AT_ONCE).map(|i| format!("g{i}@example.test\n")).collect();
         assert!(parse_invite_lines(&many).is_err());
+    }
+}
+
+#[cfg(test)]
+mod rsvp_grace_tests {
+    use super::*;
+
+    #[test]
+    fn grace_periods_read_naturally() {
+        assert_eq!(describe_duration(SignedDuration::from_hours(24)), "a day");
+        assert_eq!(describe_duration(SignedDuration::from_hours(48)), "2 days");
+        assert_eq!(describe_duration(SignedDuration::from_hours(36)), "36 hours");
+        assert_eq!(describe_duration(SignedDuration::from_hours(1)), "1 hour");
+        assert_eq!(describe_duration(SignedDuration::from_mins(90)), "90 minutes");
+    }
+
+    #[test]
+    fn rsvps_close_after_the_grace_period() {
+        let over: DateTime = "2027-07-03T23:00".parse().unwrap();
+        let close = crate::state::rsvps_close_at(over, SignedDuration::from_hours(24));
+        assert_eq!(close, "2027-07-04T23:00".parse().unwrap());
+        assert_eq!(crate::state::rsvps_close_at(over, SignedDuration::ZERO), over);
+        assert_eq!(crate::state::rsvps_close_at(DateTime::MAX, SignedDuration::from_hours(1)), DateTime::MAX);
     }
 }

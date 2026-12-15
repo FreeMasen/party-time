@@ -5,7 +5,7 @@ use std::{
 
 use deadpool_r2d2::Pool;
 use duckdb::{Config, Connection, DuckdbConnectionManager};
-use jiff::{ZonedDateTime, tz::TimeZone};
+use jiff::{SignedDuration, ZonedDateTime, civil::DateTime, tz::TimeZone};
 
 use crate::{css::CssChoice, data};
 
@@ -27,6 +27,8 @@ pub struct AppState {
     pub admin_token: Arc<str>,
     /// The zone event times are written in. Used to decide what "now" is.
     pub tz: TimeZone,
+    /// How long after an event is over guests can still RSVP.
+    pub rsvp_grace: SignedDuration,
     /// The CSS framework pages load. Changed live by `party-time css set`.
     css: Arc<RwLock<CssChoice>>,
 }
@@ -38,6 +40,7 @@ impl AppState {
         public_url: &str,
         admin_token: String,
         tz: TimeZone,
+        rsvp_grace: SignedDuration,
     ) -> anyhow::Result<Self> {
         let mgr = DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default())?;
         let mgr = DuckManager::new(mgr, deadpool_r2d2::Runtime::Tokio1);
@@ -50,6 +53,7 @@ impl AppState {
             public_url: public_url.trim_end_matches('/').into(),
             admin_token: admin_token.into(),
             tz,
+            rsvp_grace,
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
         };
         state.db(data::init).await?;
@@ -136,6 +140,11 @@ impl AppState {
         crate::clock::now().to_zoned_datetime(self.tz.clone())
     }
 
+    /// When RSVPs to an event that's over at `over_at` stop being accepted.
+    pub fn rsvps_close_at(&self, over_at: DateTime) -> DateTime {
+        rsvps_close_at(over_at, self.rsvp_grace)
+    }
+
     pub fn invite_link(&self, token: &str) -> String {
         format!("{}/i/{token}", self.public_url)
     }
@@ -163,4 +172,9 @@ pub struct Snapshot {
     /// A suggested name, e.g. `party-snapshot-20261214-203000Z.tar.xz`.
     pub file_name: String,
     pub archive: Vec<u8>,
+}
+
+/// `over_at` plus the grace period, saturating at the end of time.
+pub fn rsvps_close_at(over_at: DateTime, grace: SignedDuration) -> DateTime {
+    over_at.checked_add(grace).unwrap_or(DateTime::MAX)
 }

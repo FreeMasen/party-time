@@ -2,8 +2,8 @@
     {% from "macros.html" import invite_card, rsvp %}
     `cls` (the framework's classes by role) comes from the page context. -#}
 
-{#- An event's RSVP counts plus the guest's own RSVP: a form while the
-    event is still ahead, their answer once it's over. `from` tells the
+{#- An event's RSVP counts plus the guest's own RSVP: a form until
+    RSVPs close (a grace period after the event), then their answer. `from` tells the
     server which page to return to ("list" or "event"). -#}
 {% macro rsvp(invite, from="list") %}
 {% if not invite.cancelled %}
@@ -20,7 +20,7 @@
     {% elif invite.response == "no" %}You'd said you couldn't make it.
     {% endif %}No need to RSVP now.
 </p>
-{% elif invite.over %}
+{% elif not invite.rsvp_open %}
 <p class="event-response">
     {% if invite.response == "yes" %}You went.
     {% elif invite.response == "maybe" %}You said maybe.
@@ -31,7 +31,7 @@
 <form method="post" action="/events/{{ invite.id }}/rsvp">
     <input type="hidden" name="from" value="{{ from }}" />
     <fieldset>
-        <legend>Will you be there?</legend>
+        <legend>{% if invite.over %}Did you make it?{% else %}Will you be there?{% endif %}</legend>
         {% for value, label in [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]] %}
         {#- The <span> right after the input is what NES.css styles. -#}
         <label>

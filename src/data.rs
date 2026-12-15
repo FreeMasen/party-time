@@ -1043,15 +1043,18 @@ pub enum RsvpOutcome {
     Cancelled,
 }
 
-/// Records a guest's answer, unless the event is cancelled or already over
-/// at `now`.
+/// Records a guest's answer, unless the event is cancelled or has been
+/// over for longer than `grace` at `now`.
 pub fn set_rsvp(
     c: &mut Connection,
     event_id: i64,
     guest_id: i64,
     response: &str,
     now: DateTime,
+    grace: jiff::SignedDuration,
 ) -> anyhow::Result<RsvpOutcome> {
+    // Closed once over_at + grace <= now, i.e. over_at <= now - grace.
+    let cutoff = now.checked_sub(grace).unwrap_or(DateTime::MIN);
     let t = c.transaction()?;
     let state: Option<(bool, bool)> = t
         .query_row(
@@ -1060,7 +1063,7 @@ pub fn set_rsvp(
                  FROM invitations i JOIN events e ON e.id = i.event_id \
                  WHERE i.event_id = ? AND i.guest_id = ?"
             ),
-            params![now.to_string(), event_id, guest_id],
+            params![cutoff.to_string(), event_id, guest_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;

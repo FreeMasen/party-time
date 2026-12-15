@@ -7,8 +7,12 @@
 
 {% block head %}
 <style>
+    .not-found-help {
+        max-width: 36rem;
+        margin: 0 auto;
+    }
     #trombone {
-        font-size: 255pt;
+        font-size: min(255pt, 40vw);
         text-align: center;
         width: 100%;
         display: block;
@@ -21,6 +25,14 @@
 
 {% block content %}
 <span id="trombone">🪊</span>
+{#- The same words for every visitor and every reason, so the page never
+    hints at whether a party or link exists. -#}
+<section class="not-found-help">
+    <p>We couldn't show you this page. It may not exist, or your browser may not be signed in to see it.</p>
+    <p><strong>Looking for your parties?</strong> Open the invite link you were sent by text or email. It signs
+        you in on this device, and you'll need to open it once on each phone or computer you use.</p>
+    <p>Can't find it, or it stopped working? Ask the person who invited you to send it again.</p>
+</section>
 {% endblock %}
 
 {% block scripts %}

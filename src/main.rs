@@ -187,7 +187,11 @@ enum GuestCommand {
     },
     /// List all guests with their IDs and links.
     List,
-    /// Write guests as CSV: everyone, or one event's guest list with answers.
+    /// Write guests as CSV for a mail merge: name, email and invite link
+    /// for everyone, or one event's guest list with their answers too.
+    ///
+    /// The links are the guests' logins, so treat the file like a password
+    /// list and delete it once the emails are sent.
     Export {
         /// Only this event's guests, with their RSVPs and host flags.
         #[arg(long)]

@@ -2,6 +2,9 @@
 //! hosts' "Download guest list" button, and the parser behind
 //! `party-time guest import`.
 //!
+//! Admin exports carry each guest's `email` and invite `link`, ready for a
+//! mail merge ("Hi {{name}}, you're invited: {{link}}").
+//!
 //! Exports are re-importable: the importer reads `guest_id`, `name`,
 //! `email` and `host` by header name and ignores every other column, so a
 //! downloaded list can be fed straight back in to invite the same people to
@@ -12,27 +15,31 @@ use jiff::tz::TimeZone;
 
 use crate::data::{Guest, ImportRow, Rsvp};
 
-/// Who the export is for. Hosts get the list without email addresses,
-/// which only the admin manages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Audience {
-    Admin,
+/// Who the export is for.
+#[derive(Clone, Copy)]
+pub enum Audience<'a> {
+    /// Everything, for mail merges: emails and each guest's invite link,
+    /// built by `link`.
+    Admin { link: &'a dyn Fn(&Guest) -> String },
+    /// No emails (only the admin manages those) and no links: a link is
+    /// the guest's whole login, to every party they're invited to.
     Host,
 }
 
 /// An event's guest list: everyone invited, hosts first, with their answers.
-pub fn event_guest_list(rows: &[Rsvp], tz: &TimeZone, audience: Audience) -> String {
+pub fn event_guest_list(rows: &[Rsvp], tz: &TimeZone, audience: Audience<'_>) -> String {
     let mut header = vec!["guest_id", "name"];
-    if audience == Audience::Admin {
-        header.push("email");
+    if let Audience::Admin { .. } = audience {
+        header.extend(["email", "link"]);
     }
     header.extend(["response", "host", "responded_at"]);
     let mut w = writer();
     w.write_record(&header).expect("writing to memory");
     for r in rows {
         let mut record = vec![r.guest.id.to_string(), cell(&r.guest.name)];
-        if audience == Audience::Admin {
+        if let Audience::Admin { link } = audience {
             record.push(cell(r.guest.email.as_deref().unwrap_or("")));
+            record.push(link(&r.guest));
         }
         record.push(r.response.clone().unwrap_or_default());
         record.push(if r.is_host { "yes" } else { "" }.to_string());
@@ -60,15 +67,16 @@ pub fn file_name(event: &crate::data::Event) -> String {
     if slug.is_empty() { format!("event-{}-guests.csv", event.id) } else { format!("{slug}-guests.csv") }
 }
 
-/// Every guest (admin only).
-pub fn all_guests(rows: &[(Guest, i64)]) -> String {
+/// Every guest (admin only), with email and invite link for mail merges.
+pub fn all_guests(rows: &[(Guest, i64)], link: &dyn Fn(&Guest) -> String) -> String {
     let mut w = writer();
-    w.write_record(["guest_id", "name", "email", "invitations"]).expect("writing to memory");
+    w.write_record(["guest_id", "name", "email", "link", "invitations"]).expect("writing to memory");
     for (g, invitations) in rows {
         w.write_record([
             g.id.to_string(),
             cell(&g.name),
             cell(g.email.as_deref().unwrap_or("")),
+            link(g),
             invitations.to_string(),
         ])
         .expect("writing to memory");
@@ -182,6 +190,7 @@ mod tests {
         ];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Host);
         assert!(!csv.contains("maya@example.test"));
+        assert!(!csv.contains("/i/"), "hosts never get other guests' links");
         assert!(csv.starts_with("guest_id,name,response,host,responded_at\r\n"));
         assert!(csv.contains("'=HYPERLINK"), "formula cells are defused: {csv}");
         let back = parse_import(&csv).unwrap();
@@ -194,10 +203,17 @@ mod tests {
     }
 
     #[test]
-    fn admin_export_round_trips_emails() {
+    fn admin_export_has_mail_merge_columns_and_round_trips() {
+        let link = |g: &Guest| format!("https://party.example/i/{}", g.token);
         let rows = vec![Rsvp { guest: guest(3, "Theo", Some("theo@example.test")), response: None, is_host: false, responded_at: None }];
-        let back = parse_import(&event_guest_list(&rows, &TimeZone::UTC, Audience::Admin)).unwrap();
+        let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Admin { link: &link });
+        assert!(csv.starts_with("guest_id,name,email,link,response,host,responded_at\r\n"), "{csv}");
+        assert!(csv.contains("theo@example.test,https://party.example/i/t,"), "{csv}");
+        let back = parse_import(&csv).unwrap();
         assert_eq!(back[0].email.as_deref(), Some("theo@example.test"));
+
+        let all = all_guests(&[(guest(3, "Theo", Some("theo@example.test")), 2)], &link);
+        assert_eq!(all, "guest_id,name,email,link,invitations\r\n3,Theo,theo@example.test,https://party.example/i/t,2\r\n");
     }
 
     #[test]

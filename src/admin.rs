@@ -317,13 +317,14 @@ async fn rsvps(
     ))
 }
 
-/// Every guest as CSV.
+/// Every guest as CSV, with emails and invite links.
 async fn guests_csv(State(state): State<AppState>) -> Result<Response, ApiError> {
     let guests = state.db(data::list_guests).await?;
-    Ok(csv_download("guests.csv", crate::guest_csv::all_guests(&guests)))
+    let link = |g: &data::Guest| state.invite_link(&g.token);
+    Ok(csv_download("guests.csv", crate::guest_csv::all_guests(&guests, &link)))
 }
 
-/// An event's guest list as CSV, emails included.
+/// An event's guest list as CSV, with emails and invite links.
 async fn event_guests_csv(
     State(state): State<AppState>,
     Path(event_id): Path<i64>,
@@ -337,7 +338,8 @@ async fn event_guests_csv(
         })
         .await?;
     let (event, rows) = found.ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))?;
-    let body = crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Admin);
+    let link = |g: &data::Guest| state.invite_link(&g.token);
+    let body = crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Admin { link: &link });
     Ok(csv_download(&crate::guest_csv::file_name(&event), body))
 }
 

@@ -1,11 +1,11 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
 use deadpool_r2d2::Pool;
 use duckdb::{Config, Connection, DuckdbConnectionManager};
-use jiff::{ZonedDateTime, tz::TimeZone};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
 use crate::{css::CssChoice, data};
 
@@ -15,6 +15,10 @@ type DuckPool = deadpool_r2d2::Pool<DuckManager>;
 #[derive(Clone)]
 pub struct AppState {
     db: DuckPool,
+    db_path: PathBuf,
+    /// Every database call holds this shared; `snapshot` holds it exclusively
+    /// so no write is in flight while it checkpoints and reads the file.
+    gate: Arc<tokio::sync::RwLock<()>>,
     pub templates: Arc<minijinja::Environment<'static>>,
     /// Where guests reach the site, e.g. `https://mashton.party`. Used to
     /// build invite links.
@@ -40,6 +44,8 @@ impl AppState {
         let db = Pool::builder(mgr).build()?;
         let state = Self {
             db,
+            db_path: db_path.as_ref().to_path_buf(),
+            gate: Arc::new(tokio::sync::RwLock::new(())),
             templates: Arc::new(templates),
             public_url: public_url.trim_end_matches('/').into(),
             admin_token: admin_token.into(),
@@ -78,10 +84,51 @@ impl AppState {
         F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let _shared = self.gate.read().await;
+        self.run(f).await
+    }
+
+    /// `db` without the gate, for callers already holding it.
+    async fn run<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
         let conn = self.db.get().await?;
         conn.interact(f)
             .await
             .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
+    }
+
+    /// A consistent backup of the database file as a `.tar.xz`.
+    ///
+    /// DuckDB keeps recent writes in a separate `.wal` file until it
+    /// checkpoints, so copying the main file alone could miss them, and
+    /// copying mid-write could catch a torn state. So: wait for in-flight
+    /// database calls and hold new ones (the gate), fold the WAL into the
+    /// main file (`FORCE CHECKPOINT`), read the file, then let requests
+    /// continue while it's compressed.
+    pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+        let exclusive = self.gate.write().await;
+        self.run(|c| Ok(c.execute_batch("FORCE CHECKPOINT")?)).await?;
+        let path = self.db_path.clone();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
+        drop(exclusive);
+
+        let taken = Timestamp::now();
+        let name = self
+            .db_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "data.duckdb".into());
+        let archive = tokio::task::spawn_blocking(move || {
+            crate::snapshot::tar_xz(&name, &bytes, taken.as_second().max(0) as u64)
+        })
+        .await??;
+        Ok(Snapshot {
+            file_name: format!("party-snapshot-{}.tar.xz", taken.strftime("%Y%m%d-%H%M%SZ")),
+            archive,
+        })
     }
 
     /// The current wall-clock time in the events' zone.
@@ -103,4 +150,11 @@ impl AppState {
     pub fn secure_cookies(&self) -> bool {
         self.public_url.starts_with("https://")
     }
+}
+
+/// A `.tar.xz` holding the database file, from `AppState::snapshot`.
+pub struct Snapshot {
+    /// A suggested name, e.g. `party-snapshot-20261214-203000Z.tar.xz`.
+    pub file_name: String,
+    pub archive: Vec<u8>,
 }

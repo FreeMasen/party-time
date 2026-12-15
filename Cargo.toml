@@ -19,10 +19,12 @@ deadpool-r2d2 = "0.4.2"
 duckdb = { version = "1.20001.0", features = ["r2d2"] }
 getrandom = "0.3"
 jiff = { version = "1.1.1", features = ["serde"] }
+liblzma = { version = "0.4.9", features = ["static"] }
 minijinja = { version = "3.1.0", features = ["json", "loop_controls", "urlencode", "unicode", "serde"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = "0.4.47"
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["full"] }

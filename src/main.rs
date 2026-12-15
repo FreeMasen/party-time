@@ -99,6 +99,15 @@ enum Command {
         #[arg(long)]
         event: i64,
     },
+    /// Save a backup of the database as a .tar.xz, while the server keeps
+    /// running. Restore by stopping the server, deleting any leftover .wal
+    /// file next to the database, and extracting it in place of the
+    /// database file.
+    Snapshot {
+        /// Where to save it. Defaults to party-snapshot-<time>.tar.xz here.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
     /// Give a guest a new link. Their old link stops working.
     RotateLink {
         #[arg(long)]
@@ -459,6 +468,26 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                     println!("    {line}");
                 }
             }
+        }
+        Command::Snapshot { output } => {
+            let (suggested, archive) = client.post_download("/snapshot")?;
+            let path = output.unwrap_or_else(|| {
+                PathBuf::from(suggested.unwrap_or_else(|| "party-snapshot.tar.xz".into()))
+            });
+            // create_new: never overwrite an existing backup.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            std::io::Write::write_all(&mut file, &archive)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("Saved {} ({} KB).", path.display(), archive.len().div_ceil(1024));
+            println!(
+                "To restore: stop the server, delete the database's .wal file if there is one \
+                 (it belongs to the old database), then `tar -xJf {}` where the database lives.",
+                path.display()
+            );
         }
         Command::RotateLink { guest } => {
             let g: GuestLink = client.post_empty(&format!("/guests/{guest}/rotate-link"))?;

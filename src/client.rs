@@ -59,10 +59,33 @@ impl AdminClient {
         self.finish(resp)
     }
 
-    fn finish<T: DeserializeOwned>(
+    /// POSTs to `path` and returns the raw response body, plus the file name
+    /// from its `Content-Disposition` header if it has one.
+    pub fn post_download(&self, path: &str) -> anyhow::Result<(Option<String>, Vec<u8>)> {
+        let resp = self
+            .agent
+            .post(format!("{}{path}", self.base_url))
+            .header("Authorization", &self.auth)
+            .send_empty();
+        let mut resp = self.check(resp)?;
+        let file_name = resp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split("filename=\"").nth(1))
+            .and_then(|v| v.split('"').next())
+            .map(str::to_string);
+        // ureq caps bodies read into memory at 10 MB by default.
+        let body = resp.body_mut().with_config().limit(u64::MAX).read_to_vec()?;
+        Ok((file_name, body))
+    }
+
+    /// Turns a transport error or an error status into an `Err` carrying the
+    /// server's message.
+    fn check(
         &self,
         resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    ) -> anyhow::Result<T> {
+    ) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
         let mut resp = resp.with_context(|| {
             format!("couldn't reach the server's admin API at {} (is it running?)", self.base_url)
         })?;
@@ -75,6 +98,13 @@ impl AdminClient {
                 .unwrap_or_else(|_| status.to_string());
             bail!("{msg}");
         }
-        Ok(resp.body_mut().read_json()?)
+        Ok(resp)
+    }
+
+    fn finish<T: DeserializeOwned>(
+        &self,
+        resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> anyhow::Result<T> {
+        Ok(self.check(resp)?.body_mut().read_json()?)
     }
 }

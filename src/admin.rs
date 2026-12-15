@@ -116,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/rsvps", get(rsvps))
         .route("/events/{id}/comments", get(comments))
         .route("/css", get(get_css).post(set_css))
+        .route("/snapshot", post(snapshot))
         .route("/events/{id}/hosts", post(add_host))
         .route("/events/{id}/hosts/remove", post(remove_host))
         .route("/guests", get(list_guests).post(create_guest))
@@ -301,6 +302,23 @@ async fn comments(
             })
             .collect(),
     ))
+}
+
+/// A `.tar.xz` backup of the database, made while the server keeps running.
+async fn snapshot(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let snap = state.snapshot().await?;
+    tracing::info!("snapshot {} ({} bytes)", snap.file_name, snap.archive.len());
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/x-xz".to_string()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", snap.file_name),
+            ),
+        ],
+        snap.archive,
+    )
+        .into_response())
 }
 
 fn css_info(state: &AppState) -> CssInfo {

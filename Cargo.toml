@@ -20,6 +20,7 @@ duckdb = { version = "1.20001.0", features = ["r2d2"] }
 getrandom = "0.3"
 jiff = { version = "1.1.1", features = ["serde"] }
 minijinja = { version = "3.1.0", features = ["json", "loop_controls", "urlencode", "unicode", "serde"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

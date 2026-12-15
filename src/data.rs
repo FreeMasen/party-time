@@ -2,7 +2,7 @@
 //! `&mut Connection` so it can run inside the pool's `interact` closure.
 
 use duckdb::{Connection, OptionalExt, Row, params, types::Type};
-use jiff::civil::DateTime;
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 /// Idempotent schema setup, run at server start.
@@ -35,15 +35,62 @@ CREATE TABLE IF NOT EXISTS invitations (
     event_id     BIGINT NOT NULL,
     guest_id     BIGINT NOT NULL,
     response     VARCHAR CHECK (response IN ('yes', 'no', 'maybe')),
-    note         VARCHAR NOT NULL DEFAULT '',
     responded_at TIMESTAMPTZ,
     PRIMARY KEY (event_id, guest_id)
 );
+
+-- `created_at` is UTC. Private comments are visible only to their author
+-- and the host.
+CREATE SEQUENCE IF NOT EXISTS comments_id_seq;
+CREATE TABLE IF NOT EXISTS comments (
+    id         BIGINT PRIMARY KEY DEFAULT nextval('comments_id_seq'),
+    event_id   BIGINT NOT NULL,
+    guest_id   BIGINT NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    content    VARCHAR NOT NULL,
+    private    BOOLEAN NOT NULL DEFAULT false
+);
+CREATE INDEX IF NOT EXISTS comments_event_idx ON comments (event_id);
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
     c.execute_batch(SCHEMA)?;
+    migrate_notes_to_comments(c)?;
     Ok(())
+}
+
+/// Databases from before comments existed have `invitations.note`, which
+/// was a note to the host. Each non-empty one becomes a private comment from
+/// that guest, then the column is dropped.
+fn migrate_notes_to_comments(c: &mut Connection) -> anyhow::Result<()> {
+    let has_note: bool = c.query_row(
+        "SELECT count(*) > 0 FROM duckdb_columns() \
+         WHERE table_name = 'invitations' AND column_name = 'note'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_note {
+        return Ok(());
+    }
+    let t = c.transaction()?;
+    // epoch_us / make_timestamp turn the TIMESTAMPTZ into a UTC TIMESTAMP
+    // without depending on the session's time zone.
+    let moved = t.execute(
+        "INSERT INTO comments (event_id, guest_id, created_at, content, private) \
+         SELECT event_id, guest_id, \
+                coalesce(make_timestamp(epoch_us(responded_at)), CAST(? AS TIMESTAMP)), \
+                note, true \
+         FROM invitations WHERE trim(note) <> ''",
+        [utc_civil(Timestamp::now()).to_string()],
+    )?;
+    t.execute_batch("ALTER TABLE invitations DROP COLUMN note")?;
+    t.commit()?;
+    tracing::info!("moved {moved} RSVP notes into private comments");
+    Ok(())
+}
+
+fn utc_civil(ts: Timestamp) -> DateTime {
+    ts.to_zoned_datetime(TimeZone::UTC).datetime()
 }
 
 /// A fresh 256-bit random token, hex encoded. This is the guest's whole
@@ -137,7 +184,15 @@ fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
 pub struct GuestInvite {
     pub event: Event,
     pub response: Option<String>,
-    pub note: String,
+    pub counts: RsvpCounts,
+}
+
+/// How many invitees have answered each way.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct RsvpCounts {
+    pub yes: i64,
+    pub no: i64,
+    pub maybe: i64,
 }
 
 /// One guest's answer for an event, for the host.
@@ -145,7 +200,6 @@ pub struct GuestInvite {
 pub struct Rsvp {
     pub guest: Guest,
     pub response: Option<String>,
-    pub note: String,
 }
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
@@ -294,12 +348,50 @@ fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
     Ok(GuestInvite {
         event: event_from_row(r)?,
         response: r.get(6)?,
-        note: r.get(7)?,
+        counts: RsvpCounts {
+            yes: r.get(7)?,
+            no: r.get(8)?,
+            maybe: r.get(9)?,
+        },
     })
 }
 
+/// Columns for `guest_invite_from_row`: the event, the guest's own answer,
+/// then everyone's yes/no/maybe counts. Expects `events e` and
+/// `invitations i` in the FROM clause.
 fn guest_invite_cols() -> String {
-    format!("{}, i.response, i.note", event_cols())
+    let count = |answer: &str| {
+        format!(
+            "(SELECT count(*) FROM invitations x \
+              WHERE x.event_id = e.id AND x.response = '{answer}')"
+        )
+    };
+    format!(
+        "{}, i.response, {}, {}, {}",
+        event_cols(),
+        count("yes"),
+        count("no"),
+        count("maybe")
+    )
+}
+
+/// One of the guest's invitations, or `None` if they aren't invited.
+pub fn guest_invitation(
+    c: &mut Connection,
+    guest_id: i64,
+    event_id: i64,
+) -> anyhow::Result<Option<GuestInvite>> {
+    Ok(c
+        .query_row(
+            &format!(
+                "SELECT {} FROM invitations i JOIN events e ON e.id = i.event_id \
+                 WHERE i.guest_id = ? AND i.event_id = ?",
+                guest_invite_cols()
+            ),
+            [guest_id, event_id],
+            guest_invite_from_row,
+        )
+        .optional()?)
 }
 
 /// The guest's invitations to events that are still upcoming, or were over
@@ -363,7 +455,6 @@ pub fn set_rsvp(
     event_id: i64,
     guest_id: i64,
     response: &str,
-    note: &str,
     now: DateTime,
 ) -> anyhow::Result<RsvpOutcome> {
     let t = c.transaction()?;
@@ -383,9 +474,9 @@ pub fn set_rsvp(
         Some(true) => RsvpOutcome::EventOver,
         Some(false) => {
             t.execute(
-                "UPDATE invitations SET response = ?, note = ?, responded_at = current_timestamp \
+                "UPDATE invitations SET response = ?, responded_at = current_timestamp \
                  WHERE event_id = ? AND guest_id = ?",
-                params![response, note, event_id, guest_id],
+                params![response, event_id, guest_id],
             )?;
             RsvpOutcome::Saved
         }
@@ -396,7 +487,7 @@ pub fn set_rsvp(
 
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
-        "SELECT g.id, g.name, g.email, g.token, i.response, i.note \
+        "SELECT g.id, g.name, g.email, g.token, i.response \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
          WHERE i.event_id = ? ORDER BY g.name",
     )?;
@@ -404,9 +495,109 @@ pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<
         Ok(Rsvp {
             guest: guest_from_row(r)?,
             response: r.get(4)?,
-            note: r.get(5)?,
         })
     })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: i64,
+    pub event_id: i64,
+    /// The guest who wrote it.
+    pub guest_id: i64,
+    pub author: String,
+    pub created_at: Timestamp,
+    pub content: String,
+    /// Visible only to the author and the host.
+    pub private: bool,
+}
+
+fn comment_select() -> String {
+    format!(
+        "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
+                c.content, c.private \
+         FROM comments c JOIN guests g ON g.id = c.guest_id"
+    )
+}
+
+fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
+    let created_utc = parse_datetime(r, 4)?
+        .ok_or(duckdb::Error::InvalidColumnType(4, "created_at".into(), Type::Null))?;
+    let created_at = created_utc
+        .to_zoned_datetime(TimeZone::UTC)
+        .map_err(|e| duckdb::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e)))?
+        .timestamp();
+    Ok(Comment {
+        id: r.get(0)?,
+        event_id: r.get(1)?,
+        guest_id: r.get(2)?,
+        author: r.get(3)?,
+        created_at,
+        content: r.get(5)?,
+        private: r.get(6)?,
+    })
+}
+
+/// Adds a comment from an invited guest. Returns false if they aren't
+/// invited to the event.
+pub fn add_comment(
+    c: &mut Connection,
+    event_id: i64,
+    guest_id: i64,
+    content: &str,
+    private: bool,
+    now: Timestamp,
+) -> anyhow::Result<bool> {
+    let t = c.transaction()?;
+    let invited: bool = t.query_row(
+        "SELECT count(*) > 0 FROM invitations WHERE event_id = ? AND guest_id = ?",
+        [event_id, guest_id],
+        |r| r.get(0),
+    )?;
+    if !invited {
+        return Ok(false);
+    }
+    t.execute(
+        "INSERT INTO comments (event_id, guest_id, created_at, content, private) \
+         VALUES (?, ?, CAST(? AS TIMESTAMP), ?, ?)",
+        params![event_id, guest_id, utc_civil(now).to_string(), content, private],
+    )?;
+    t.commit()?;
+    Ok(true)
+}
+
+/// Comments on `event_ids` that `guest_id` may see: every public comment
+/// plus their own private ones, and only on events they're invited to.
+/// Oldest first.
+pub fn comments_visible_to(
+    c: &mut Connection,
+    guest_id: i64,
+    event_ids: &[i64],
+) -> anyhow::Result<Vec<Comment>> {
+    if event_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; event_ids.len()].join(", ");
+    let mut stmt = c.prepare(&format!(
+        "{} WHERE c.event_id IN ({placeholders}) \
+           AND c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
+           AND (NOT c.private OR c.guest_id = ?) \
+         ORDER BY c.created_at, c.id",
+        comment_select()
+    ))?;
+    let args = event_ids.iter().copied().chain([guest_id, guest_id]);
+    let rows = stmt.query_map(duckdb::params_from_iter(args), comment_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Every comment on an event, private ones included. Host only.
+pub fn comments_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Comment>> {
+    let mut stmt = c.prepare(&format!(
+        "{} WHERE c.event_id = ? ORDER BY c.created_at, c.id",
+        comment_select()
+    ))?;
+    let rows = stmt.query_map([event_id], comment_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

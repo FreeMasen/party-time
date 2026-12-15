@@ -68,7 +68,14 @@ pub struct GuestLink {
 pub struct RsvpRow {
     pub guest: GuestLink,
     pub response: Option<String>,
-    pub note: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CommentRow {
+    #[serde(flatten)]
+    pub comment: data::Comment,
+    /// `created_at` in the server's time zone, ready to print.
+    pub submitted: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +89,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
+        .route("/events/{id}/comments", get(comments))
         .route("/guests", get(list_guests).post(create_guest))
         .route("/invites", post(invite))
         .route("/guests/{id}/rotate-link", post(rotate_link))
@@ -218,7 +226,35 @@ async fn rsvps(
             .map(|r| RsvpRow {
                 guest: guest_link(&state, r.guest),
                 response: r.response,
-                note: r.note,
+            })
+            .collect(),
+    ))
+}
+
+/// Every comment on an event, private ones included.
+async fn comments(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+) -> Result<Json<Vec<CommentRow>>, ApiError> {
+    let found = state
+        .db(move |c| {
+            Ok(match data::get_event(c, event_id)? {
+                Some(_) => Some(data::comments_for_event(c, event_id)?),
+                None => None,
+            })
+        })
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))?;
+    Ok(Json(
+        found
+            .into_iter()
+            .map(|comment| CommentRow {
+                submitted: comment
+                    .created_at
+                    .to_zoned_datetime(state.tz.clone())
+                    .strftime("%Y-%m-%d %H:%M")
+                    .to_string(),
+                comment,
             })
             .collect(),
     ))

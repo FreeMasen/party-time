@@ -9,3 +9,25 @@
   --preformatted: #ccc;
   --disabled: #111;
 }
+
+.comment {
+  border-left: 3px solid var(--border);
+  padding-left: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.comment-private {
+  border-left-color: var(--accent-hover);
+}
+
+.comment-meta {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text-light);
+}
+
+/* Keep the line breaks people type. */
+.comment-content {
+  margin: 0.25rem 0 0;
+  white-space: pre-wrap;
+}

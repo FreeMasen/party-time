@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{GuestLink, GuestSummary, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, GuestLink, GuestSummary, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -72,6 +72,11 @@ enum Command {
         #[arg(long)]
         event: i64,
     },
+    /// Show every comment on an event, private ones included.
+    Comments {
+        #[arg(long)]
+        event: i64,
+    },
     /// Give a guest a new link. Their old link stops working.
     RotateLink {
         #[arg(long)]
@@ -94,8 +99,12 @@ enum EventCommand {
         ends: Option<DateTime>,
         #[arg(long, default_value = "")]
         location: String,
-        #[arg(long, default_value = "")]
+        /// Markdown, shown on the event's page.
+        #[arg(long, default_value = "", conflicts_with = "description_file")]
         description: String,
+        /// Read the Markdown description from a file instead.
+        #[arg(long)]
+        description_file: Option<PathBuf>,
     },
     /// List all events.
     List,
@@ -236,7 +245,12 @@ fn describe_span(e: &Event) -> String {
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
         Command::Serve { .. } => unreachable!("handled in main"),
-        Command::Event(EventCommand::Add { title, when, ends, location, description }) => {
+        Command::Event(EventCommand::Add { title, when, ends, location, description, description_file }) => {
+            let description = match description_file {
+                Some(path) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+                None => description,
+            };
             let event: Event = client.post(
                 "/events",
                 &NewEvent { title, starts_at: when, ends_at: ends, location, description },
@@ -290,10 +304,20 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 let email = r.guest.email.as_deref().unwrap_or("-");
                 let response = r.response.as_deref().unwrap_or("(no reply)");
                 println!("{:>4}  {:<10}  {}  <{email}>", r.guest.guest_id, response, r.guest.name);
-                if !r.note.is_empty() {
-                    println!("      note: {}", r.note);
-                }
                 println!("      link: {}", r.guest.link);
+            }
+        }
+        Command::Comments { event } => {
+            let comments: Vec<CommentRow> = client.get(&format!("/events/{event}/comments"))?;
+            if comments.is_empty() {
+                println!("No comments on event {event} yet.");
+            }
+            for CommentRow { comment: c, submitted } in comments {
+                let private = if c.private { "  [private]" } else { "" };
+                println!("{submitted}  {} (guest {}){private}", c.author, c.guest_id);
+                for line in c.content.lines() {
+                    println!("    {line}");
+                }
             }
         }
         Command::RotateLink { guest } => {

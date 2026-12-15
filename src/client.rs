@@ -67,6 +67,23 @@ impl AdminClient {
             .post(format!("{}{path}", self.base_url))
             .header("Authorization", &self.auth)
             .send_empty();
+        self.download(resp)
+    }
+
+    /// `post_download` for a GET.
+    pub fn get_download(&self, path: &str) -> anyhow::Result<(Option<String>, Vec<u8>)> {
+        let resp = self
+            .agent
+            .get(format!("{}{path}", self.base_url))
+            .header("Authorization", &self.auth)
+            .call();
+        self.download(resp)
+    }
+
+    fn download(
+        &self,
+        resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> anyhow::Result<(Option<String>, Vec<u8>)> {
         let mut resp = self.check(resp)?;
         let file_name = resp
             .headers()

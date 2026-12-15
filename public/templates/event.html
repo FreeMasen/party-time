@@ -27,6 +27,39 @@
     {% endif %}
 </article>
 
+{% if invite.is_host %}
+{#- Hosts only: everyone invited and how they answered. -#}
+<section id="guest-list" class="guest-list">
+    <h2>Guest list</h2>
+    <p class="{{ cls.muted }}">
+        {{ guest_list.rows | length }} invited{% if guest_list.no_reply %}, {{ guest_list.no_reply }} still to reply{% endif %}.
+        Only hosts see this.
+    </p>
+    <div class="guest-list-table">
+        <table>
+            <thead>
+                <tr><th scope="col">Guest</th><th scope="col">Answer</th><th scope="col">Answered</th></tr>
+            </thead>
+            <tbody>
+                {% for row in guest_list.rows %}
+                <tr class="rsvp-{{ row.response or 'none' }}">
+                    <td>{{ row.name }}{% if row.is_you %} (you){% endif %}{% if row.is_host %} <small class="{{ cls.muted }}">host</small>{% endif %}</td>
+                    <td>
+                        {%- if row.response == "yes" %}Going
+                        {%- elif row.response == "maybe" %}Maybe
+                        {%- elif row.response == "no" %}Can't make it
+                        {%- else %}<span class="{{ cls.muted }}">No reply</span>{% endif -%}
+                    </td>
+                    <td>{{ row.responded }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    <p><a class="{{ cls.button }}" href="/events/{{ invite.id }}/guests.csv" download>Download guest list (CSV)</a></p>
+</section>
+{% endif %}
+
 <section id="comments" class="comments">
     <h2>Comments</h2>
     {% for comment in comments %}

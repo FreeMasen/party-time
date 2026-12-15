@@ -95,6 +95,22 @@ pub struct RsvpRow {
     pub is_host: bool,
 }
 
+/// Body of `POST /guests/import`: rows parsed from a CSV by the CLI.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ImportGuests {
+    /// Invite everyone to this event too (hosts where `host` is set).
+    pub event_id: Option<i64>,
+    pub rows: Vec<data::ImportRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ImportedRow {
+    pub line: u64,
+    pub guest: GuestLink,
+    pub matched: data::Matched,
+    pub invited: data::Invited,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CommentRow {
     #[serde(flatten)]
@@ -143,6 +159,9 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/hosts", post(add_host))
         .route("/events/{id}/hosts/remove", post(remove_host))
         .route("/guests", get(list_guests).post(create_guest))
+        .route("/guests.csv", get(guests_csv))
+        .route("/guests/import", post(import_guests))
+        .route("/events/{id}/guests.csv", get(event_guests_csv))
         .route("/invites", post(invite))
         .route("/guests/{id}/rotate-link", post(rotate_link))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
@@ -296,6 +315,68 @@ async fn rsvps(
             })
             .collect(),
     ))
+}
+
+/// Every guest as CSV.
+async fn guests_csv(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let guests = state.db(data::list_guests).await?;
+    Ok(csv_download("guests.csv", crate::guest_csv::all_guests(&guests)))
+}
+
+/// An event's guest list as CSV, emails included.
+async fn event_guests_csv(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let found = state
+        .db(move |c| {
+            Ok(match data::get_event(c, event_id)? {
+                Some(e) => Some((e, data::rsvps_for_event(c, event_id)?)),
+                None => None,
+            })
+        })
+        .await?;
+    let (event, rows) = found.ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))?;
+    let body = crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Admin);
+    Ok(csv_download(&crate::guest_csv::file_name(&event), body))
+}
+
+pub fn csv_download(file_name: &str, body: String) -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn import_guests(
+    State(state): State<AppState>,
+    Json(body): Json<ImportGuests>,
+) -> Result<Json<Vec<ImportedRow>>, ApiError> {
+    if body.rows.is_empty() {
+        return Err(ApiError::bad_request("no guests to import"));
+    }
+    let event_id = body.event_id;
+    let outcome = state.db(move |c| data::import_guests(c, event_id, &body.rows)).await?;
+    match outcome {
+        data::ImportOutcome::Done(rows) => Ok(Json(
+            rows.into_iter()
+                .map(|r| ImportedRow {
+                    line: r.line,
+                    guest: guest_link(&state, r.guest),
+                    matched: r.matched,
+                    invited: r.invited,
+                })
+                .collect(),
+        )),
+        data::ImportOutcome::NoSuchEvent => {
+            Err(ApiError::not_found(format!("no event with id {}", event_id.unwrap_or_default())))
+        }
+        data::ImportOutcome::Rejected(msg) => Err(ApiError::bad_request(format!("{msg} (nothing was imported)"))),
+    }
 }
 
 /// Every comment on an event, private ones included.

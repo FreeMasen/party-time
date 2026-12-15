@@ -438,6 +438,8 @@ pub struct Rsvp {
     pub guest: Guest,
     pub response: Option<String>,
     pub is_host: bool,
+    /// When they last answered (hosts: when they became host).
+    pub responded_at: Option<Timestamp>,
 }
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
@@ -595,17 +597,160 @@ pub fn invite(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Resul
     let Some(guest) = get_guest(&t, guest_id)? else {
         return Ok(InviteOutcome::NoSuchGuest);
     };
-    let inserted = t.execute(
-        "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at) \
-         VALUES (?, ?, CAST(? AS TIMESTAMP))",
-        params![event_id, guest_id, utc_civil(crate::clock::now()).to_string()],
-    )?;
+    let inserted = invite_in(&t, event_id, guest_id)?;
     t.commit()?;
-    Ok(if inserted == 1 {
+    Ok(if inserted {
         InviteOutcome::Invited(guest)
     } else {
         InviteOutcome::AlreadyInvited(guest)
     })
+}
+
+/// Adds an invitation; false if they were already invited.
+fn invite_in(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<bool> {
+    let inserted = c.execute(
+        "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at) \
+         VALUES (?, ?, CAST(? AS TIMESTAMP))",
+        params![event_id, guest_id, utc_civil(crate::clock::now()).to_string()],
+    )?;
+    Ok(inserted == 1)
+}
+
+/// One guest to import: matched by ID, then email, then (unique) name, and
+/// created when nothing matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportRow {
+    /// The CSV line it came from, for messages.
+    pub line: u64,
+    pub guest_id: Option<i64>,
+    pub name: String,
+    pub email: Option<String>,
+    /// Make them a host of the event (only with an event).
+    #[serde(default)]
+    pub host: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Matched {
+    Created,
+    ById,
+    ByEmail,
+    ByName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Invited {
+    /// No event given: guests only.
+    NotAsked,
+    Invited,
+    AlreadyInvited,
+    MadeHost,
+    AlreadyHost,
+}
+
+pub struct ImportedGuest {
+    pub line: u64,
+    pub guest: Guest,
+    pub matched: Matched,
+    pub invited: Invited,
+}
+
+pub enum ImportOutcome {
+    Done(Vec<ImportedGuest>),
+    NoSuchEvent,
+    /// Nothing was changed; the message names the line at fault.
+    Rejected(String),
+}
+
+/// Creates or finds each guest and, with an event, invites them (or makes
+/// them a host). All or nothing: any bad row rejects the whole import.
+pub fn import_guests(
+    c: &mut Connection,
+    event_id: Option<i64>,
+    rows: &[ImportRow],
+) -> anyhow::Result<ImportOutcome> {
+    let t = c.transaction()?;
+    if let Some(event_id) = event_id
+        && !event_exists(&t, event_id)?
+    {
+        return Ok(ImportOutcome::NoSuchEvent);
+    }
+    let mut done = Vec::with_capacity(rows.len());
+    for row in rows {
+        let line = row.line;
+        let found = if let Some(id) = row.guest_id {
+            match get_guest(&t, id)? {
+                Some(g) => Some((g, Matched::ById)),
+                None => return Ok(ImportOutcome::Rejected(format!("line {line}: no guest with id {id}"))),
+            }
+        } else if let Some(g) = match &row.email {
+            Some(email) => t
+                .query_row(&format!("SELECT {GUEST_COLS} FROM guests WHERE email = ?"), [email], guest_from_row)
+                .optional()?,
+            None => None,
+        } {
+            Some((g, Matched::ByEmail))
+        } else if row.email.is_none() {
+            let mut stmt = t.prepare(&format!(
+                "SELECT {GUEST_COLS} FROM guests WHERE lower(trim(name)) = lower(trim(?)) ORDER BY id LIMIT 2"
+            ))?;
+            let same: Vec<Guest> = stmt.query_map([&row.name], guest_from_row)?.collect::<Result<_, _>>()?;
+            match same.len() {
+                0 => None,
+                1 => same.into_iter().next().map(|g| (g, Matched::ByName)),
+                _ => {
+                    return Ok(ImportOutcome::Rejected(format!(
+                        "line {line}: more than one guest is called {:?}; add a guest_id or email column",
+                        row.name
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let (guest, matched) = match found {
+            Some(found) => found,
+            None => {
+                if row.name.trim().is_empty() {
+                    return Ok(ImportOutcome::Rejected(format!("line {line}: a new guest needs a name")));
+                }
+                match create_guest_in(&t, row.name.trim(), row.email.as_deref())? {
+                    CreateGuest::Created(g) => (g, Matched::Created),
+                    CreateGuest::EmailTaken(g) => (g, Matched::ByEmail),
+                }
+            }
+        };
+        let invited = match event_id {
+            None => Invited::NotAsked,
+            Some(event_id) if row.host => {
+                let was_host: Option<bool> = t
+                    .query_row(
+                        "SELECT coalesce(host, false) FROM invitations WHERE event_id = ? AND guest_id = ?",
+                        [event_id, guest.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if was_host == Some(true) {
+                    Invited::AlreadyHost
+                } else {
+                    make_host(&t, event_id, guest.id)?;
+                    Invited::MadeHost
+                }
+            }
+            Some(event_id) => {
+                if invite_in(&t, event_id, guest.id)? {
+                    Invited::Invited
+                } else {
+                    Invited::AlreadyInvited
+                }
+            }
+        };
+        done.push(ImportedGuest { line, guest, matched, invited });
+    }
+    t.commit()?;
+    Ok(ImportOutcome::Done(done))
 }
 
 pub fn guest_by_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
@@ -762,15 +907,17 @@ pub fn set_rsvp(
 
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
-        &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false) \
+        &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), epoch_us(i.responded_at) \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
-         WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name"),
+         WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name, g.id"),
     )?;
     let rows = stmt.query_map([event_id], |r| {
+        let micros: Option<i64> = r.get(GUEST_COL_COUNT + 2)?;
         Ok(Rsvp {
             guest: guest_from_row(r)?,
             response: r.get(GUEST_COL_COUNT)?,
             is_host: r.get(GUEST_COL_COUNT + 1)?,
+            responded_at: micros.and_then(|us| Timestamp::from_microsecond(us).ok()),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

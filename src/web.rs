@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
+        .route("/events/{id}/guests.csv", get(guest_list_csv))
         .route("/feed/{token}", get(feed))
         // Only stylesheets are served from disk, so nothing else in
         // `public/` is exposed by accident.
@@ -422,10 +423,12 @@ async fn event_page(
                 return Ok(None);
             };
             let comments = data::comments_visible_to(c, guest_id, &[event_id])?;
-            Ok(Some((invite, comments)))
+            // Only hosts see who else is invited and how they answered.
+            let guest_list = if invite.is_host { data::rsvps_for_event(c, event_id)? } else { Vec::new() };
+            Ok(Some((invite, comments, guest_list)))
         })
         .await?;
-    let Some((invite, comments)) = found else {
+    let Some((invite, comments, guest_list)) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let now = state.now();
@@ -442,8 +445,87 @@ async fn event_page(
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime())),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
+            guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz)),
         },
     )
+}
+
+/// The host's view of who's invited, grouped by answer.
+#[derive(Serialize)]
+struct GuestListView {
+    rows: Vec<GuestListRow>,
+    no_reply: usize,
+}
+
+#[derive(Serialize)]
+struct GuestListRow {
+    name: String,
+    /// "yes", "maybe", "no" or "" for no reply.
+    response: String,
+    is_host: bool,
+    is_you: bool,
+    responded: String,
+}
+
+impl GuestListView {
+    fn new(rows: &[data::Rsvp], viewer_id: i64, tz: &jiff::tz::TimeZone) -> Self {
+        let order = |r: &data::Rsvp| match r.response.as_deref() {
+            Some("yes") => 0,
+            Some("maybe") => 1,
+            None => 2,
+            _ => 3,
+        };
+        let mut sorted: Vec<&data::Rsvp> = rows.iter().collect();
+        sorted.sort_by_key(|r| (order(r), !r.is_host, r.guest.name.to_lowercase()));
+        GuestListView {
+            no_reply: rows.iter().filter(|r| r.response.is_none()).count(),
+            rows: sorted
+                .into_iter()
+                .map(|r| GuestListRow {
+                    name: r.guest.name.clone(),
+                    response: r.response.clone().unwrap_or_default(),
+                    is_host: r.is_host,
+                    is_you: r.guest.id == viewer_id,
+                    responded: r
+                        .responded_at
+                        .filter(|_| r.response.is_some())
+                        .map(|t| t.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The event's guest list as a CSV download, for its hosts only (anyone
+/// else gets the same 404 as for an event they aren't invited to).
+async fn guest_list_csv(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let found = state
+        .db(move |c| {
+            Ok(match data::guest_invitation(c, guest_id, event_id)? {
+                Some(invite) if invite.is_host => Some((invite.event, data::rsvps_for_event(c, event_id)?)),
+                _ => None,
+            })
+        })
+        .await?;
+    let Some((event, rows)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let body = crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Host);
+    let mut resp = crate::admin::csv_download(&crate::guest_csv::file_name(&event), body);
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

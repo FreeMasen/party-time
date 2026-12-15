@@ -181,3 +181,19 @@ html[data-fw="nes"][data-effective="dark"] body {
   margin: 0.25rem 0 0;
   white-space: pre-wrap;
 }
+
+/* The hosts' guest list on an event page. */
+.guest-list-table {
+    overflow-x: auto;
+}
+.guest-list table {
+    width: 100%;
+}
+.guest-list td:last-child,
+.guest-list th:last-child {
+    white-space: nowrap;
+}
+.guest-list .rsvp-none td:first-child,
+.guest-list .rsvp-no td {
+    opacity: 0.75;
+}

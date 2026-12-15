@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -187,6 +187,34 @@ enum GuestCommand {
     },
     /// List all guests with their IDs and links.
     List,
+    /// Write guests as CSV: everyone, or one event's guest list with answers.
+    Export {
+        /// Only this event's guests, with their RSVPs and host flags.
+        #[arg(long)]
+        event: Option<i64>,
+        /// Write here instead of standard output (created private, 0600).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Create guests from a CSV and optionally invite them all to an event.
+    ///
+    /// Needs a header row with a `name` column; `email`, `guest_id` and
+    /// `host` are optional, other columns are ignored, so an export can be
+    /// imported again. Guests are matched by guest_id, then email, then
+    /// name, and created when nothing matches. Nothing changes if any row is
+    /// bad.
+    Import {
+        /// The CSV file, or - for standard input.
+        file: PathBuf,
+        /// Invite everyone to this event.
+        #[arg(long)]
+        event: Option<i64>,
+        /// Make rows with host=yes hosts of the event. Without it they're
+        /// only invited, so copying one party's list to another doesn't
+        /// hand its hosts the new party's private comments.
+        #[arg(long, requires = "event")]
+        keep_hosts: bool,
+    },
 }
 
 /// Accepts "2027-01-02 19:00" as well as ISO 8601's "2027-01-02T19:00".
@@ -430,6 +458,81 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 println!("{:>4}  {}  <{email}>  ({invitations} {events})", g.guest_id, g.name);
                 println!("      link: {}", g.link);
                 println!("      feed: {}", g.feed);
+            }
+        }
+        Command::Guest(GuestCommand::Export { event, output }) => {
+            let path = match event {
+                Some(event) => format!("/events/{event}/guests.csv"),
+                None => "/guests.csv".to_string(),
+            };
+            let (_, csv) = client.get_download(&path)?;
+            let csv = String::from_utf8(csv).context("the server sent CSV that isn't UTF-8")?;
+            match output {
+                Some(path) => {
+                    write_private_file(&path, &csv).with_context(|| format!("writing {}", path.display()))?;
+                    let rows = csv.lines().count().saturating_sub(1);
+                    eprintln!("Wrote {rows} guests to {}.", path.display());
+                }
+                None => print!("{csv}"),
+            }
+        }
+        Command::Guest(GuestCommand::Import { file, event, keep_hosts }) => {
+            let text = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin()).context("reading standard input")?
+            } else {
+                std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
+            };
+            let mut rows = party::guest_csv::parse_import(&text)?;
+            let mut demoted = 0;
+            if !keep_hosts {
+                for r in rows.iter_mut().filter(|r| r.host) {
+                    r.host = false;
+                    demoted += 1;
+                }
+            }
+            let imported: Vec<ImportedRow> =
+                client.post("/guests/import", &ImportGuests { event_id: event, rows })?;
+            let mut created = 0;
+            let mut invited = 0;
+            for r in &imported {
+                let matched = match r.matched {
+                    data::Matched::Created => "new guest",
+                    data::Matched::ById => "matched by id",
+                    data::Matched::ByEmail => "matched by email",
+                    data::Matched::ByName => "matched by name",
+                };
+                let action = match r.invited {
+                    data::Invited::NotAsked => "",
+                    data::Invited::Invited => ", invited",
+                    data::Invited::AlreadyInvited => ", already invited",
+                    data::Invited::MadeHost => ", now a host",
+                    data::Invited::AlreadyHost => ", already a host",
+                };
+                created += usize::from(r.matched == data::Matched::Created);
+                invited += usize::from(matches!(r.invited, data::Invited::Invited | data::Invited::MadeHost));
+                println!("line {:>3}  {:>4}  {}  ({matched}{action})", r.line, r.guest.guest_id, r.guest.name);
+            }
+            let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+            print!(
+                "Imported {}: {}",
+                plural(imported.len(), "row", "rows"),
+                plural(created, "new guest", "new guests")
+            );
+            match event {
+                Some(event) => println!(", {invited} newly invited to event {event}."),
+                None => println!("."),
+            }
+            if demoted > 0 && event.is_some() {
+                println!(
+                    "{} marked host in the file only invited; pass --keep-hosts to make them hosts.",
+                    plural(demoted, "guest", "guests")
+                );
+            }
+            if created > 0 {
+                println!("New guests need their link before they can see anything:");
+                for r in imported.iter().filter(|r| r.matched == data::Matched::Created) {
+                    println!("  {}: {}", r.guest.name, r.guest.link);
+                }
             }
         }
         Command::Invite { event, guest } => {

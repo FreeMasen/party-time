@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
+        .route("/feed/{token}", get(feed))
         // Only stylesheets are served from disk, so nothing else in
         // `public/` is exposed by accident.
         .nest_service("/css", ServeDir::new("public/css"))
@@ -252,8 +253,123 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
             upcoming => Serde(upcoming),
             recently_ended => Serde(ended),
             has_older => has_past,
+            feed_url => state.feed_link(&guest.feed_token),
         },
     )
+}
+
+/// How many entries a guest's Atom feed holds: the newest invitations and
+/// comments combined.
+const FEED_ENTRIES: u32 = 50;
+
+/// An Atom `<entry>` as feed.xml sees it. `updated` is RFC 3339.
+#[derive(Serialize)]
+struct FeedEntry {
+    id: String,
+    title: String,
+    updated: String,
+    #[serde(skip)]
+    sort_key: Timestamp,
+    link: String,
+    author: String,
+    summary: Option<String>,
+    content: Option<String>,
+}
+
+/// The guest's Atom feed: their invitations and the comments they can see,
+/// newest first. The URL's token is the read-only `feed_token`, since feed
+/// readers can't send the guest cookie. Entry links point at event pages
+/// *without* any token, so opening one still needs the cookie or invite
+/// link.
+async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+    let found = state
+        .db(move |c| {
+            let Some(guest) = data::guest_by_feed_token(c, &token)? else {
+                return Ok(None);
+            };
+            let invites = data::feed_invitations(c, guest.id, FEED_ENTRIES)?;
+            let comments = data::feed_comments(c, guest.id, FEED_ENTRIES)?;
+            Ok(Some((guest, invites, comments)))
+        })
+        .await?;
+    let Some((guest, invites, comments)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+
+    let base = &state.public_url;
+    let tag = tag_prefix(base);
+    let mut entries: Vec<FeedEntry> = Vec::with_capacity(invites.len() + comments.len());
+    for invite in invites {
+        let e = invite.event;
+        let hosts = describe_hosts(&e.hosts, &guest.name, invite.is_host);
+        let mut summary = describe_when(e.starts_at, e.ends_at);
+        if !e.location.is_empty() {
+            summary += &format!(" at {}", e.location);
+        }
+        summary += &format!(". Hosted by {hosts}.");
+        entries.push(FeedEntry {
+            id: format!("{tag}:invite:{}:{}", e.id, guest.id),
+            title: if invite.is_host {
+                format!("You're hosting: {}", e.title)
+            } else {
+                format!("You're invited: {}", e.title)
+            },
+            updated: invite.invited_at.to_string(),
+            sort_key: invite.invited_at,
+            link: format!("{base}/events/{}", e.id),
+            author: e.hosts.join(", "),
+            summary: Some(summary),
+            content: None,
+        });
+    }
+    for fc in comments {
+        let c = fc.comment;
+        let who = if c.guest_id == guest.id { "You".to_string() } else { c.author.clone() };
+        let private = if c.private { " (private)" } else { "" };
+        entries.push(FeedEntry {
+            id: format!("{tag}:comment:{}", c.id),
+            title: format!("{who} commented on {}{private}", fc.event_title),
+            updated: c.created_at.to_string(),
+            sort_key: c.created_at,
+            link: format!("{base}/events/{}#comments", c.event_id),
+            author: c.author,
+            summary: None,
+            content: Some(c.content),
+        });
+    }
+    entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
+    entries.truncate(FEED_ENTRIES as usize);
+    let updated = entries.first().map(|e| e.sort_key).unwrap_or_else(Timestamp::now);
+
+    let xml = state.templates.get_template("feed.xml")?.render(minijinja::context! {
+        id => format!("{tag}:feed:{}", guest.id),
+        title => format!("Party Party Party: {}'s invitations", guest.name),
+        updated => updated.to_string(),
+        self_url => state.feed_link(&guest.feed_token),
+        site_url => format!("{base}/events"),
+        entries => Serde(entries),
+    })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/atom+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        xml,
+    )
+        .into_response())
+}
+
+/// The start of this site's Atom IDs: a `tag:` URI (RFC 4151) on the site's
+/// host, so IDs stay the same when a guest's feed token is rotated.
+fn tag_prefix(public_url: &str) -> String {
+    let host = public_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(public_url)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("localhost");
+    format!("tag:{host},2026")
 }
 
 #[derive(Deserialize)]

@@ -63,11 +63,43 @@ CREATE TABLE IF NOT EXISTS comments (
     private    BOOLEAN NOT NULL DEFAULT false
 );
 CREATE INDEX IF NOT EXISTS comments_event_idx ON comments (event_id);
+
+-- A second per-guest secret for their Atom feed URL. Feed readers can't
+-- send cookies, and feed URLs get synced and shared, so this one only lets
+-- you read the feed: it can't sign in, RSVP or comment. Backfilled for
+-- older rows by `init`, then unique-indexed.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS feed_token VARCHAR;
+
+-- When the guest was invited (UTC), for the feed. Older rows are
+-- backfilled with the time of the upgrade.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS invited_at TIMESTAMP;
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
     c.execute_batch(SCHEMA)?;
     migrate_notes_to_comments(c)?;
+    backfill_feed_columns(c)?;
+    Ok(())
+}
+
+/// Fills `guests.feed_token` and `invitations.invited_at` on rows from
+/// before those columns existed. A no-op once done.
+fn backfill_feed_columns(c: &mut Connection) -> anyhow::Result<()> {
+    let t = c.transaction()?;
+    let missing: Vec<i64> = {
+        let mut stmt = t.prepare("SELECT id FROM guests WHERE feed_token IS NULL")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for id in &missing {
+        t.execute("UPDATE guests SET feed_token = ? WHERE id = ?", params![new_token(), id])?;
+    }
+    t.execute(
+        "UPDATE invitations SET invited_at = CAST(? AS TIMESTAMP) WHERE invited_at IS NULL",
+        [utc_civil(Timestamp::now()).to_string()],
+    )?;
+    t.commit()?;
+    c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS guests_feed_token_idx ON guests (feed_token)")?;
     Ok(())
 }
 
@@ -198,11 +230,11 @@ pub fn not_ready_reason(c: &Connection) -> anyhow::Result<Option<String>> {
 /// RSVP'd "yes".
 fn make_host(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<()> {
     c.execute(
-        "INSERT INTO invitations (event_id, guest_id, response, responded_at, host) \
-         VALUES (?, ?, 'yes', current_timestamp, true) \
+        "INSERT INTO invitations (event_id, guest_id, response, responded_at, host, invited_at) \
+         VALUES (?, ?, 'yes', current_timestamp, true, CAST(? AS TIMESTAMP)) \
          ON CONFLICT (event_id, guest_id) DO UPDATE \
          SET host = true, response = 'yes', responded_at = excluded.responded_at",
-        [event_id, guest_id],
+        params![event_id, guest_id, utc_civil(Timestamp::now()).to_string()],
     )?;
     Ok(())
 }
@@ -356,9 +388,16 @@ pub struct Guest {
     pub email: Option<String>,
     #[serde(skip_serializing)]
     pub token: String,
+    /// Read-only secret for the guest's Atom feed URL.
+    #[serde(skip_serializing, default)]
+    pub feed_token: String,
 }
 
-const GUEST_COLS: &str = "id, name, email, token";
+const GUEST_COLS: &str = "id, name, email, token, feed_token";
+/// `GUEST_COLS` for a query that aliases `guests` as `g`.
+const GUEST_COLS_G: &str = "g.id, g.name, g.email, g.token, g.feed_token";
+/// How many columns `guest_from_row` reads; later columns start here.
+const GUEST_COL_COUNT: usize = 5;
 
 fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
     Ok(Guest {
@@ -366,6 +405,7 @@ fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
         name: r.get(1)?,
         email: r.get(2)?,
         token: r.get(3)?,
+        feed_token: r.get(4)?,
     })
 }
 
@@ -503,8 +543,10 @@ fn create_guest_in(c: &Connection, name: &str, email: Option<&str>) -> anyhow::R
         }
     }
     let guest = c.query_row(
-        &format!("INSERT INTO guests (name, email, token) VALUES (?, ?, ?) RETURNING {GUEST_COLS}"),
-        params![name, email, new_token()],
+        &format!(
+            "INSERT INTO guests (name, email, token, feed_token) VALUES (?, ?, ?, ?) RETURNING {GUEST_COLS}"
+        ),
+        params![name, email, new_token(), new_token()],
         guest_from_row,
     )?;
     Ok(CreateGuest::Created(guest))
@@ -523,11 +565,11 @@ pub fn get_guest(c: &Connection, id: i64) -> anyhow::Result<Option<Guest>> {
 /// Every guest, with how many events they're invited to.
 pub fn list_guests(c: &mut Connection) -> anyhow::Result<Vec<(Guest, i64)>> {
     let mut stmt = c.prepare(
-        "SELECT g.id, g.name, g.email, g.token, count(i.event_id) \
+        &format!("SELECT {GUEST_COLS_G}, count(i.event_id) \
          FROM guests g LEFT JOIN invitations i ON i.guest_id = g.id \
-         GROUP BY ALL ORDER BY g.name, g.id",
+         GROUP BY ALL ORDER BY g.name, g.id"),
     )?;
-    let rows = stmt.query_map([], |r| Ok((guest_from_row(r)?, r.get(4)?)))?;
+    let rows = stmt.query_map([], |r| Ok((guest_from_row(r)?, r.get(GUEST_COL_COUNT)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -549,8 +591,9 @@ pub fn invite(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Resul
         return Ok(InviteOutcome::NoSuchGuest);
     };
     let inserted = t.execute(
-        "INSERT OR IGNORE INTO invitations (event_id, guest_id) VALUES (?, ?)",
-        params![event_id, guest_id],
+        "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at) \
+         VALUES (?, ?, CAST(? AS TIMESTAMP))",
+        params![event_id, guest_id, utc_civil(Timestamp::now()).to_string()],
     )?;
     t.commit()?;
     Ok(if inserted == 1 {
@@ -714,15 +757,15 @@ pub fn set_rsvp(
 
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
-        "SELECT g.id, g.name, g.email, g.token, i.response, coalesce(i.host, false) \
+        &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false) \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
-         WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name",
+         WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name"),
     )?;
     let rows = stmt.query_map([event_id], |r| {
         Ok(Rsvp {
             guest: guest_from_row(r)?,
-            response: r.get(4)?,
-            is_host: r.get(5)?,
+            response: r.get(GUEST_COL_COUNT)?,
+            is_host: r.get(GUEST_COL_COUNT + 1)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -836,9 +879,89 @@ pub fn comments_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<V
 pub fn rotate_token(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
     Ok(c
         .query_row(
-            &format!("UPDATE guests SET token = ? WHERE id = ? RETURNING {GUEST_COLS}"),
-            params![new_token(), guest_id],
+            &format!(
+                "UPDATE guests SET token = ?, feed_token = ? WHERE id = ? RETURNING {GUEST_COLS}"
+            ),
+            params![new_token(), new_token(), guest_id],
             guest_from_row,
         )
         .optional()?)
+}
+
+// ---- Atom feed ------------------------------------------------------------
+
+pub fn guest_by_feed_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(
+            &format!("SELECT {GUEST_COLS} FROM guests WHERE feed_token = ?"),
+            [token],
+            guest_from_row,
+        )
+        .optional()?)
+}
+
+/// Reads a UTC `TIMESTAMP` column (selected through `strftime(.., SQL_ISO)`).
+fn utc_timestamp(r: &Row<'_>, idx: usize) -> duckdb::Result<Timestamp> {
+    let civil = parse_datetime(r, idx)?
+        .ok_or(duckdb::Error::InvalidColumnType(idx, "timestamp".into(), Type::Null))?;
+    civil
+        .to_zoned_datetime(TimeZone::UTC)
+        .map(|z| z.timestamp())
+        .map_err(|e| duckdb::Error::FromSqlConversionFailure(idx, Type::Text, Box::new(e)))
+}
+
+/// One of the guest's invitations, for their feed.
+pub struct FeedInvite {
+    pub event: Event,
+    pub invited_at: Timestamp,
+    pub is_host: bool,
+}
+
+/// The guest's most recent invitations, newest first.
+pub fn feed_invitations(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<FeedInvite>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {}, strftime(i.invited_at, {SQL_ISO}), coalesce(i.host, false) \
+         FROM invitations i JOIN events e ON e.id = i.event_id \
+         WHERE i.guest_id = ? \
+         ORDER BY i.invited_at DESC, e.id DESC LIMIT ?",
+        event_cols()
+    ))?;
+    let rows = stmt.query_map(params![guest_id, limit], |r| {
+        Ok(FeedInvite {
+            event: event_from_row(r)?,
+            invited_at: utc_timestamp(r, EVENT_COL_COUNT)?,
+            is_host: r.get(EVENT_COL_COUNT + 1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A comment for the guest's feed, with the title of its event.
+pub struct FeedComment {
+    pub comment: Comment,
+    pub event_title: String,
+}
+
+/// The most recent comments the guest may see, on any event they're invited
+/// to: public ones, their own private ones, and all private ones on events
+/// they host (the same rule as `comments_visible_to`). Newest first.
+pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<FeedComment>> {
+    // Same leading columns as `comment_select`, so `comment_from_row` reads them.
+    let mut stmt = c.prepare(&format!(
+        "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
+                c.content, c.private, e.title \
+         FROM comments c \
+         JOIN guests g ON g.id = c.guest_id \
+         JOIN events e ON e.id = c.event_id \
+         WHERE c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
+           AND (NOT c.private \
+                OR c.guest_id = ? \
+                OR EXISTS (SELECT 1 FROM invitations h \
+                           WHERE h.event_id = c.event_id AND h.guest_id = ? AND h.host)) \
+         ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
+    ))?;
+    let rows = stmt.query_map(params![guest_id, guest_id, guest_id, limit], |r| {
+        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(7)? })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }

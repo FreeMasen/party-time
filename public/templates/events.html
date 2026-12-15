@@ -1,6 +1,11 @@
 {% extends "base.html" %}
 {% from "macros.html" import invite_card %}
 
+{% block head %}
+{#- Lets feed readers find the guest's feed from this page. #}
+<link rel="alternate" type="application/atom+xml" title="Your invitations" href="{{ feed_url }}" />
+{% endblock %}
+
 {% block header %}
 <h1>Party Party Party</h1>
 <p>Hi {{ guest.name }}!</p>
@@ -24,6 +29,12 @@
     {% endif %}
 </section>
 {% endif %}
+
+<p class="feed-link">
+    Get new invitations and comments in your feed reader:
+    <a href="{{ feed_url }}">subscribe to your Atom feed</a>.
+    The link is private to you, so don't share it.
+</p>
 {% endblock %}
 
 {% block scripts %}

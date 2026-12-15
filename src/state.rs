@@ -93,6 +93,11 @@ impl AppState {
         format!("{}/i/{token}", self.public_url)
     }
 
+    /// A guest's Atom feed URL, keyed by their read-only feed token.
+    pub fn feed_link(&self, feed_token: &str) -> String {
+        format!("{}/feed/{feed_token}", self.public_url)
+    }
+
     /// Only mark cookies `Secure` when the site is actually served over
     /// HTTPS, otherwise local http testing can't log in.
     pub fn secure_cookies(&self) -> bool {

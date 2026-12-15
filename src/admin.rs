@@ -83,6 +83,9 @@ pub struct GuestLink {
     pub name: String,
     pub email: Option<String>,
     pub link: String,
+    /// Their Atom feed (read-only).
+    #[serde(default)]
+    pub feed: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -387,6 +390,7 @@ async fn rotate_link(
 fn guest_link(state: &AppState, g: data::Guest) -> GuestLink {
     GuestLink {
         link: state.invite_link(&g.token),
+        feed: state.feed_link(&g.feed_token),
         guest_id: g.id,
         name: g.name,
         email: g.email,

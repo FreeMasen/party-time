@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+{#- A guest's Atom feed (RFC 4287), rendered by `feed` in src/web.rs. The
+    .xml extension turns on auto-escaping, so every value is XML-safe. -#}
+<feed xmlns="http://www.w3.org/2005/Atom">
+    <id>{{ id }}</id>
+    <title>{{ title }}</title>
+    <updated>{{ updated }}</updated>
+    <link rel="self" type="application/atom+xml" href="{{ self_url }}" />
+    <link rel="alternate" type="text/html" href="{{ site_url }}" />
+    <author><name>Party Party Party</name></author>
+    {%- for entry in entries %}
+    <entry>
+        <id>{{ entry.id }}</id>
+        <title>{{ entry.title }}</title>
+        <updated>{{ entry.updated }}</updated>
+        <link rel="alternate" type="text/html" href="{{ entry.link }}" />
+        <author><name>{{ entry.author }}</name></author>
+        {%- if entry.summary %}
+        <summary type="text">{{ entry.summary }}</summary>
+        {%- endif %}
+        {%- if entry.content %}
+        <content type="text">{{ entry.content }}</content>
+        {%- endif %}
+    </entry>
+    {%- endfor %}
+</feed>

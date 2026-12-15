@@ -420,6 +420,7 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 let events = if invitations == 1 { "event" } else { "events" };
                 println!("{:>4}  {}  <{email}>  ({invitations} {events})", g.guest_id, g.name);
                 println!("      link: {}", g.link);
+                println!("      feed: {}", g.feed);
             }
         }
         Command::Invite { event, guest } => {
@@ -463,6 +464,7 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let g: GuestLink = client.post_empty(&format!("/guests/{guest}/rotate-link"))?;
             println!("New link for {} (the old one no longer works):", g.name);
             println!("{}", g.link);
+            println!("Their feed URL changed too: {}", g.feed);
         }
     }
     Ok(())

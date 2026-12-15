@@ -2,6 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use deadpool_r2d2::Pool;
 use duckdb::{Config, Connection, DuckdbConnectionManager};
+use jiff::{ZonedDateTime, tz::TimeZone};
 
 use crate::data;
 
@@ -17,6 +18,8 @@ pub struct AppState {
     pub public_url: Arc<str>,
     /// Shared secret the CLI must present to the admin API.
     pub admin_token: Arc<str>,
+    /// The zone event times are written in. Used to decide what "now" is.
+    pub tz: TimeZone,
 }
 
 impl AppState {
@@ -25,6 +28,7 @@ impl AppState {
         templates: minijinja::Environment<'static>,
         public_url: &str,
         admin_token: String,
+        tz: TimeZone,
     ) -> anyhow::Result<Self> {
         let mgr = DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default())?;
         let mgr = DuckManager::new(mgr, deadpool_r2d2::Runtime::Tokio1);
@@ -34,6 +38,7 @@ impl AppState {
             templates: Arc::new(templates),
             public_url: public_url.trim_end_matches('/').into(),
             admin_token: admin_token.into(),
+            tz,
         };
         state.db(data::init).await?;
         Ok(state)
@@ -49,6 +54,11 @@ impl AppState {
         conn.interact(f)
             .await
             .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
+    }
+
+    /// The current wall-clock time in the events' zone.
+    pub fn now(&self) -> ZonedDateTime {
+        ZonedDateTime::now().with_time_zone(self.tz.clone())
     }
 
     pub fn invite_link(&self, token: &str) -> String {

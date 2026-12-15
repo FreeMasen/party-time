@@ -3,7 +3,7 @@
 
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -12,7 +12,9 @@ use axum_extra::extract::{
     Form,
     cookie::{Cookie, CookieJar, SameSite},
 };
-use serde::Deserialize;
+use jiff::{ToSpan, ZonedDateTime, civil::DateTime};
+use minijinja::value::Serde;
+use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
 
 use crate::{data, state::AppState};
@@ -26,6 +28,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(home))
         .route("/i/{token}", get(accept_invite))
         .route("/events", get(events))
+        .route("/events/past", get(past_events))
         .route("/events/{id}/rsvp", post(rsvp))
         // Only stylesheets are served from disk, so nothing else in
         // `public/` is exposed by accident.
@@ -82,20 +85,133 @@ async fn accept_invite(
         .into_response())
 }
 
+/// Events that have been over for longer than this are left off the first
+/// page load and fetched lazily as the guest scrolls.
+const RECENT_DAYS: i64 = 7;
+/// How many past events each lazy-load request returns.
+const PAST_PAGE_SIZE: u32 = 10;
+
+/// An invitation as the templates see it.
+#[derive(Serialize)]
+struct InviteView {
+    id: i64,
+    title: String,
+    when: String,
+    location: String,
+    description: String,
+    response: Option<String>,
+    note: String,
+    over: bool,
+    #[serde(skip)]
+    over_at: DateTime,
+}
+
+impl InviteView {
+    fn new(invite: data::GuestInvite, now: DateTime) -> Self {
+        let e = invite.event;
+        Self {
+            over: e.over_at() <= now,
+            over_at: e.over_at(),
+            when: describe_when(e.starts_at, e.ends_at),
+            id: e.id,
+            title: e.title,
+            location: e.location,
+            description: e.description,
+            response: invite.response,
+            note: invite.note,
+        }
+    }
+
+    fn many(invites: Vec<data::GuestInvite>, now: DateTime) -> Vec<Self> {
+        invites.into_iter().map(|i| Self::new(i, now)).collect()
+    }
+}
+
+/// "Thursday, December 31, 2026 at 8:00 PM", plus the end time when there is
+/// one. The end only repeats the date when it's on a different day.
+fn describe_when(start: DateTime, end: Option<DateTime>) -> String {
+    const DATE: &str = "%A, %B %-d, %Y";
+    const TIME: &str = "%-I:%M %p";
+    let mut s = format!("{} at {}", start.strftime(DATE), start.strftime(TIME));
+    if let Some(end) = end {
+        if end.date() == start.date() {
+            s += &format!(" – {}", end.strftime(TIME));
+        } else {
+            s += &format!(" – {} at {}", end.strftime(DATE), end.strftime(TIME));
+        }
+    }
+    s
+}
+
+/// The boundary between "recent" and "past": anything over before this is
+/// lazy-loaded.
+fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
+    Ok(now.checked_sub(RECENT_DAYS.days())?.datetime())
+}
+
 async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar).await);
     };
+    let now = state.now();
+    let cutoff = recent_cutoff(&now)?;
     let guest_id = guest.id;
-    let invites = state
-        .db(move |c| data::invitations_for_guest(c, guest_id))
+    let (recent, has_past) = state
+        .db(move |c| {
+            let recent = data::recent_invitations(c, guest_id, cutoff)?;
+            // A zero-size page still reports whether any past events exist.
+            let has_past = data::past_invitations(c, guest_id, cutoff, 0, 0)?.has_more;
+            Ok((recent, has_past))
+        })
         .await?;
+    // Upcoming events go first, soonest first. Events that ended this week
+    // start the "past" section, newest first, so they line up with the
+    // lazily loaded older ones that follow.
+    let (mut ended, upcoming): (Vec<_>, Vec<_>) = InviteView::many(recent, now.datetime())
+        .into_iter()
+        .partition(|i| i.over);
+    ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
     let html = state
         .templates
         .get_template("events.html")?
         .render(minijinja::context! {
-            guest => minijinja::value::Serde(&guest),
-            invites => minijinja::value::Serde(&invites),
+            guest => Serde(&guest),
+            upcoming => Serde(upcoming),
+            recently_ended => Serde(ended),
+            has_older => has_past,
+        })?;
+    Ok(Html(html).into_response())
+}
+
+#[derive(Deserialize)]
+struct PastQuery {
+    #[serde(default)]
+    offset: u32,
+}
+
+/// An HTML fragment with the next page of past events, for the lazy loader
+/// on the events page.
+async fn past_events(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<PastQuery>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar).await);
+    };
+    let now = state.now();
+    let cutoff = recent_cutoff(&now)?;
+    let guest_id = guest.id;
+    let page = state
+        .db(move |c| data::past_invitations(c, guest_id, cutoff, q.offset, PAST_PAGE_SIZE))
+        .await?;
+    let next_offset = page.has_more.then(|| q.offset + PAST_PAGE_SIZE);
+    let html = state
+        .templates
+        .get_template("past_events.html")?
+        .render(minijinja::context! {
+            invites => Serde(InviteView::many(page.invites, now.datetime())),
+            next_offset => next_offset,
         })?;
     Ok(Html(html).into_response())
 }
@@ -123,13 +239,19 @@ async fn rsvp(
     }
     let note: String = form.note.trim().chars().take(MAX_NOTE_CHARS).collect();
     let guest_id = guest.id;
-    let updated = state
-        .db(move |c| data::set_rsvp(c, event_id, guest_id, &form.response, &note))
+    let now = state.now().datetime();
+    let outcome = state
+        .db(move |c| data::set_rsvp(c, event_id, guest_id, &form.response, &note, now))
         .await?;
-    if !updated {
-        return Ok(not_found().await);
-    }
-    Ok(Redirect::to("/events").into_response())
+    Ok(match outcome {
+        data::RsvpOutcome::Saved => Redirect::to("/events").into_response(),
+        data::RsvpOutcome::NotInvited => not_found().await,
+        data::RsvpOutcome::EventOver => (
+            StatusCode::CONFLICT,
+            Html("<h1>That event is already over</h1><p><a href=\"/events\">Back to your events</a></p>"),
+        )
+            .into_response(),
+    })
 }
 
 async fn not_found() -> Response {

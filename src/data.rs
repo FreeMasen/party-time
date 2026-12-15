@@ -1,7 +1,8 @@
 //! Database schema and queries. Every function here takes a plain
 //! `&mut Connection` so it can run inside the pool's `interact` closure.
 
-use duckdb::{Connection, OptionalExt, Row, params};
+use duckdb::{Connection, OptionalExt, Row, params, types::Type};
+use jiff::civil::DateTime;
 use serde::{Deserialize, Serialize};
 
 /// Idempotent schema setup, run at server start.
@@ -28,6 +29,8 @@ CREATE TABLE IF NOT EXISTS guests (
     token VARCHAR NOT NULL UNIQUE
 );
 
+ALTER TABLE events ADD COLUMN IF NOT EXISTS ends_at TIMESTAMP;
+
 CREATE TABLE IF NOT EXISTS invitations (
     event_id     BIGINT NOT NULL,
     guest_id     BIGINT NOT NULL,
@@ -51,29 +54,59 @@ pub fn new_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Event times are wall-clock times with no zone, in the server's
+/// configured time zone (see `AppState::tz`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub id: i64,
     pub title: String,
-    /// `YYYY-MM-DD HH:MM`, for the CLI.
-    pub starts_at: String,
-    /// Human-friendly, for guests: "Saturday, January 2, 2027 at 7:00 PM".
-    pub when: String,
+    pub starts_at: DateTime,
+    pub ends_at: Option<DateTime>,
     pub location: String,
     pub description: String,
 }
 
-const EVENT_COLS: &str = "e.id, e.title, \
-    strftime(e.starts_at, '%Y-%m-%d %H:%M'), \
-    strftime(e.starts_at, '%A, %B %-d, %Y at %-I:%M %p'), \
-    e.location, e.description";
+impl Event {
+    /// When the event is over. Events without an end time are treated as
+    /// over once they start.
+    pub fn over_at(&self) -> DateTime {
+        self.ends_at.unwrap_or(self.starts_at)
+    }
+}
+
+/// The SQL equivalent of `Event::over_at`.
+const OVER_AT: &str = "coalesce(e.ends_at, e.starts_at)";
+
+/// DuckDB TIMESTAMP <-> jiff goes through ISO 8601 text, which both sides
+/// parse and print without loss at second precision.
+const SQL_ISO: &str = "'%Y-%m-%dT%H:%M:%S'";
+
+fn event_cols() -> String {
+    format!(
+        "e.id, e.title, strftime(e.starts_at, {SQL_ISO}), strftime(e.ends_at, {SQL_ISO}), \
+         e.location, e.description"
+    )
+}
+
+fn parse_datetime(r: &Row<'_>, idx: usize) -> duckdb::Result<Option<DateTime>> {
+    let Some(text) = r.get::<_, Option<String>>(idx)? else {
+        return Ok(None);
+    };
+    text.parse()
+        .map(Some)
+        .map_err(|e| duckdb::Error::FromSqlConversionFailure(idx, Type::Text, Box::new(e)))
+}
 
 fn event_from_row(r: &Row<'_>) -> duckdb::Result<Event> {
     Ok(Event {
         id: r.get(0)?,
         title: r.get(1)?,
-        starts_at: r.get(2)?,
-        when: r.get(3)?,
+        starts_at: parse_datetime(r, 2)?.ok_or(duckdb::Error::InvalidColumnType(
+            2,
+            "starts_at".into(),
+            Type::Null,
+        ))?,
+        ends_at: parse_datetime(r, 3)?,
         location: r.get(4)?,
         description: r.get(5)?,
     })
@@ -117,35 +150,33 @@ pub struct Rsvp {
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
 
-/// Returns `None` when `starts_at` isn't a timestamp DuckDB can parse.
 pub fn create_event(
     c: &mut Connection,
     title: &str,
-    starts_at: &str,
+    starts_at: DateTime,
+    ends_at: Option<DateTime>,
     location: &str,
     description: &str,
-) -> anyhow::Result<Option<Event>> {
-    let valid: bool = c.query_row(
-        "SELECT TRY_CAST(? AS TIMESTAMP) IS NOT NULL",
-        [starts_at],
-        |r| r.get(0),
-    )?;
-    if !valid {
-        return Ok(None);
-    }
+) -> anyhow::Result<Event> {
     let id: i64 = c.query_row(
-        "INSERT INTO events (title, starts_at, location, description) \
-         VALUES (?, CAST(? AS TIMESTAMP), ?, ?) RETURNING id",
-        params![title, starts_at, location, description],
+        "INSERT INTO events (title, starts_at, ends_at, location, description) \
+         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?) RETURNING id",
+        params![
+            title,
+            starts_at.to_string(),
+            ends_at.map(|e| e.to_string()),
+            location,
+            description
+        ],
         |r| r.get(0),
     )?;
-    get_event(c, id)
+    get_event(c, id)?.ok_or_else(|| anyhow::anyhow!("event {id} vanished right after insert"))
 }
 
 pub fn get_event(c: &mut Connection, id: i64) -> anyhow::Result<Option<Event>> {
     Ok(c
         .query_row(
-            &format!("SELECT {EVENT_COLS} FROM events e WHERE e.id = ?"),
+            &format!("SELECT {} FROM events e WHERE e.id = ?", event_cols()),
             [id],
             event_from_row,
         )
@@ -154,21 +185,77 @@ pub fn get_event(c: &mut Connection, id: i64) -> anyhow::Result<Option<Event>> {
 
 pub fn list_events(c: &mut Connection) -> anyhow::Result<Vec<Event>> {
     let mut stmt = c.prepare(&format!(
-        "SELECT {EVENT_COLS} FROM events e ORDER BY e.starts_at"
+        "SELECT {} FROM events e ORDER BY e.starts_at",
+        event_cols()
     ))?;
     let rows = stmt.query_map([], event_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Invites a guest to an event, reusing the existing guest (and so their
-/// link) when the email matches one already on file. Inviting someone twice
-/// is a no-op. Returns `None` if the event doesn't exist.
-pub fn invite(
+pub enum CreateGuest {
+    Created(Guest),
+    /// Emails are unique; this is the guest who already has it.
+    EmailTaken(Guest),
+}
+
+pub fn create_guest(
     c: &mut Connection,
-    event_id: i64,
     name: &str,
     email: Option<&str>,
-) -> anyhow::Result<Option<Guest>> {
+) -> anyhow::Result<CreateGuest> {
+    let t = c.transaction()?;
+    if let Some(email) = email {
+        let existing = t
+            .query_row(
+                &format!("SELECT {GUEST_COLS} FROM guests WHERE email = ?"),
+                [email],
+                guest_from_row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(CreateGuest::EmailTaken(existing));
+        }
+    }
+    let guest = t.query_row(
+        &format!("INSERT INTO guests (name, email, token) VALUES (?, ?, ?) RETURNING {GUEST_COLS}"),
+        params![name, email, new_token()],
+        guest_from_row,
+    )?;
+    t.commit()?;
+    Ok(CreateGuest::Created(guest))
+}
+
+pub fn get_guest(c: &Connection, id: i64) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(
+            &format!("SELECT {GUEST_COLS} FROM guests WHERE id = ?"),
+            [id],
+            guest_from_row,
+        )
+        .optional()?)
+}
+
+/// Every guest, with how many events they're invited to.
+pub fn list_guests(c: &mut Connection) -> anyhow::Result<Vec<(Guest, i64)>> {
+    let mut stmt = c.prepare(
+        "SELECT g.id, g.name, g.email, g.token, count(i.event_id) \
+         FROM guests g LEFT JOIN invitations i ON i.guest_id = g.id \
+         GROUP BY ALL ORDER BY g.name, g.id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((guest_from_row(r)?, r.get(4)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub enum InviteOutcome {
+    Invited(Guest),
+    AlreadyInvited(Guest),
+    NoSuchEvent,
+    NoSuchGuest,
+}
+
+/// Invites an existing guest to an event. Their link stays the same, so it
+/// shows every event they're invited to.
+pub fn invite(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Result<InviteOutcome> {
     let t = c.transaction()?;
     let event_exists: bool = t.query_row(
         "SELECT count(*) > 0 FROM events WHERE id = ?",
@@ -176,32 +263,21 @@ pub fn invite(
         |r| r.get(0),
     )?;
     if !event_exists {
-        return Ok(None);
+        return Ok(InviteOutcome::NoSuchEvent);
     }
-    let existing = match email {
-        Some(email) => t
-            .query_row(
-                &format!("SELECT {GUEST_COLS} FROM guests WHERE email = ?"),
-                [email],
-                guest_from_row,
-            )
-            .optional()?,
-        None => None,
+    let Some(guest) = get_guest(&t, guest_id)? else {
+        return Ok(InviteOutcome::NoSuchGuest);
     };
-    let guest = match existing {
-        Some(g) => g,
-        None => t.query_row(
-            &format!("INSERT INTO guests (name, email, token) VALUES (?, ?, ?) RETURNING {GUEST_COLS}"),
-            params![name, email, new_token()],
-            guest_from_row,
-        )?,
-    };
-    t.execute(
+    let inserted = t.execute(
         "INSERT OR IGNORE INTO invitations (event_id, guest_id) VALUES (?, ?)",
-        params![event_id, guest.id],
+        params![event_id, guest_id],
     )?;
     t.commit()?;
-    Ok(Some(guest))
+    Ok(if inserted == 1 {
+        InviteOutcome::Invited(guest)
+    } else {
+        InviteOutcome::AlreadyInvited(guest)
+    })
 }
 
 pub fn guest_by_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
@@ -214,36 +290,108 @@ pub fn guest_by_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<
         .optional()?)
 }
 
-pub fn invitations_for_guest(c: &mut Connection, guest_id: i64) -> anyhow::Result<Vec<GuestInvite>> {
+fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
+    Ok(GuestInvite {
+        event: event_from_row(r)?,
+        response: r.get(6)?,
+        note: r.get(7)?,
+    })
+}
+
+fn guest_invite_cols() -> String {
+    format!("{}, i.response, i.note", event_cols())
+}
+
+/// The guest's invitations to events that are still upcoming, or were over
+/// at or after `over_since`, soonest first.
+pub fn recent_invitations(
+    c: &mut Connection,
+    guest_id: i64,
+    over_since: DateTime,
+) -> anyhow::Result<Vec<GuestInvite>> {
     let mut stmt = c.prepare(&format!(
-        "SELECT {EVENT_COLS}, i.response, i.note \
-         FROM invitations i JOIN events e ON e.id = i.event_id \
-         WHERE i.guest_id = ? ORDER BY e.starts_at"
+        "SELECT {} FROM invitations i JOIN events e ON e.id = i.event_id \
+         WHERE i.guest_id = ? AND {OVER_AT} >= CAST(? AS TIMESTAMP) \
+         ORDER BY e.starts_at, e.id",
+        guest_invite_cols()
     ))?;
-    let rows = stmt.query_map([guest_id], |r| {
-        Ok(GuestInvite {
-            event: event_from_row(r)?,
-            response: r.get(6)?,
-            note: r.get(7)?,
-        })
-    })?;
+    let rows = stmt.query_map(params![guest_id, over_since.to_string()], guest_invite_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Returns false if this guest isn't invited to this event.
+/// One page of the guest's invitations to events that were over before
+/// `over_before`, most recent first.
+pub struct PastPage {
+    pub invites: Vec<GuestInvite>,
+    pub has_more: bool,
+}
+
+pub fn past_invitations(
+    c: &mut Connection,
+    guest_id: i64,
+    over_before: DateTime,
+    offset: u32,
+    limit: u32,
+) -> anyhow::Result<PastPage> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {} FROM invitations i JOIN events e ON e.id = i.event_id \
+         WHERE i.guest_id = ? AND {OVER_AT} < CAST(? AS TIMESTAMP) \
+         ORDER BY {OVER_AT} DESC, e.id DESC \
+         LIMIT ? OFFSET ?",
+        guest_invite_cols()
+    ))?;
+    // Ask for one extra row to learn whether another page exists.
+    let rows = stmt.query_map(
+        params![guest_id, over_before.to_string(), limit + 1, offset],
+        guest_invite_from_row,
+    )?;
+    let mut invites: Vec<GuestInvite> = rows.collect::<Result<_, _>>()?;
+    let has_more = invites.len() > limit as usize;
+    invites.truncate(limit as usize);
+    Ok(PastPage { invites, has_more })
+}
+
+pub enum RsvpOutcome {
+    Saved,
+    NotInvited,
+    EventOver,
+}
+
+/// Records a guest's answer, unless the event is already over at `now`.
 pub fn set_rsvp(
     c: &mut Connection,
     event_id: i64,
     guest_id: i64,
     response: &str,
     note: &str,
-) -> anyhow::Result<bool> {
-    let changed = c.execute(
-        "UPDATE invitations SET response = ?, note = ?, responded_at = current_timestamp \
-         WHERE event_id = ? AND guest_id = ?",
-        params![response, note, event_id, guest_id],
-    )?;
-    Ok(changed == 1)
+    now: DateTime,
+) -> anyhow::Result<RsvpOutcome> {
+    let t = c.transaction()?;
+    let over: Option<bool> = t
+        .query_row(
+            &format!(
+                "SELECT {OVER_AT} <= CAST(? AS TIMESTAMP) \
+                 FROM invitations i JOIN events e ON e.id = i.event_id \
+                 WHERE i.event_id = ? AND i.guest_id = ?"
+            ),
+            params![now.to_string(), event_id, guest_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let outcome = match over {
+        None => RsvpOutcome::NotInvited,
+        Some(true) => RsvpOutcome::EventOver,
+        Some(false) => {
+            t.execute(
+                "UPDATE invitations SET response = ?, note = ?, responded_at = current_timestamp \
+                 WHERE event_id = ? AND guest_id = ?",
+                params![response, note, event_id, guest_id],
+            )?;
+            RsvpOutcome::Saved
+        }
+    };
+    t.commit()?;
+    Ok(outcome)
 }
 
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {

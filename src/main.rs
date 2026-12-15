@@ -6,8 +6,9 @@ use std::{
 use anyhow::{Context, bail};
 use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
+use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{GuestLink, NewEvent, NewInvite, RsvpRow},
+    admin::{GuestLink, GuestSummary, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -46,19 +47,25 @@ enum Command {
         /// Base URL used in invite links, e.g. https://mashton.party
         #[arg(long, env = "PARTY_PUBLIC_URL", default_value = "http://localhost:6565")]
         public_url: String,
+        /// IANA time zone that event times are in, e.g. America/Chicago.
+        /// Defaults to this machine's zone.
+        #[arg(long, env = "PARTY_TZ")]
+        timezone: Option<String>,
     },
     /// Manage events.
     #[command(subcommand)]
     Event(EventCommand),
-    /// Invite someone to an event and print their link.
+    /// Manage guests.
+    #[command(subcommand)]
+    Guest(GuestCommand),
+    /// Invite a guest to an event and print their link. Each guest has one
+    /// link that shows all of their events.
     Invite {
         #[arg(long)]
         event: i64,
+        /// Guest ID, from `guest add` or `guest list`.
         #[arg(long)]
-        name: String,
-        /// Guests with the same email share one link across events.
-        #[arg(long)]
-        email: Option<String>,
+        guest: i64,
     },
     /// Show who's coming to an event, with their links.
     Rsvps {
@@ -79,8 +86,12 @@ enum EventCommand {
         #[arg(long)]
         title: String,
         /// Start time, e.g. "2027-01-02 19:00"
-        #[arg(long)]
-        when: String,
+        #[arg(long, value_parser = parse_datetime)]
+        when: DateTime,
+        /// End time, e.g. "2027-01-02 23:00". Without one, the event counts
+        /// as over once it starts.
+        #[arg(long, value_parser = parse_datetime)]
+        ends: Option<DateTime>,
         #[arg(long, default_value = "")]
         location: String,
         #[arg(long, default_value = "")]
@@ -90,15 +101,43 @@ enum EventCommand {
     List,
 }
 
+#[derive(Subcommand)]
+enum GuestCommand {
+    /// Create a guest and print their ID and link.
+    Add {
+        #[arg(long)]
+        name: String,
+        /// Optional; no two guests can share one.
+        #[arg(long)]
+        email: Option<String>,
+    },
+    /// List all guests with their IDs and links.
+    List,
+}
+
+/// Accepts "2027-01-02 19:00" as well as ISO 8601's "2027-01-02T19:00".
+fn parse_datetime(s: &str) -> Result<DateTime, String> {
+    s.trim()
+        .replacen(' ', "T", 1)
+        .parse()
+        .map_err(|e| format!("expected a date and time like \"2027-01-02 19:00\": {e}"))
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { listen, admin_listen, db, public_url } => {
+        Command::Serve { listen, admin_listen, db, public_url, timezone } => {
+            let tz = match timezone {
+                Some(name) => TimeZone::get(&name)
+                    .with_context(|| format!("unknown time zone {name:?}"))?,
+                None => TimeZone::system(),
+            };
             tokio::runtime::Runtime::new()?.block_on(serve(
                 listen,
                 admin_listen,
                 &db,
                 &public_url,
+                tz,
                 &cli.admin_token_file,
             ))
         }
@@ -114,6 +153,7 @@ async fn serve(
     admin_listen: SocketAddr,
     db: &Path,
     public_url: &str,
+    tz: TimeZone,
     token_file: &Path,
 ) -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -135,7 +175,11 @@ async fn serve(
 
     let mut templates = minijinja::Environment::new();
     templates.set_loader(minijinja::path_loader("public/templates"));
-    let state = AppState::new(db, templates, public_url, admin_token)
+    tracing::info!(
+        "event times are in {}",
+        tz.iana_name().unwrap_or("this machine's local time zone")
+    );
+    let state = AppState::new(db, templates, public_url, admin_token, tz)
         .await
         .with_context(|| format!("opening database {}", db.display()))?;
 
@@ -180,15 +224,24 @@ fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
     }
 }
 
+/// "2026-12-31 20:00 → 2027-01-01 01:00", compact for the terminal.
+fn describe_span(e: &Event) -> String {
+    const FMT: &str = "%Y-%m-%d %H:%M";
+    match e.ends_at {
+        Some(end) => format!("{} → {}", e.starts_at.strftime(FMT), end.strftime(FMT)),
+        None => e.starts_at.strftime(FMT).to_string(),
+    }
+}
+
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
         Command::Serve { .. } => unreachable!("handled in main"),
-        Command::Event(EventCommand::Add { title, when, location, description }) => {
+        Command::Event(EventCommand::Add { title, when, ends, location, description }) => {
             let event: Event = client.post(
                 "/events",
-                &NewEvent { title, starts_at: when, location, description },
+                &NewEvent { title, starts_at: when, ends_at: ends, location, description },
             )?;
-            println!("Created event {}: {} ({})", event.id, event.title, event.when);
+            println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
         }
         Command::Event(EventCommand::List) => {
             let events: Vec<Event> = client.get("/events")?;
@@ -196,13 +249,37 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 println!("No events yet. Create one with `party-time event add`.");
             }
             for e in events {
-                println!("{:>4}  {}  {}  {}", e.id, e.starts_at, e.title, e.location);
+                println!("{:>4}  {:<33}  {}  {}", e.id, describe_span(&e), e.title, e.location);
             }
         }
-        Command::Invite { event, name, email } => {
-            let g: GuestLink = client.post("/invites", &NewInvite { event_id: event, name, email })?;
-            println!("Invited {} (guest {}). Send them this link:", g.name, g.guest_id);
-            println!("{}", g.link);
+        Command::Guest(GuestCommand::Add { name, email }) => {
+            let g: GuestLink = client.post("/guests", &NewGuest { name, email })?;
+            println!("Created guest {}: {}", g.guest_id, g.name);
+            println!("Invite them with `party-time invite --event <ID> --guest {}`", g.guest_id);
+            println!("Their link: {}", g.link);
+        }
+        Command::Guest(GuestCommand::List) => {
+            let guests: Vec<GuestSummary> = client.get("/guests")?;
+            if guests.is_empty() {
+                println!("No guests yet. Create one with `party-time guest add`.");
+            }
+            for GuestSummary { guest: g, invitations } in guests {
+                let email = g.email.as_deref().unwrap_or("-");
+                let events = if invitations == 1 { "event" } else { "events" };
+                println!("{:>4}  {}  <{email}>  ({invitations} {events})", g.guest_id, g.name);
+                println!("      link: {}", g.link);
+            }
+        }
+        Command::Invite { event, guest } => {
+            let r: InviteResult =
+                client.post("/invites", &NewInvite { event_id: event, guest_id: guest })?;
+            let g = r.guest;
+            if r.already_invited {
+                println!("{} (guest {}) was already invited to event {event}.", g.name, g.guest_id);
+            } else {
+                println!("Invited {} (guest {}) to event {event}.", g.name, g.guest_id);
+            }
+            println!("Their link (same for all their events): {}", g.link);
         }
         Command::Rsvps { event } => {
             let rows: Vec<RsvpRow> = client.get(&format!("/events/{event}/rsvps"))?;

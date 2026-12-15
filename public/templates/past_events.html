@@ -1,0 +1,8 @@
+{#- A fragment, not a page: the events page's lazy loader swaps it in for
+    the button that requested it. -#}
+{% for invite in invites %}
+{% include "_invite.html" %}
+{% endfor %}
+{% if next_offset is not none %}
+<button type="button" class="load-past" data-next="/events/past?offset={{ next_offset }}">Load more past events</button>
+{% endif %}

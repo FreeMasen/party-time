@@ -13,6 +13,7 @@ use axum_extra::{
     TypedHeader,
     headers::{Authorization, authorization::Bearer},
 };
+use jiff::civil::DateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{data, state::AppState};
@@ -22,7 +23,9 @@ use crate::{data, state::AppState};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NewEvent {
     pub title: String,
-    pub starts_at: String,
+    pub starts_at: DateTime,
+    #[serde(default)]
+    pub ends_at: Option<DateTime>,
     #[serde(default)]
     pub location: String,
     #[serde(default)]
@@ -30,10 +33,27 @@ pub struct NewEvent {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct NewInvite {
-    pub event_id: i64,
+pub struct NewGuest {
     pub name: String,
     pub email: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GuestSummary {
+    pub guest: GuestLink,
+    pub invitations: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewInvite {
+    pub event_id: i64,
+    pub guest_id: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct InviteResult {
+    pub guest: GuestLink,
+    pub already_invited: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +82,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
+        .route("/guests", get(list_guests).post(create_guest))
         .route("/invites", post(invite))
         .route("/guests/{id}/rotate-link", post(rotate_link))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
@@ -96,23 +117,31 @@ async fn create_event(
     if title.is_empty() {
         return Err(ApiError::bad_request("title can't be empty"));
     }
+    if new.ends_at.is_some_and(|end| end <= new.starts_at) {
+        return Err(ApiError::bad_request("the end time must be after the start time"));
+    }
     let event = state
         .db(move |c| {
-            data::create_event(c, &title, new.starts_at.trim(), new.location.trim(), new.description.trim())
+            data::create_event(
+                c,
+                &title,
+                new.starts_at,
+                new.ends_at,
+                new.location.trim(),
+                new.description.trim(),
+            )
         })
         .await?;
-    event
-        .map(Json)
-        .ok_or_else(|| ApiError::bad_request("couldn't parse the start time; use e.g. \"2027-01-02 19:00\""))
+    Ok(Json(event))
 }
 
 async fn list_events(State(state): State<AppState>) -> Result<Json<Vec<data::Event>>, ApiError> {
     Ok(Json(state.db(data::list_events).await?))
 }
 
-async fn invite(
+async fn create_guest(
     State(state): State<AppState>,
-    Json(new): Json<NewInvite>,
+    Json(new): Json<NewGuest>,
 ) -> Result<Json<GuestLink>, ApiError> {
     let name = new.name.trim().to_string();
     if name.is_empty() {
@@ -122,12 +151,52 @@ async fn invite(
         .email
         .map(|e| e.trim().to_lowercase())
         .filter(|e| !e.is_empty());
-    let event_id = new.event_id;
-    let guest = state
-        .db(move |c| data::invite(c, event_id, &name, email.as_deref()))
+    match state
+        .db(move |c| data::create_guest(c, &name, email.as_deref()))
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))?;
-    Ok(Json(guest_link(&state, guest)))
+    {
+        data::CreateGuest::Created(guest) => Ok(Json(guest_link(&state, guest))),
+        data::CreateGuest::EmailTaken(existing) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} is already guest {} ({}); invite them with --guest {}",
+                existing.email.as_deref().unwrap_or_default(),
+                existing.id,
+                existing.name,
+                existing.id
+            ),
+        )),
+    }
+}
+
+async fn list_guests(State(state): State<AppState>) -> Result<Json<Vec<GuestSummary>>, ApiError> {
+    let guests = state.db(data::list_guests).await?;
+    Ok(Json(
+        guests
+            .into_iter()
+            .map(|(g, invitations)| GuestSummary { guest: guest_link(&state, g), invitations })
+            .collect(),
+    ))
+}
+
+async fn invite(
+    State(state): State<AppState>,
+    Json(new): Json<NewInvite>,
+) -> Result<Json<InviteResult>, ApiError> {
+    let NewInvite { event_id, guest_id } = new;
+    let (guest, already_invited) = match state.db(move |c| data::invite(c, event_id, guest_id)).await? {
+        data::InviteOutcome::Invited(g) => (g, false),
+        data::InviteOutcome::AlreadyInvited(g) => (g, true),
+        data::InviteOutcome::NoSuchEvent => {
+            return Err(ApiError::not_found(format!("no event with id {event_id}")));
+        }
+        data::InviteOutcome::NoSuchGuest => {
+            return Err(ApiError::not_found(format!(
+                "no guest with id {guest_id}; create one with `party-time guest add`"
+            )));
+        }
+    };
+    Ok(Json(InviteResult { guest: guest_link(&state, guest), already_invited }))
 }
 
 async fn rsvps(

@@ -1,0 +1,36 @@
+<article class="event{% if invite.over %} event-over{% endif %}">
+    <h2 class="event-title">{{ invite.title }}</h2>
+    <p class="event-time"><strong>When:</strong> {{ invite.when }}</p>
+    {% if invite.location %}
+    <p class="event-location"><strong>Where:</strong> {{ invite.location }}</p>
+    {% endif %}
+    {% if invite.description %}
+    <p class="event-description">{{ invite.description }}</p>
+    {% endif %}
+    {% if invite.over %}
+    <p class="event-response">
+        {% if invite.response == "yes" %}You went.
+        {% elif invite.response == "maybe" %}You said maybe.
+        {% elif invite.response == "no" %}You couldn't make it.
+        {% else %}You didn't RSVP.{% endif %}
+    </p>
+    {% else %}
+    <form method="post" action="/events/{{ invite.id }}/rsvp">
+        <fieldset>
+            <legend>Will you be there?</legend>
+            {% for value, label in [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]] %}
+            <label>
+                <input type="radio" name="response" value="{{ value }}" required
+                    {% if invite.response == value %}checked{% endif %} />
+                {{ label }}
+            </label>
+            {% endfor %}
+        </fieldset>
+        <label>
+            Note for the host (optional)
+            <textarea name="note" maxlength="1000">{{ invite.note }}</textarea>
+        </label>
+        <button type="submit">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
+    </form>
+    {% endif %}
+</article>

@@ -13,37 +13,66 @@
             <p>Hi {{ guest.name }}!</p>
         </header>
         <main>
-            {% for invite in invites %}
-            <article class="event">
-                <h2 class="event-title">{{ invite.event.title }}</h2>
-                <p class="event-time"><strong>When:</strong> {{ invite.event.when }}</p>
-                {% if invite.event.location %}
-                <p class="event-location"><strong>Where:</strong> {{ invite.event.location }}</p>
-                {% endif %}
-                {% if invite.event.description %}
-                <p class="event-description">{{ invite.event.description }}</p>
-                {% endif %}
-                <form method="post" action="/events/{{ invite.event.id }}/rsvp">
-                    <fieldset>
-                        <legend>Will you be there?</legend>
-                        {% for value, label in [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]] %}
-                        <label>
-                            <input type="radio" name="response" value="{{ value }}" required
-                                {% if invite.response == value %}checked{% endif %} />
-                            {{ label }}
-                        </label>
-                        {% endfor %}
-                    </fieldset>
-                    <label>
-                        Note for the host (optional)
-                        <textarea name="note" maxlength="1000">{{ invite.note }}</textarea>
-                    </label>
-                    <button type="submit">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
-                </form>
-            </article>
+            {% for invite in upcoming %}
+            {% include "_invite.html" %}
             {% else %}
-            <p>You don't have any invitations right now.</p>
+            <p>You don't have any upcoming invitations right now.</p>
             {% endfor %}
+
+            {% if recently_ended or has_older %}
+            <section id="past-events">
+                <h2>Past events</h2>
+                {% for invite in recently_ended %}
+                {% include "_invite.html" %}
+                {% endfor %}
+                {% if has_older %}
+                <button type="button" class="load-past" data-next="/events/past?offset=0">Show older events</button>
+                {% endif %}
+            </section>
+            {% endif %}
         </main>
+        <script type="module">
+            // Past events load in pages: automatically when a "load" button
+            // scrolls into view, or when it's clicked.
+            const observer = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    if (entry.isIntersecting) {
+                        observer.unobserve(entry.target);
+                        loadPast(entry.target);
+                    }
+                }
+            }, { rootMargin: "200px" });
+
+            /** @param button {HTMLButtonElement} */
+            async function loadPast(button) {
+                if (button.disabled) return;
+                button.disabled = true;
+                button.textContent = "Loading…";
+                try {
+                    const resp = await fetch(button.dataset.next, { credentials: "same-origin" });
+                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                    const fragment = document.createElement("template");
+                    fragment.innerHTML = await resp.text();
+                    button.replaceWith(fragment.content);
+                    const next = document.querySelector("button.load-past");
+                    if (next) observer.observe(next);
+                } catch (err) {
+                    console.error("loading past events failed", err);
+                    button.disabled = false;
+                    button.textContent = "Couldn't load past events. Try again";
+                }
+            }
+
+            document.addEventListener("click", (event) => {
+                const button = event.target.closest("button.load-past");
+                if (button) {
+                    observer.unobserve(button);
+                    loadPast(button);
+                }
+            });
+
+            const first = document.querySelector("button.load-past");
+            if (first) observer.observe(first);
+        </script>
     </body>
 </html>

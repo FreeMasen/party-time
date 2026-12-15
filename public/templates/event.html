@@ -1,61 +1,58 @@
-<!DOCTYPE html>
-<html lang="en">
-    <head>
-        <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>{{ invite.title }} · Party Party Party</title>
-        <link rel="stylesheet" href="https://cdn.simplecss.org/simple.min.css" />
-        <link rel="stylesheet" href="/css/style.css" />
-    </head>
-    <body>
-        <header>
-            <nav><a href="/events">← All your events</a></nav>
-            <h1>{{ invite.title }}</h1>
-        </header>
-        <main>
-            <article id="event-{{ invite.id }}" class="event{% if invite.over %} event-over{% endif %}">
-                <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
-                <p class="event-time"><strong>When:</strong> {{ invite.when }}</p>
-                {% if invite.location %}
-                <p class="event-location"><strong>Where:</strong> {{ invite.location }}</p>
-                {% endif %}
-                {% set rsvp_from = "event" %}
-                {% include "_rsvp.html" %}
-                {% if description_html %}
-                <section class="event-description">
-                    {{ description_html }}
-                </section>
-                {% endif %}
-            </article>
+{% extends "base.html" %}
+{% from "macros.html" import rsvp %}
 
-            <section id="comments" class="comments">
-                <h2>Comments</h2>
-                {% for comment in comments %}
-                <div class="comment{% if comment.private %} comment-private{% endif %}">
-                    <p class="comment-meta">
-                        <strong>{% if comment.mine %}You{% else %}{{ comment.author }}{% endif %}</strong>
-                        · {{ comment.submitted }}
-                        {% if comment.private %}
-                        <mark>Private: only {% if comment.mine %}you{% else %}{{ comment.author }}{% endif %} and the hosts can see this</mark>
-                        {% endif %}
-                    </p>
-                    <p class="comment-content">{{ comment.content }}</p>
-                </div>
-                {% else %}
-                <p class="comment-empty">No comments yet.</p>
-                {% endfor %}
-                <form method="post" action="/events/{{ invite.id }}/comments">
-                    <label>
-                        Add a comment
-                        <textarea name="content" maxlength="2000" required></textarea>
-                    </label>
-                    <label>
-                        <input type="checkbox" name="private" />
-                        Private (only the hosts will see it)
-                    </label>
-                    <button type="submit">Post comment</button>
-                </form>
-            </section>
-        </main>
-    </body>
-</html>
+{% block title %}{{ invite.title }} · {{ super() }}{% endblock %}
+
+{% block header %}
+<nav class="{{ cls.nav }}">
+    {% if cls.nav_left %}<div class="{{ cls.nav_left }}">{% endif %}
+    <a href="/events">← All your events</a>
+    {% if cls.nav_left %}</div>{% endif %}
+</nav>
+<h1>{{ invite.title }}</h1>
+{% endblock %}
+
+{% block content %}
+<article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}">
+    <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
+    <p class="event-time"><strong>When:</strong> {{ invite.when }}</p>
+    {% if invite.location %}
+    <p class="event-location"><strong>Where:</strong> {{ invite.location }}</p>
+    {% endif %}
+    {{ rsvp(invite, from="event") }}
+    {% if description_html %}
+    <section class="event-description">
+        {{ description_html }}
+    </section>
+    {% endif %}
+</article>
+
+<section id="comments" class="comments">
+    <h2>Comments</h2>
+    {% for comment in comments %}
+    <div class="comment{% if comment.private %} comment-private{% endif %}">
+        <p class="comment-meta">
+            <strong>{% if comment.mine %}You{% else %}{{ comment.author }}{% endif %}</strong>
+            <span class="{{ cls.muted }}">· {{ comment.submitted }}</span>
+            {% if comment.private %}
+            <mark>Private: only {% if comment.mine %}you{% else %}{{ comment.author }}{% endif %} and the hosts can see this</mark>
+            {% endif %}
+        </p>
+        <p class="comment-content">{{ comment.content }}</p>
+    </div>
+    {% else %}
+    <p class="comment-empty">No comments yet.</p>
+    {% endfor %}
+    <form method="post" action="/events/{{ invite.id }}/comments">
+        <label>
+            Add a comment
+            <textarea name="content" class="{{ cls.textarea }}" maxlength="2000" required></textarea>
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="private" />
+            <span>Private (only the hosts will see it)</span>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Post comment</button>
+    </form>
+</section>
+{% endblock %}

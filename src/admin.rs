@@ -41,6 +41,19 @@ pub struct HostChangeBody {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct SetCss {
+    /// A preset name or a stylesheet URL.
+    pub spec: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CssInfo {
+    pub current: crate::css::CssChoice,
+    /// (name, URL) for every preset.
+    pub presets: Vec<(String, String)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NewGuest {
     pub name: String,
     pub email: Option<String>,
@@ -99,6 +112,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
         .route("/events/{id}/comments", get(comments))
+        .route("/css", get(get_css).post(set_css))
         .route("/events/{id}/hosts", post(add_host))
         .route("/events/{id}/hosts/remove", post(remove_host))
         .route("/guests", get(list_guests).post(create_guest))
@@ -284,6 +298,31 @@ async fn comments(
             })
             .collect(),
     ))
+}
+
+fn css_info(state: &AppState) -> CssInfo {
+    CssInfo {
+        current: state.css(),
+        presets: crate::css::PRESETS
+            .iter()
+            .map(|p| (p.name.to_string(), p.url.to_string()))
+            .collect(),
+    }
+}
+
+async fn get_css(State(state): State<AppState>) -> Json<CssInfo> {
+    Json(css_info(&state))
+}
+
+/// Switches the site's CSS framework. Pages pick it up on their next load.
+async fn set_css(
+    State(state): State<AppState>,
+    Json(body): Json<SetCss>,
+) -> Result<Json<CssInfo>, ApiError> {
+    let choice = crate::css::CssChoice::new(&body.spec)
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    state.set_css(choice).await?;
+    Ok(Json(css_info(&state)))
 }
 
 async fn add_host(

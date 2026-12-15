@@ -1,10 +1,13 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use deadpool_r2d2::Pool;
 use duckdb::{Config, Connection, DuckdbConnectionManager};
 use jiff::{ZonedDateTime, tz::TimeZone};
 
-use crate::data;
+use crate::{css::CssChoice, data};
 
 type DuckManager = deadpool_r2d2::Manager<DuckdbConnectionManager>;
 type DuckPool = deadpool_r2d2::Pool<DuckManager>;
@@ -20,6 +23,8 @@ pub struct AppState {
     pub admin_token: Arc<str>,
     /// The zone event times are written in. Used to decide what "now" is.
     pub tz: TimeZone,
+    /// The CSS framework pages load. Changed live by `party-time css set`.
+    css: Arc<RwLock<CssChoice>>,
 }
 
 impl AppState {
@@ -39,12 +44,32 @@ impl AppState {
             public_url: public_url.trim_end_matches('/').into(),
             admin_token: admin_token.into(),
             tz,
+            css: Arc::new(RwLock::new(CssChoice::default_choice())),
         };
         state.db(data::init).await?;
         if let Some(reason) = state.db(|c| data::not_ready_reason(c)).await? {
             anyhow::bail!("the database isn't set up yet ({reason}); run `party-time init` first");
         }
+        if let Some(spec) = state.db(|c| data::get_setting(c, data::CSS_KEY)).await? {
+            match CssChoice::new(&spec) {
+                Ok(choice) => *state.css.write().unwrap() = choice,
+                // Only possible if a preset was removed from css.rs.
+                Err(e) => tracing::warn!("ignoring saved CSS setting: {e:#}"),
+            }
+        }
         Ok(state)
+    }
+
+    pub fn css(&self) -> CssChoice {
+        self.css.read().unwrap().clone()
+    }
+
+    /// Switches the CSS framework, saving it so it survives restarts.
+    pub async fn set_css(&self, choice: CssChoice) -> anyhow::Result<()> {
+        let spec = choice.spec.clone();
+        self.db(move |c| data::set_setting(c, data::CSS_KEY, &spec)).await?;
+        *self.css.write().unwrap() = choice;
+        Ok(())
     }
 
     /// Runs `f` with a pooled connection on a blocking thread.

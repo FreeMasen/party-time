@@ -1,0 +1,34 @@
+{#- 404s, unknown or rotated invite links, and pages a guest isn't invited
+    to. Deliberately says nothing about why, so it doesn't reveal which
+    events or links exist. -#}
+{% extends "base.html" %}
+
+{% block title %}{{ title }}{% endblock %}
+
+{% block head %}
+<style>
+    #trombone {
+        font-size: 255pt;
+        text-align: center;
+        width: 100%;
+        display: block;
+        cursor: default;
+    }
+</style>
+{% endblock %}
+
+{% block header %}<h1>{{ title }}</h1>{% endblock %}
+
+{% block content %}
+<span id="trombone">🪊</span>
+{% endblock %}
+
+{% block scripts %}
+<script type="module">
+    document
+        .getElementById("trombone")
+        .addEventListener("click", () => {
+            window.speechSynthesis.speak(new SpeechSynthesisUtterance("womp... womp"));
+        });
+</script>
+{% endblock %}

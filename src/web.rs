@@ -3,8 +3,10 @@
 
 use axum::{
     Router,
+    body::Body,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
+    middleware,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -20,7 +22,6 @@ use tower_http::services::ServeDir;
 use crate::{data, state::AppState};
 
 const GUEST_COOKIE: &str = "party_guest";
-const NOT_FOUND_PAGE: &str = "public/not-found.html";
 const MAX_COMMENT_CHARS: usize = 2000;
 
 pub fn router(state: AppState) -> Router {
@@ -35,8 +36,9 @@ pub fn router(state: AppState) -> Router {
         // Only stylesheets are served from disk, so nothing else in
         // `public/` is exposed by accident.
         .nest_service("/css", ServeDir::new("public/css"))
-        .fallback(|| async { not_found().await })
-        .method_not_allowed_fallback(|| async { not_found().await })
+        .fallback(|| async { ErrorPage::not_found() })
+        .method_not_allowed_fallback(|| async { ErrorPage::not_found() })
+        .layer(middleware::map_response_with_state(state.clone(), render_error_pages))
         .with_state(state)
 }
 
@@ -50,14 +52,14 @@ async fn current_guest(state: &AppState, jar: &CookieJar) -> Result<Option<data:
 }
 
 /// Not found, plus forget any stale guest cookie.
-async fn unknown_guest(jar: CookieJar) -> Response {
-    (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), not_found().await).into_response()
+fn unknown_guest(jar: CookieJar) -> Response {
+    (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), ErrorPage::not_found()).into_response()
 }
 
 async fn home(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
     Ok(match current_guest(&state, &jar).await? {
         Some(_) => Redirect::to("/events").into_response(),
-        None => unknown_guest(jar).await,
+        None => unknown_guest(jar),
     })
 }
 
@@ -68,7 +70,7 @@ async fn accept_invite(
 ) -> Result<Response, WebError> {
     let guest = state.db(move |c| data::guest_by_token(c, &token)).await?;
     let Some(guest) = guest else {
-        return Ok(unknown_guest(jar).await);
+        return Ok(unknown_guest(jar));
     };
     let cookie = Cookie::build((GUEST_COOKIE, guest.token))
         .path("/")
@@ -222,7 +224,7 @@ fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
 
 async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar).await);
+        return Ok(unknown_guest(jar));
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
@@ -242,16 +244,16 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
         .into_iter()
         .partition(|i| i.over);
     ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
-    let html = state
-        .templates
-        .get_template("events.html")?
-        .render(minijinja::context! {
+    render(
+        &state,
+        "events.html",
+        minijinja::context! {
             guest => Serde(&guest),
             upcoming => Serde(upcoming),
             recently_ended => Serde(ended),
             has_older => has_past,
-        })?;
-    Ok(Html(html).into_response())
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -268,7 +270,7 @@ async fn past_events(
     Query(q): Query<PastQuery>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar).await);
+        return Ok(unknown_guest(jar));
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
@@ -277,14 +279,14 @@ async fn past_events(
         .db(move |c| data::past_invitations(c, guest_id, cutoff, q.offset, PAST_PAGE_SIZE))
         .await?;
     let next_offset = page.has_more.then(|| q.offset + PAST_PAGE_SIZE);
-    let html = state
-        .templates
-        .get_template("past_events.html")?
-        .render(minijinja::context! {
+    render(
+        &state,
+        "past_events.html",
+        minijinja::context! {
             invites => Serde(invite_views(page.invites, &guest.name, now.datetime())),
             next_offset => next_offset,
-        })?;
-    Ok(Html(html).into_response())
+        },
+    )
 }
 
 /// One event's page: the details, the rendered description and the
@@ -295,7 +297,7 @@ async fn event_page(
     Path(event_id): Path<i64>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar).await);
+        return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
     let found = state
@@ -308,7 +310,7 @@ async fn event_page(
         })
         .await?;
     let Some((invite, comments)) = found else {
-        return Ok(not_found().await);
+        return Ok(ErrorPage::not_found().into_response());
     };
     let now = state.now();
     let description_html = render_markdown(&invite.event.description);
@@ -316,16 +318,16 @@ async fn event_page(
         .into_iter()
         .map(|c| CommentView::new(c, guest_id, &state.tz))
         .collect();
-    let html = state
-        .templates
-        .get_template("event.html")?
-        .render(minijinja::context! {
+    render(
+        &state,
+        "event.html",
+        minijinja::context! {
             guest => Serde(&guest),
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime())),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
-        })?;
-    Ok(Html(html).into_response())
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -356,10 +358,11 @@ async fn rsvp(
     // The guest cookie is SameSite=Lax, so browsers won't attach it to a
     // cross-site POST. That's the CSRF protection for this form.
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar).await);
+        return Ok(unknown_guest(jar));
     };
     if !data::RESPONSES.contains(&form.response.as_str()) {
-        return Ok((StatusCode::BAD_REQUEST, "response must be yes, no or maybe").into_response());
+        let page = ErrorPage::bad_request("Pick yes, no or maybe.", format!("/events/{event_id}"));
+        return Ok(page.into_response());
     }
     let guest_id = guest.id;
     let now = state.now().datetime();
@@ -370,12 +373,8 @@ async fn rsvp(
     Ok(match outcome {
         data::RsvpOutcome::Saved if form.from == "event" => back_to_event_page(event_id, ""),
         data::RsvpOutcome::Saved => back_to_list(event_id),
-        data::RsvpOutcome::NotInvited => not_found().await,
-        data::RsvpOutcome::EventOver => (
-            StatusCode::CONFLICT,
-            Html("<h1>That event is already over</h1><p><a href=\"/events\">Back to your events</a></p>"),
-        )
-            .into_response(),
+        data::RsvpOutcome::NotInvited => ErrorPage::not_found().into_response(),
+        data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id).into_response(),
     })
 }
 
@@ -395,18 +394,16 @@ async fn add_comment(
 ) -> Result<Response, WebError> {
     // Same CSRF story as RSVPs: the SameSite=Lax cookie isn't sent cross-site.
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar).await);
+        return Ok(unknown_guest(jar));
     };
     let content = form.content.trim().to_string();
+    let back = format!("/events/{event_id}#comments");
     if content.is_empty() {
-        return Ok((StatusCode::BAD_REQUEST, "comments can't be empty").into_response());
+        return Ok(ErrorPage::bad_request("Comments can't be empty.", back).into_response());
     }
     if content.chars().count() > MAX_COMMENT_CHARS {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            format!("comments can be at most {MAX_COMMENT_CHARS} characters"),
-        )
-            .into_response());
+        let message = format!("Comments can be at most {MAX_COMMENT_CHARS} characters.");
+        return Ok(ErrorPage::bad_request(message, back).into_response());
     }
     let private = form.private.is_some();
     let guest_id = guest.id;
@@ -415,20 +412,131 @@ async fn add_comment(
         .db(move |c| data::add_comment(c, event_id, guest_id, &content, private, now))
         .await?;
     if !added {
-        return Ok(not_found().await);
+        return Ok(ErrorPage::not_found().into_response());
     }
     Ok(back_to_event_page(event_id, "#comments"))
 }
 
-async fn not_found() -> Response {
-    let body = tokio::fs::read_to_string(NOT_FOUND_PAGE)
-        .await
-        .unwrap_or_else(|_| "<h1>Not found</h1>".into());
-    (StatusCode::NOT_FOUND, Html(body)).into_response()
+/// Renders a full page or fragment template to an HTML response.
+fn render(state: &AppState, template: &str, ctx: minijinja::Value) -> Result<Response, WebError> {
+    let html = state.templates.get_template(template)?.render(with_site(state, ctx))?;
+    Ok(Html(html).into_response())
 }
 
-/// Internal errors are logged and shown to guests as a generic page, so
-/// database or template details never leak.
+/// Adds the values every page needs to a template's context: base.html's
+/// stylesheets, and `cls`, the current framework's classes by role (see
+/// `css.rs`). The CSS can change at runtime (`party-time css set`), so it's
+/// looked up per render rather than set once as a global.
+fn with_site(state: &AppState, ctx: minijinja::Value) -> minijinja::Value {
+    let css = state.css();
+    minijinja::context! {
+        css_url => css.url,
+        css_extra => css.extra,
+        cls => css.classes,
+        css_html_attrs => css.html_attrs,
+        css_link_attrs => css.link_attrs,
+        ..ctx
+    }
+}
+
+/// An error shown to the guest as a templated page.
+///
+/// Handlers return this like any other response. It travels as an empty
+/// response carrying the page in its extensions, and `render_error_pages`
+/// fills in the body on the way out. That keeps handlers (and `WebError`,
+/// which has no access to the templates) simple, and keeps any headers set
+/// alongside it, such as clearing a stale cookie.
+#[derive(Clone)]
+pub struct ErrorPage {
+    status: StatusCode,
+    template: &'static str,
+    title: String,
+    message: String,
+    /// Where the "go back" link points, with its text.
+    back: Option<(String, String)>,
+}
+
+impl ErrorPage {
+    fn not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            template: "not_found.html",
+            title: "Sad Trombone".into(),
+            message: String::new(),
+            back: None,
+        }
+    }
+
+    fn bad_request(message: impl Into<String>, back_url: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            template: "error.html",
+            title: "That didn't work".into(),
+            message: message.into(),
+            back: Some((back_url, "Go back".into())),
+        }
+    }
+
+    fn event_over(event_id: i64) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            template: "error.html",
+            title: "That event is already over".into(),
+            message: "RSVPs close once an event ends.".into(),
+            back: Some((format!("/events/{event_id}"), "Back to the event".into())),
+        }
+    }
+
+    fn internal() -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            template: "error.html",
+            title: "Something went wrong".into(),
+            message: "Please try again in a bit.".into(),
+            back: Some(("/events".into(), "Back to your events".into())),
+        }
+    }
+}
+
+impl IntoResponse for ErrorPage {
+    fn into_response(self) -> Response {
+        let mut response = self.status.into_response();
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+/// Middleware: turns an `ErrorPage` response into its rendered template.
+async fn render_error_pages(State(state): State<AppState>, mut response: Response) -> Response {
+    let Some(page) = response.extensions_mut().remove::<ErrorPage>() else {
+        return response;
+    };
+    let (back_url, back_label) = page.back.unzip();
+    let rendered = state.templates.get_template(page.template).and_then(|t| {
+        t.render(with_site(
+            &state,
+            minijinja::context! {
+                title => page.title,
+                message => page.message,
+                back_url => back_url,
+                back_label => back_label,
+            },
+        ))
+    });
+    let html = rendered.unwrap_or_else(|e| {
+        // Don't fail the error page itself; fall back to the bare status.
+        tracing::error!("rendering {} failed: {e:#}", page.template);
+        format!("<h1>{}</h1>", page.status)
+    });
+    *response.body_mut() = Body::from(html);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    response
+}
+
+/// Internal errors are logged and shown to guests as the generic error
+/// page, so database or template details never leak.
 pub struct WebError(anyhow::Error);
 
 impl<E: Into<anyhow::Error>> From<E> for WebError {
@@ -440,10 +548,6 @@ impl<E: Into<anyhow::Error>> From<E> for WebError {
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         tracing::error!("request failed: {:#}", self.0);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Html("<h1>Something went wrong</h1><p>Please try again in a bit.</p>"),
-        )
-            .into_response()
+        ErrorPage::internal().into_response()
     }
 }

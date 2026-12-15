@@ -1,29 +1,179 @@
-:root {
+/* Site styles on top of whichever framework `party-time css set` picked.
+   Rules work under any framework: each var() falls back to a neutral value
+   when the framework doesn't define it. */
+
+/* ---- Dark mode ------------------------------------------------------------
+   The theme script in base.html sets, on <html>:
+     data-fw         the framework (from src/css.rs)
+     data-theme      the visitor's forced choice, "light" or "dark";
+                     absent for Auto (follow the system)
+     data-effective  what's showing, "light" or "dark"
+   Frameworks with their own switch (pico, water, sakura, holiday, nes) are
+   handled by the script. Below are colours for the rest: forced modes for
+   frameworks that only follow the system, and dark mode for ones with none.
+   Values are copied from each framework's own light/dark palettes. */
+
+/* Simple.css follows the system by itself; these force a mode. */
+html[data-fw="simple"][data-theme="light"] {
+  color-scheme: light;
+  --bg: #fff;
+  --accent-bg: #f5f7ff;
+  --text: #212121;
+  --text-light: #585858;
+  --accent: #0d47a1;
+  --accent-hover: #1266e2;
+  --code: #d81b60;
+  --preformatted: #444;
+  --disabled: #efefef;
+}
+html[data-fw="simple"][data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #212121;
   --accent-bg: #2b2b2b;
   --text: #dcdcdc;
   --text-light: #ababab;
-  --accent: teal;
-  --accent-hover: gold;
-  --accent-text: var(--bg);
+  --accent: #ffb300;
+  --accent-hover: #ffe099;
   --code: #f06292;
   --preformatted: #ccc;
   --disabled: #111;
 }
+/* Our own accent colours for Simple.css in dark mode. */
+html[data-fw="simple"][data-effective="dark"] {
+  --accent: teal;
+  --accent-hover: gold;
+}
+
+/* new.css follows the system by itself; these force a mode. */
+html[data-fw="new"][data-theme="light"] {
+  color-scheme: light;
+  --nc-tx-1: #000000;
+  --nc-tx-2: #1a1a1a;
+  --nc-bg-1: #ffffff;
+  --nc-bg-2: #f6f8fa;
+  --nc-bg-3: #e5e7eb;
+  --nc-lk-1: #0070f3;
+  --nc-lk-2: #0366d6;
+  --nc-lk-tx: #ffffff;
+  --nc-ac-1: #79ffe1;
+  --nc-ac-tx: #0c4047;
+}
+html[data-fw="new"][data-theme="dark"] {
+  color-scheme: dark;
+  --nc-tx-1: #ffffff;
+  --nc-tx-2: #eeeeee;
+  --nc-bg-1: #000000;
+  --nc-bg-2: #111111;
+  --nc-bg-3: #222222;
+  --nc-lk-1: #3291ff;
+  --nc-lk-2: #0070f3;
+  --nc-lk-tx: #ffffff;
+  --nc-ac-1: #7928ca;
+  --nc-ac-tx: #ffffff;
+}
+
+/* MVP.css follows the system (with <html color-mode="user">); these force
+   a mode. */
+html[data-fw="mvp"][data-theme="light"] {
+  color-scheme: light;
+  --color-accent: #118bee15;
+  --color-bg: #fff;
+  --color-bg-secondary: #e9e9e9;
+  --color-link: #118bee;
+  --color-secondary: #920de9;
+  --color-secondary-accent: #920de90b;
+  --color-shadow: #f4f4f4;
+  --color-table: #118bee;
+  --color-text: #000;
+  --color-text-secondary: #999;
+}
+html[data-fw="mvp"][data-theme="dark"] {
+  color-scheme: dark;
+  --color-accent: #0097fc4f;
+  --color-bg: #333;
+  --color-bg-secondary: #555;
+  --color-link: #0097fc;
+  --color-secondary: #e20de9;
+  --color-secondary-accent: #e20de94f;
+  --color-shadow: #bbbbbb20;
+  --color-table: #0097fc;
+  --color-text: #f7f7f7;
+  --color-text-secondary: #aaa;
+}
+
+/* chota has no dark mode; these are the dark colours its docs suggest. */
+html[data-fw="chota"][data-effective="dark"] {
+  color-scheme: dark;
+  --bg-color: #000;
+  --bg-secondary-color: #131316;
+  --font-color: #f5f5f5;
+  --color-grey: #ccc;
+  --color-darkGrey: #777;
+}
+
+/* NES.css darkens its components with is-dark (added by the script) but
+   leaves the page itself to us. */
+html[data-fw="nes"][data-effective="dark"] {
+  color-scheme: dark;
+}
+html[data-fw="nes"][data-effective="dark"] body {
+  background-color: #212529;
+  color: #fff;
+}
+
+/* The toggle in every page's header. */
+.theme-toggle {
+  float: right;
+  font-size: 0.8rem;
+  padding: 0.25rem 0.75rem;
+  margin: 0.5rem 0 0.5rem 1rem;
+}
 
 .comment {
-  border-left: 3px solid var(--border);
+  border-left: 3px solid var(--border, rgba(127, 127, 127, 0.4));
   padding-left: 0.75rem;
   margin-bottom: 1rem;
 }
 
 .comment-private {
-  border-left-color: var(--accent-hover);
+  border-left-color: var(--accent-hover, #d4a72c);
 }
 
 .comment-meta {
   margin: 0;
-  font-size: 0.9rem;
-  color: var(--text-light);
+  font-size: 0.9em;
+  opacity: 0.8;
+}
+
+/* Helpers for frameworks that use role classes (see src/css.rs). */
+
+/* A centred page column, for frameworks that don't provide one. */
+.site-container {
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 1.5rem;
+}
+
+/* NES.css is designed around this pixel font; it's loaded by the preset. */
+.nes-theme,
+.nes-theme button,
+.nes-theme input,
+.nes-theme textarea {
+  font-family: "Press Start 2P", system-ui, sans-serif;
+}
+.nes-theme {
+  line-height: 1.6;
+}
+
+/* Card frameworks don't space their cards apart. */
+.event.card,
+.event.nes-container {
+  margin-bottom: 2rem;
+}
+
+/* Separate the event page's description from the RSVP button above it. */
+.event-description {
+  margin-top: 1.5rem;
 }
 
 /* Keep the line breaks people type. */

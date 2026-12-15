@@ -102,13 +102,28 @@ fn migrate_notes_to_comments(c: &mut Connection) -> anyhow::Result<()> {
 }
 
 const DEFAULT_HOST_KEY: &str = "default_host_id";
+/// The CSS framework, as given to `party-time css set` (see `css.rs`).
+pub const CSS_KEY: &str = "css";
+
+pub fn get_setting(c: &Connection, key: &str) -> anyhow::Result<Option<String>> {
+    Ok(c
+        .query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn set_setting(c: &Connection, key: &str, value: &str) -> anyhow::Result<()> {
+    c.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
 
 /// The host new events get when none is named. `None` until
 /// `party-time init` has run.
 pub fn default_host(c: &Connection) -> anyhow::Result<Option<Guest>> {
-    let id: Option<String> = c
-        .query_row("SELECT value FROM settings WHERE key = ?", [DEFAULT_HOST_KEY], |r| r.get(0))
-        .optional()?;
+    let id = get_setting(c, DEFAULT_HOST_KEY)?;
     match id {
         Some(id) => get_guest(c, id.parse()?),
         None => Ok(None),

@@ -1,78 +1,74 @@
-<!DOCTYPE html>
-<html lang="en">
-    <head>
-        <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>Party Party Party</title>
-        <link rel="stylesheet" href="https://cdn.simplecss.org/simple.min.css" />
-        <link rel="stylesheet" href="/css/style.css" />
-    </head>
-    <body>
-        <header>
-            <h1>Party Party Party</h1>
-            <p>Hi {{ guest.name }}!</p>
-        </header>
-        <main>
-            {% for invite in upcoming %}
-            {% include "_invite.html" %}
-            {% else %}
-            <p>You don't have any upcoming invitations right now.</p>
-            {% endfor %}
+{% extends "base.html" %}
+{% from "macros.html" import invite_card %}
 
-            {% if recently_ended or has_older %}
-            <section id="past-events">
-                <h2>Past events</h2>
-                {% for invite in recently_ended %}
-                {% include "_invite.html" %}
-                {% endfor %}
-                {% if has_older %}
-                <button type="button" class="load-past" data-next="/events/past?offset=0">Show older events</button>
-                {% endif %}
-            </section>
-            {% endif %}
-        </main>
-        <script type="module">
-            // Past events load in pages: automatically when a "load" button
-            // scrolls into view, or when it's clicked.
-            const observer = new IntersectionObserver((entries) => {
-                for (const entry of entries) {
-                    if (entry.isIntersecting) {
-                        observer.unobserve(entry.target);
-                        loadPast(entry.target);
-                    }
-                }
-            }, { rootMargin: "200px" });
+{% block header %}
+<h1>Party Party Party</h1>
+<p>Hi {{ guest.name }}!</p>
+{% endblock %}
 
-            /** @param button {HTMLButtonElement} */
-            async function loadPast(button) {
-                if (button.disabled) return;
-                button.disabled = true;
-                button.textContent = "Loading…";
-                try {
-                    const resp = await fetch(button.dataset.next, { credentials: "same-origin" });
-                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                    const fragment = document.createElement("template");
-                    fragment.innerHTML = await resp.text();
-                    button.replaceWith(fragment.content);
-                    const next = document.querySelector("button.load-past");
-                    if (next) observer.observe(next);
-                } catch (err) {
-                    console.error("loading past events failed", err);
-                    button.disabled = false;
-                    button.textContent = "Couldn't load past events. Try again";
-                }
+{% block content %}
+{% for invite in upcoming %}
+{{ invite_card(invite) }}
+{% else %}
+<p>You don't have any upcoming invitations right now.</p>
+{% endfor %}
+
+{% if recently_ended or has_older %}
+<section id="past-events">
+    <h2>Past events</h2>
+    {% for invite in recently_ended %}
+    {{ invite_card(invite) }}
+    {% endfor %}
+    {% if has_older %}
+    <button type="button" class="load-past {{ cls.button_secondary }}" data-next="/events/past?offset=0">Show older events</button>
+    {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script type="module">
+    // Past events load in pages: automatically when a "load" button
+    // scrolls into view, or when it's clicked.
+    const observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+            if (entry.isIntersecting) {
+                observer.unobserve(entry.target);
+                loadPast(entry.target);
             }
+        }
+    }, { rootMargin: "200px" });
 
-            document.addEventListener("click", (event) => {
-                const button = event.target.closest("button.load-past");
-                if (button) {
-                    observer.unobserve(button);
-                    loadPast(button);
-                }
-            });
+    /** @param button {HTMLButtonElement} */
+    async function loadPast(button) {
+        if (button.disabled) return;
+        button.disabled = true;
+        button.textContent = "Loading…";
+        try {
+            const resp = await fetch(button.dataset.next, { credentials: "same-origin" });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const fragment = document.createElement("template");
+            fragment.innerHTML = await resp.text();
+            button.replaceWith(fragment.content);
+            window.partyTheme?.apply(); // new cards need the dark-mode classes too
+            const next = document.querySelector("button.load-past");
+            if (next) observer.observe(next);
+        } catch (err) {
+            console.error("loading past events failed", err);
+            button.disabled = false;
+            button.textContent = "Couldn't load past events. Try again";
+        }
+    }
 
-            const first = document.querySelector("button.load-past");
-            if (first) observer.observe(first);
-        </script>
-    </body>
-</html>
+    document.addEventListener("click", (event) => {
+        const button = event.target.closest("button.load-past");
+        if (button) {
+            observer.unobserve(button);
+            loadPast(button);
+        }
+    });
+
+    const first = document.querySelector("button.load-past");
+    if (first) observer.observe(first);
+</script>
+{% endblock %}

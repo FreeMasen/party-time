@@ -1,0 +1,13 @@
+{#- Error pages (400, 409, 500). Rendered by the error-page middleware in
+    src/web.rs with `title`, `message` and an optional `back_url` /
+    `back_label`. -#}
+{% extends "base.html" %}
+
+{% block title %}{{ title }} · {{ super() }}{% endblock %}
+
+{% block header %}<h1>{{ title }}</h1>{% endblock %}
+
+{% block content %}
+{% if message %}<p>{{ message }}</p>{% endif %}
+{% if back_url %}<p><a href="{{ back_url }}">{{ back_label }}</a></p>{% endif %}
+{% endblock %}

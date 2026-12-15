@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, GuestLink, GuestSummary, HostChangeBody, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -68,6 +68,9 @@ enum Command {
         #[arg(long, env = "PARTY_TZ")]
         timezone: Option<String>,
     },
+    /// Show or change the site's CSS framework. Takes effect immediately.
+    #[command(subcommand)]
+    Css(CssCommand),
     /// Add or remove an event's hosts.
     #[command(subcommand)]
     Host(HostCommand),
@@ -131,6 +134,18 @@ enum EventCommand {
     },
     /// List all events.
     List,
+}
+
+#[derive(Subcommand)]
+enum CssCommand {
+    /// Show the current CSS framework and the available presets.
+    Show,
+    /// Switch frameworks: a preset name (see `css show`) or any stylesheet
+    /// URL, including a site path like /css/my-theme.css.
+    Set {
+        /// e.g. pico, water, or https://example.com/theme.css
+        framework: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -283,6 +298,7 @@ async fn serve(
     let state = AppState::new(db, templates, public_url, admin_token, tz)
         .await
         .with_context(|| format!("opening database {}", db.display()))?;
+    tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);
 
     let public = party::web::router(state.clone())
         .layer(TraceLayer::new_for_http())
@@ -334,6 +350,15 @@ fn describe_span(e: &Event) -> String {
     }
 }
 
+fn print_css(info: &CssInfo) {
+    println!("Current: {} ({})", info.current.spec, info.current.url);
+    println!("Presets:");
+    for (name, url) in &info.presets {
+        let marker = if *name == info.current.spec { "*" } else { " " };
+        println!("  {marker} {name:<8} {url}");
+    }
+}
+
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
         Command::Serve { .. } | Command::Init { .. } => unreachable!("handled in main"),
@@ -349,6 +374,15 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             )?;
             println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
             println!("Hosted by {}", event.hosts.join(", "));
+        }
+        Command::Css(CssCommand::Show) => {
+            let info: CssInfo = client.get("/css")?;
+            print_css(&info);
+        }
+        Command::Css(CssCommand::Set { framework }) => {
+            let info: CssInfo = client.post("/css", &SetCss { spec: framework })?;
+            println!("Switched; pages use it on their next load.");
+            print_css(&info);
         }
         Command::Host(HostCommand::Add { event, guest }) => {
             let g: GuestLink = client.post(&format!("/events/{event}/hosts"), &HostChangeBody { guest_id: guest })?;

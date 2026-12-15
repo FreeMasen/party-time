@@ -1,0 +1,51 @@
+{#- Reusable pieces. Import with
+    {% from "macros.html" import invite_card, rsvp %}
+    `cls` (the framework's classes by role) comes from the page context. -#}
+
+{#- An event's RSVP counts plus the guest's own RSVP: a form while the
+    event is still ahead, their answer once it's over. `from` tells the
+    server which page to return to ("list" or "event"). -#}
+{% macro rsvp(invite, from="list") %}
+<p class="event-counts">
+    <strong>{{ invite.counts.yes }}</strong> going ·
+    <strong>{{ invite.counts.maybe }}</strong> maybe ·
+    <strong>{{ invite.counts.no }}</strong> can't make it
+</p>
+{% if invite.over %}
+<p class="event-response">
+    {% if invite.response == "yes" %}You went.
+    {% elif invite.response == "maybe" %}You said maybe.
+    {% elif invite.response == "no" %}You couldn't make it.
+    {% else %}You didn't RSVP.{% endif %}
+</p>
+{% else %}
+<form method="post" action="/events/{{ invite.id }}/rsvp">
+    <input type="hidden" name="from" value="{{ from }}" />
+    <fieldset>
+        <legend>Will you be there?</legend>
+        {% for value, label in [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]] %}
+        {#- The <span> right after the input is what NES.css styles. -#}
+        <label>
+            <input type="radio" class="{{ cls.radio }}" name="response" value="{{ value }}" required
+                {% if invite.response == value %}checked{% endif %} />
+            <span>{{ label }}</span>
+        </label>
+        {% endfor %}
+    </fieldset>
+    <button type="submit" class="{{ cls.button }}">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
+</form>
+{% endif %}
+{% endmacro %}
+
+{#- An event's card on the list page (and in lazy-loaded past events). -#}
+{% macro invite_card(invite) %}
+<article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}">
+    <h2 class="event-title"><a href="/events/{{ invite.id }}">{{ invite.title }}</a></h2>
+    <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
+    <p class="event-time"><strong>When:</strong> {{ invite.starts }}</p>
+    {% if invite.location %}
+    <p class="event-location"><strong>Where:</strong> {{ invite.location }}</p>
+    {% endif %}
+    {{ rsvp(invite) }}
+</article>
+{% endmacro %}

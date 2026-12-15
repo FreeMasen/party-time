@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en"{% for name, value in css_html_attrs | items %} {{ name }}="{{ value }}"{% endfor %}>
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{% block title %}Party Party Party{% endblock %}</title>
+        {#- The framework is chosen with `party-time css set` (see
+            src/css.rs); style.css holds this site's own tweaks on top.
+            `cls.<role>` is the framework's class for that role, or empty
+            for classless frameworks. #}
+        <link id="framework-css" rel="stylesheet" href="{{ css_url }}"
+            {%- for name, value in css_link_attrs | items %} {{ name }}="{{ value }}"{% endfor %} />
+        {% for url in css_extra %}
+        <link rel="stylesheet" href="{{ url }}" />
+        {% endfor %}
+        <link rel="stylesheet" href="/css/style.css" />
+        <script>
+            // Dark mode: each visitor picks Auto (follow the system), Light
+            // or Dark, remembered in localStorage. This runs before the page
+            // is drawn so the chosen theme shows without a flash. It sets
+            // <html data-theme> (the forced choice, absent for Auto) and
+            // <html data-effective> (what's showing), then applies the
+            // framework's own switch, as described by the attributes on
+            // <html> and #framework-css (see src/css.rs).
+            (() => {
+                const KEY = "party-theme";
+                const root = document.documentElement;
+                const system = matchMedia("(prefers-color-scheme: dark)");
+                const label = { auto: "Auto", light: "Light", dark: "Dark" };
+
+                function choice() {
+                    try {
+                        const saved = localStorage.getItem(KEY);
+                        return saved === "light" || saved === "dark" ? saved : "auto";
+                    } catch {
+                        return "auto"; // storage blocked
+                    }
+                }
+
+                function apply() {
+                    const picked = choice();
+                    const effective = picked === "auto" ? (system.matches ? "dark" : "light") : picked;
+                    if (picked === "auto") delete root.dataset.theme;
+                    else root.dataset.theme = picked;
+                    root.dataset.effective = effective;
+
+                    // Classes the framework uses to force a mode (holiday.css).
+                    for (const mode of ["light", "dark"]) {
+                        const cls = root.dataset[mode + "Class"];
+                        if (cls) root.classList.toggle(cls, picked === mode);
+                    }
+
+                    // Separate light/dark stylesheets (water, sakura).
+                    const link = document.getElementById("framework-css");
+                    if (link && link.dataset.auto) {
+                        const d = link.dataset;
+                        const href = picked !== "auto" ? d[picked]
+                            : d.autoNative === "true" ? d.auto : d[effective];
+                        if (href && link.getAttribute("href") !== href) link.setAttribute("href", href);
+                    }
+
+                    // A class to toggle on elements in dark mode (NES.css's
+                    // is-dark). Re-run after adding content to the page.
+                    const selector = root.dataset.darkSelector;
+                    if (selector && document.body) {
+                        for (const el of document.querySelectorAll(selector)) {
+                            el.classList.toggle(root.dataset.darkToggle, effective === "dark");
+                        }
+                    }
+
+                    const button = document.getElementById("theme-toggle");
+                    if (button) button.textContent = "Theme: " + label[picked];
+                }
+
+                function cycle() {
+                    const next = { auto: "light", light: "dark", dark: "auto" }[choice()];
+                    try {
+                        if (next === "auto") localStorage.removeItem(KEY);
+                        else localStorage.setItem(KEY, next);
+                    } catch {}
+                    apply();
+                }
+
+                window.partyTheme = { apply, cycle };
+                apply();
+                system.addEventListener("change", apply);
+                document.addEventListener("DOMContentLoaded", () => {
+                    apply();
+                    document.getElementById("theme-toggle")?.addEventListener("click", cycle);
+                });
+            })();
+        </script>
+        {% block head %}{% endblock %}
+    </head>
+    <body class="{{ cls.body }}">
+        {#- Only wrap when the framework wants it: Pico's classless build
+            lays out `body > header` / `body > main` directly. #}
+        {% if cls.container %}<div class="{{ cls.container }}">{% endif %}
+        <header>
+            <button type="button" id="theme-toggle" class="theme-toggle {{ cls.button_secondary }}">Theme: Auto</button>
+            {% block header %}<h1>Party Party Party</h1>{% endblock %}
+        </header>
+        <main>
+            {% block content %}{% endblock %}
+        </main>
+        {% if cls.container %}</div>{% endif %}
+        {% block scripts %}{% endblock %}
+    </body>
+</html>

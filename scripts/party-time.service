@@ -1,0 +1,42 @@
+# systemd unit for party-time. scripts/build_and_install.sh fills in the
+# @...@ paths and installs it as /etc/systemd/system/party-time.service.
+
+[Unit]
+Description=party-time: invite-only events site
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+# Templates and stylesheets are loaded relative to this (public/...).
+WorkingDirectory=@APP_DIR@
+# PARTY_DB, PARTY_PUBLIC_URL, PARTY_TZ, ports and so on.
+EnvironmentFile=@CONFIG_DIR@/party-time.env
+ExecStart=@PREFIX@/bin/party-time serve
+Restart=on-failure
+RestartSec=5
+
+# The database holds every guest's invite link, so keep new files private.
+UMask=0077
+
+# Hardening: the service can only write to its data directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=@DATA_DIR@
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

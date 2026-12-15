@@ -73,6 +73,23 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS feed_token VARCHAR;
 -- When the guest was invited (UTC), for the feed. Older rows are
 -- backfilled with the time of the upgrade.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS invited_at TIMESTAMP;
+
+-- When the event was cancelled (UTC); NULL while it's on.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+
+-- Every edit, cancellation and restore, for the banner on the event and
+-- the guests' feeds. `before` is JSON holding the old values of the
+-- fields that changed (see `ChangedFrom`); `changed_at` is UTC.
+CREATE SEQUENCE IF NOT EXISTS event_changes_id_seq;
+CREATE TABLE IF NOT EXISTS event_changes (
+    id         BIGINT PRIMARY KEY DEFAULT nextval('event_changes_id_seq'),
+    event_id   BIGINT NOT NULL,
+    changed_at TIMESTAMP NOT NULL,
+    kind       VARCHAR NOT NULL CHECK (kind IN ('edited', 'cancelled', 'restored')),
+    before     VARCHAR NOT NULL DEFAULT '{}',
+    note       VARCHAR NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS event_changes_event_idx ON event_changes (event_id);
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -325,6 +342,9 @@ pub struct Event {
     pub description: String,
     /// Host names, alphabetical.
     pub hosts: Vec<String>,
+    /// Called off with `party-time event cancel` (and not restored).
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl Event {
@@ -348,7 +368,8 @@ fn event_cols() -> String {
          e.location, e.description, \
          (SELECT string_agg(hg.name, '{HOST_SEP}' ORDER BY hg.name, hg.id) \
             FROM invitations hi JOIN guests hg ON hg.id = hi.guest_id \
-           WHERE hi.event_id = e.id AND hi.host)"
+           WHERE hi.event_id = e.id AND hi.host), \
+         e.cancelled_at IS NOT NULL"
     )
 }
 
@@ -356,7 +377,7 @@ fn event_cols() -> String {
 /// separator won't appear in a name typed at the CLI.
 const HOST_SEP: &str = "\u{1f}";
 /// How many columns `event_cols` produces; later columns start here.
-const EVENT_COL_COUNT: usize = 7;
+const EVENT_COL_COUNT: usize = 8;
 
 fn parse_datetime(r: &Row<'_>, idx: usize) -> duckdb::Result<Option<DateTime>> {
     let Some(text) = r.get::<_, Option<String>>(idx)? else {
@@ -368,21 +389,27 @@ fn parse_datetime(r: &Row<'_>, idx: usize) -> duckdb::Result<Option<DateTime>> {
 }
 
 fn event_from_row(r: &Row<'_>) -> duckdb::Result<Event> {
+    event_from_row_at(r, 0)
+}
+
+/// `event_from_row` for `event_cols` starting at column `at`.
+fn event_from_row_at(r: &Row<'_>, at: usize) -> duckdb::Result<Event> {
     Ok(Event {
-        id: r.get(0)?,
-        title: r.get(1)?,
-        starts_at: parse_datetime(r, 2)?.ok_or(duckdb::Error::InvalidColumnType(
-            2,
+        id: r.get(at)?,
+        title: r.get(at + 1)?,
+        starts_at: parse_datetime(r, at + 2)?.ok_or(duckdb::Error::InvalidColumnType(
+            at + 2,
             "starts_at".into(),
             Type::Null,
         ))?,
-        ends_at: parse_datetime(r, 3)?,
-        location: r.get(4)?,
-        description: r.get(5)?,
+        ends_at: parse_datetime(r, at + 3)?,
+        location: r.get(at + 4)?,
+        description: r.get(at + 5)?,
         hosts: r
-            .get::<_, Option<String>>(6)?
+            .get::<_, Option<String>>(at + 6)?
             .map(|names| names.split(HOST_SEP).map(str::to_string).collect())
             .unwrap_or_default(),
+        cancelled: r.get(at + 7)?,
     })
 }
 
@@ -499,7 +526,7 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
     Ok(CreateEvent::Created(event))
 }
 
-pub fn get_event(c: &mut Connection, id: i64) -> anyhow::Result<Option<Event>> {
+pub fn get_event(c: &Connection, id: i64) -> anyhow::Result<Option<Event>> {
     Ok(c
         .query_row(
             &format!("SELECT {} FROM events e WHERE e.id = ?", event_cols()),
@@ -867,9 +894,11 @@ pub enum RsvpOutcome {
     Saved,
     NotInvited,
     EventOver,
+    Cancelled,
 }
 
-/// Records a guest's answer, unless the event is already over at `now`.
+/// Records a guest's answer, unless the event is cancelled or already over
+/// at `now`.
 pub fn set_rsvp(
     c: &mut Connection,
     event_id: i64,
@@ -878,21 +907,22 @@ pub fn set_rsvp(
     now: DateTime,
 ) -> anyhow::Result<RsvpOutcome> {
     let t = c.transaction()?;
-    let over: Option<bool> = t
+    let state: Option<(bool, bool)> = t
         .query_row(
             &format!(
-                "SELECT {OVER_AT} <= CAST(? AS TIMESTAMP) \
+                "SELECT {OVER_AT} <= CAST(? AS TIMESTAMP), e.cancelled_at IS NOT NULL \
                  FROM invitations i JOIN events e ON e.id = i.event_id \
                  WHERE i.event_id = ? AND i.guest_id = ?"
             ),
             params![now.to_string(), event_id, guest_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let outcome = match over {
+    let outcome = match state {
         None => RsvpOutcome::NotInvited,
-        Some(true) => RsvpOutcome::EventOver,
-        Some(false) => {
+        Some((_, true)) => RsvpOutcome::Cancelled,
+        Some((true, false)) => RsvpOutcome::EventOver,
+        Some((false, false)) => {
             t.execute(
                 "UPDATE invitations SET response = ?, responded_at = CAST(? AS TIMESTAMPTZ) \
                  WHERE event_id = ? AND guest_id = ?",
@@ -1038,6 +1068,257 @@ pub fn rotate_token(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<
             guest_from_row,
         )
         .optional()?)
+}
+
+// ---- edits, cancellations and their history ---------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Edited,
+    Cancelled,
+    Restored,
+}
+
+impl ChangeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::Edited => "edited",
+            ChangeKind::Cancelled => "cancelled",
+            ChangeKind::Restored => "restored",
+        }
+    }
+}
+
+/// The old values of whatever an edit changed (`None`: unchanged).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChangedFrom {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<DateTime>,
+    /// The end changed; `ends_at` is the old end (possibly none).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub description_changed: bool,
+}
+
+impl ChangedFrom {
+    /// The time or place changed: worth a banner, since guests may need to
+    /// change their plans (or their RSVP).
+    pub fn moved(&self) -> bool {
+        self.starts_at.is_some() || self.ends_changed || self.location.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == ChangedFrom::default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventChange {
+    pub id: i64,
+    pub event_id: i64,
+    pub changed_at: Timestamp,
+    pub kind: ChangeKind,
+    pub before: ChangedFrom,
+    /// The admin's explanation, shown to guests ("Rain! See you next week").
+    pub note: String,
+}
+
+fn record_change(
+    c: &Connection,
+    event_id: i64,
+    kind: ChangeKind,
+    before: &ChangedFrom,
+    note: &str,
+) -> anyhow::Result<EventChange> {
+    let changed_at = crate::clock::now();
+    let id: i64 = c.query_row(
+        "INSERT INTO event_changes (event_id, changed_at, kind, before, note) \
+         VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?) RETURNING id",
+        params![event_id, utc_civil(changed_at).to_string(), kind.as_str(), serde_json::to_string(before)?, note],
+        |r| r.get(0),
+    )?;
+    Ok(EventChange { id, event_id, changed_at, kind, before: before.clone(), note: note.to_string() })
+}
+
+/// What `edit_event` may change; `None` leaves a field alone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EventEdit {
+    pub title: Option<String>,
+    pub starts_at: Option<DateTime>,
+    pub ends_at: Option<DateTime>,
+    /// Remove the end time (the event then counts as over once it starts).
+    #[serde(default)]
+    pub clear_ends: bool,
+    pub location: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+// Returned once per edit, so the size of `Edited` doesn't matter.
+#[allow(clippy::large_enum_variant)]
+pub enum EditOutcome {
+    /// The event as it is now, and the change (`None` if nothing differed).
+    Edited(Event, Option<EventChange>),
+    NoSuchEvent,
+    Invalid(String),
+}
+
+/// Changes an event's details in place. RSVPs and comments are kept; a
+/// change of time or place is recorded so guests see a banner and a feed
+/// entry.
+pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow::Result<EditOutcome> {
+    let t = c.transaction()?;
+    let Some(old) = get_event(&t, event_id)? else {
+        return Ok(EditOutcome::NoSuchEvent);
+    };
+    let mut before = ChangedFrom::default();
+    let title = edit.title.clone().unwrap_or_else(|| old.title.clone());
+    if title.trim().is_empty() {
+        return Ok(EditOutcome::Invalid("the title can't be empty".into()));
+    }
+    if title != old.title {
+        before.title = Some(old.title.clone());
+    }
+    let starts_at = edit.starts_at.unwrap_or(old.starts_at);
+    if starts_at != old.starts_at {
+        before.starts_at = Some(old.starts_at);
+    }
+    let end_edit = if edit.clear_ends { Some(None) } else { edit.ends_at.map(Some) };
+    let ends_at = match end_edit {
+        Some(new_end) => new_end,
+        // Moving the start drags an existing end along with it, keeping
+        // the party's length, unless a new end was given too.
+        None => old.ends_at.map(|end| match old.starts_at.until(starts_at) {
+            Ok(shift) => end.checked_add(shift).unwrap_or(end),
+            Err(_) => end,
+        }),
+    };
+    if ends_at != old.ends_at {
+        before.ends_changed = true;
+        before.ends_at = old.ends_at;
+    }
+    if let Some(end) = ends_at
+        && end <= starts_at
+    {
+        return Ok(EditOutcome::Invalid(format!("the end ({end}) must be after the start ({starts_at})")));
+    }
+    let location = edit.location.clone().unwrap_or_else(|| old.location.clone());
+    if location != old.location {
+        before.location = Some(old.location.clone());
+    }
+    let description = edit.description.clone().unwrap_or_else(|| old.description.clone());
+    before.description_changed = description != old.description;
+    if before.is_empty() {
+        return Ok(EditOutcome::Edited(old, None));
+    }
+    t.execute(
+        "UPDATE events SET title = ?, starts_at = CAST(? AS TIMESTAMP), ends_at = CAST(? AS TIMESTAMP), \
+         location = ?, description = ? WHERE id = ?",
+        params![title, starts_at.to_string(), ends_at.map(|e| e.to_string()), location, description, event_id],
+    )?;
+    let change = record_change(&t, event_id, ChangeKind::Edited, &before, edit.note.trim())?;
+    let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
+    t.commit()?;
+    Ok(EditOutcome::Edited(event, Some(change)))
+}
+
+pub enum CancelOutcome {
+    Done(Event, EventChange),
+    NoSuchEvent,
+    /// Cancelling a cancelled event, or restoring one that's on.
+    AlreadyThatWay(Event),
+}
+
+/// Calls an event off (`cancel = true`) or back on. RSVPs and comments
+/// stay, so restoring it puts everything back as it was.
+pub fn set_cancelled(c: &mut Connection, event_id: i64, cancel: bool, note: &str) -> anyhow::Result<CancelOutcome> {
+    let t = c.transaction()?;
+    let Some(event) = get_event(&t, event_id)? else {
+        return Ok(CancelOutcome::NoSuchEvent);
+    };
+    if event.cancelled == cancel {
+        return Ok(CancelOutcome::AlreadyThatWay(event));
+    }
+    let now = utc_civil(crate::clock::now()).to_string();
+    t.execute(
+        "UPDATE events SET cancelled_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+        params![cancel.then_some(now), event_id],
+    )?;
+    let kind = if cancel { ChangeKind::Cancelled } else { ChangeKind::Restored };
+    let change = record_change(&t, event_id, kind, &ChangedFrom::default(), note.trim())?;
+    let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
+    t.commit()?;
+    Ok(CancelOutcome::Done(event, change))
+}
+
+const CHANGE_COLS: &str = "ch.id, ch.event_id, strftime(ch.changed_at, '%Y-%m-%dT%H:%M:%S'), ch.kind, ch.before, ch.note";
+const CHANGE_COL_COUNT: usize = 6;
+
+fn change_from_row(r: &Row<'_>) -> duckdb::Result<EventChange> {
+    let kind: String = r.get(3)?;
+    let before: String = r.get(4)?;
+    Ok(EventChange {
+        id: r.get(0)?,
+        event_id: r.get(1)?,
+        changed_at: utc_timestamp(r, 2)?,
+        kind: match kind.as_str() {
+            "cancelled" => ChangeKind::Cancelled,
+            "restored" => ChangeKind::Restored,
+            _ => ChangeKind::Edited,
+        },
+        // Unreadable history shouldn't break the page; treat it as "details changed".
+        before: serde_json::from_str(&before).unwrap_or(ChangedFrom { description_changed: true, ..Default::default() }),
+        note: r.get(5)?,
+    })
+}
+
+/// What the banners on `event_ids` are built from: each event's latest
+/// cancel/restore, and every change of time or place, oldest first.
+pub fn banner_changes(c: &Connection, event_ids: &[i64]) -> anyhow::Result<Vec<EventChange>> {
+    if event_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = event_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut stmt = c.prepare(&format!(
+        "SELECT {CHANGE_COLS} FROM event_changes ch WHERE ch.event_id IN ({ids}) ORDER BY ch.changed_at, ch.id"
+    ))?;
+    let all: Vec<EventChange> = stmt.query_map([], change_from_row)?.collect::<Result<_, _>>()?;
+    let latest_status: Vec<i64> = {
+        let mut seen = std::collections::HashMap::new();
+        for ch in all.iter().filter(|c| c.kind != ChangeKind::Edited) {
+            seen.insert(ch.event_id, ch.id);
+        }
+        seen.into_values().collect()
+    };
+    Ok(all
+        .into_iter()
+        .filter(|c| if c.kind == ChangeKind::Edited { c.before.moved() } else { latest_status.contains(&c.id) })
+        .collect())
+}
+
+/// Changes to events the guest is invited to, newest first, for the feed.
+pub fn feed_changes(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<(EventChange, Event)>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {CHANGE_COLS}, {} FROM event_changes ch JOIN events e ON e.id = ch.event_id \
+         WHERE ch.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
+         ORDER BY ch.changed_at DESC, ch.id DESC LIMIT ?",
+        event_cols()
+    ))?;
+    let rows = stmt.query_map(params![guest_id, limit], |r| {
+        let change = change_from_row(r)?;
+        let event = event_from_row_at(r, CHANGE_COL_COUNT)?;
+        Ok((change, event))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 // ---- Atom feed ------------------------------------------------------------

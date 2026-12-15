@@ -19,11 +19,15 @@ It needs only Python 3.11+ and cargo. A run takes under a minute.
   the server's clock to the simulated moment. RSVP deadlines, past events,
   feed timestamps and comment times all follow the simulated date. Never
   build production with this feature.
-- **Real actions.** Maya, the admin, uses the CLI: `guest add`,
-  `event add`, `invite`, `rsvps`, `snapshot`. Everyone else uses the website
-  over HTTP, with one cookie jar per device. Feed readers poll their Atom
-  feed. Blocked RSVPs (409), lost-cookie 404s and privacy checks all come
-  from the server's actual responses.
+- **Real actions.** Maya, the admin, uses the CLI. She adds the group
+  and each party's guest list with `guest import`, creates parties with
+  `event add`, mail-merges invite links and change notices from
+  `guest export`, moves and cancels parties with `event edit` and
+  `event cancel`, and takes a monthly `snapshot`. Everyone else uses the
+  website over HTTP, with one cookie jar per device. Hosts check their
+  guest list on the event page, and some download it as CSV. Feed readers
+  poll their Atom feed. Blocked RSVPs (409), lost-cookie 404s, banners and
+  privacy checks all come from the server's actual responses.
 - **Simulated people.** `PERSONAS` defines 12 friends and 6 partners or
   plus-ones. Each persona's traits decide behavior:
   - how they hear about invites: feed, a weekly look at the site, or only
@@ -32,8 +36,9 @@ It needs only Python 3.11+ and cargo. A run takes under a minute.
   - whether they get a new phone partway through the year.
 - **The calendar.** Every friend gets a birthday party. Theo's is a
   surprise, hosted by others. There's also one seasonal party a month
-  (`SEASONAL`). The July BBQ gets rained out and Marcus's birthday is
-  cancelled, to see how the product handles changes.
+  (`SEASONAL`). The July BBQ gets rained out and moved a week, and
+  Marcus's birthday is cancelled. Guests hear about each change from the
+  banner, their feed, the host's texts or Maya's mail merge, or not at all.
 - **The survey.** Each participant's System Usability Scale (SUS) score, task
   ratings, Net Promoter Score (NPS) and written comments come from their own
   incidents. Examples: a lost cookie, showing up to a cancelled party, a host

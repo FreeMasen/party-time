@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -143,6 +143,46 @@ enum EventCommand {
     },
     /// List all events.
     List,
+    /// Change an event's details. RSVPs and comments are kept. A new time
+    /// or place puts a banner on the event and an entry in guests' feeds.
+    Edit {
+        /// The event's ID (see `event list`).
+        id: i64,
+        #[arg(long)]
+        title: Option<String>,
+        /// New start, e.g. "2027-07-10 18:00". An existing end time moves
+        /// with it unless you also pass --ends.
+        #[arg(long, value_parser = parse_datetime)]
+        when: Option<DateTime>,
+        #[arg(long, value_parser = parse_datetime, conflicts_with = "no_ends")]
+        ends: Option<DateTime>,
+        /// Remove the end time.
+        #[arg(long)]
+        no_ends: bool,
+        #[arg(long)]
+        location: Option<String>,
+        #[arg(long, conflicts_with = "description_file")]
+        description: Option<String>,
+        #[arg(long)]
+        description_file: Option<PathBuf>,
+        /// A message for guests, shown in the banner: "Rain! Moved a week".
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Call an event off. Guests see a "Cancelled" banner and can't RSVP;
+    /// RSVPs and comments are kept in case you restore it.
+    Cancel {
+        id: i64,
+        /// Shown to guests: "Sorry, I've got the flu".
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Undo `event cancel`.
+    Restore {
+        id: i64,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -391,6 +431,15 @@ fn describe_span(e: &Event) -> String {
     }
 }
 
+/// Nothing emails guests, so say who might be caught out.
+fn print_to_tell(event_id: i64, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    println!("{} said yes or maybe and may not check the site: {}", names.len(), names.join(", "));
+    println!("For a mail merge with their links: party-time guest export --event {event_id} -o guests.csv");
+}
+
 fn print_css(info: &CssInfo) {
     println!("Current: {} ({})", info.current.spec, info.current.url);
     println!("Presets:");
@@ -415,6 +464,73 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             )?;
             println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
             println!("Hosted by {}", event.hosts.join(", "));
+        }
+        Command::Event(EventCommand::Edit {
+            id,
+            title,
+            when,
+            ends,
+            no_ends,
+            location,
+            description,
+            description_file,
+            note,
+        }) => {
+            let description = match description_file {
+                Some(path) => Some(
+                    std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
+                ),
+                None => description,
+            };
+            let edit = data::EventEdit {
+                title,
+                starts_at: when,
+                ends_at: ends,
+                clear_ends: no_ends,
+                location,
+                description,
+                note,
+            };
+            let r: EventChangeResult = client.post(&format!("/events/{id}/edit"), &edit)?;
+            match &r.change {
+                None => println!("Nothing changed: event {id} already looks like that."),
+                Some(change) => {
+                    println!("Updated event {id}: {} ({})", r.event.title, describe_span(&r.event));
+                    let b = &change.before;
+                    if let Some(old) = &b.title {
+                        println!("  title was: {old}");
+                    }
+                    if b.starts_at.is_some() || b.ends_changed {
+                        let old = Event {
+                            starts_at: b.starts_at.unwrap_or(r.event.starts_at),
+                            ends_at: if b.ends_changed { b.ends_at } else { r.event.ends_at },
+                            ..r.event.clone()
+                        };
+                        println!("  time was:  {}", describe_span(&old));
+                    }
+                    if let Some(old) = &b.location {
+                        println!("  place was: {}", if old.is_empty() { "(none)" } else { old });
+                    }
+                    if b.description_changed {
+                        println!("  description updated");
+                    }
+                    if b.moved() {
+                        println!("Guests see a banner on the event and an entry in their feeds.");
+                    }
+                }
+            }
+            print_to_tell(id, &r.to_tell);
+        }
+        Command::Event(EventCommand::Cancel { id, note }) => {
+            let r: EventChangeResult = client.post(&format!("/events/{id}/cancel"), &ChangeNote { note })?;
+            println!("Cancelled event {id}: {} ({}).", r.event.title, describe_span(&r.event));
+            println!("Guests see a \"Cancelled\" banner and a feed entry, and can't RSVP. `event restore {id}` undoes it.");
+            print_to_tell(id, &r.to_tell);
+        }
+        Command::Event(EventCommand::Restore { id, note }) => {
+            let r: EventChangeResult = client.post(&format!("/events/{id}/restore"), &ChangeNote { note })?;
+            println!("Event {id} is back on: {} ({}).", r.event.title, describe_span(&r.event));
+            print_to_tell(id, &r.to_tell);
         }
         Command::Css(CssCommand::Show) => {
             let info: CssInfo = client.get("/css")?;
@@ -441,7 +557,8 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 println!("No events yet. Create one with `party-time event add`.");
             }
             for e in events {
-                println!("{:>4}  {:<33}  {}  {}", e.id, describe_span(&e), e.title, e.location);
+                let cancelled = if e.cancelled { "  [cancelled]" } else { "" };
+                println!("{:>4}  {:<33}  {}  {}{cancelled}", e.id, describe_span(&e), e.title, e.location);
                 println!("      hosted by {}", e.hosts.join(", "));
             }
         }

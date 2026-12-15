@@ -6,8 +6,15 @@ Drives a real party-time server (built with the `sim-clock` feature) through
 fill in a survey grounded in what actually happened to them.
 
 * Maya is the group's admin: she runs the CLI. Everyone else hosts too, but
-  has to ask Maya to create their events, invite people, and look up who's
-  coming.
+  has to text Maya to create their party. She invites each guest list with
+  one `guest import --event`, and mail-merges first-time links from
+  `guest export`. Hosts read their guest list on the event page (and some
+  download it as CSV).
+* Plans change: the July BBQ is rained out and moved a week with
+  `event edit`, and Marcus's birthday is called off with `event cancel`.
+  Guests find out from the banner, their feed, the host's texts or Maya's
+  mail merge to the people who said yes or maybe. Anyone who didn't hear
+  shows up anyway.
 * Every friend has a birthday party, plus one seasonal party a month.
   Hosts invite different sets of friends and partners; not everyone can go.
 * Every page view, RSVP, comment and CLI command is real: it goes through
@@ -240,7 +247,8 @@ class Server:
                              capture_output=True, text=True)
         typed = "party-admin " + " ".join(
             a if re.fullmatch(r"[\w@.:/,-]+", a) else json.dumps(a) for a in args)
-        self.cli_log.append({"command": args[0], "purpose": purpose, "typed": typed,
+        self.cli_log.append({"command": args[0], "sub": args[1] if len(args) > 1 else "",
+                             "purpose": purpose, "typed": typed,
                              "chars": len(typed), "ok": out.returncode == 0})
         if out.returncode != 0:
             raise RuntimeError(f"CLI failed: {typed}\n{out.stderr}")
@@ -270,7 +278,7 @@ class Device:
 class Event:
     key: str
     title: str
-    kind: str                      # birthday | seasonal | surprise | rain-date
+    kind: str                      # birthday | seasonal | surprise
     hosts: list[str]
     invitees: list[str]            # excluding hosts
     start: datetime                # local, aware
@@ -283,7 +291,14 @@ class Event:
     requested_at: datetime | None = None
     created_at: datetime | None = None
     cancelled_at: datetime | None = None
-    replaced_by: "Event | None" = None
+    # A rain-out moves the party with `event edit`; these remember the plan.
+    moved_at: datetime | None = None
+    original_start: datetime | None = None
+    # Bumped on every move, so callbacks scheduled for the old time are skipped.
+    version: int = 0
+    # The latest cancel/move, and who has heard about it.
+    change: str | None = None      # "cancelled" | "moved"
+    informed: set = field(default_factory=set)
 
 
 class Sim:
@@ -314,7 +329,7 @@ class Sim:
         self.waits: dict[str, list[float]] = defaultdict(list)
         self.locked_out: set[str] = set()
         self.snapshots: list[int] = []
-        self.asked_for_list: set[tuple[str, int]] = set()
+        self.guest_list_checked: set[tuple[str, int]] = set()
 
     # ---- logging -----------------------------------------------------------
 
@@ -421,9 +436,16 @@ class Sim:
             if ev.id and who in ev.invitees and (who, ev.id) not in self.noticed and not self.over(ev):
                 self.notice(who, ev, "caught up after getting back in")
 
-    def admin_delay(self) -> timedelta:
-        busy = self.now.month in (4, 11, 12)
+    def admin_delay(self, urgent: bool = False) -> timedelta:
         r = self.rng.random()
+        if urgent:
+            # "Maya, it's pouring!": she answers fast unless she's away.
+            if r < 0.7:
+                return timedelta(hours=self.rng.uniform(0.2, 2))
+            if r < 0.95:
+                return timedelta(hours=self.rng.uniform(2, 8))
+            return timedelta(hours=self.rng.uniform(8, 20))
+        busy = self.now.month in (4, 11, 12)
         if r < (0.45 if busy else 0.6):
             return timedelta(hours=self.rng.uniform(1, 8))
         if r < 0.9:
@@ -447,17 +469,18 @@ class Sim:
         for g in (x["guest"] for x in self.s.admin_json("/guests")):
             if g["name"] == maya.name:
                 self.ids[ADMIN], self.links[ADMIN], self.feeds[ADMIN] = g["guest_id"], g["link"], g["feed"]
-        for p in PERSONAS:
-            if p.key == ADMIN:
-                continue
-            out = self.s.cli("guest", "add", "--name", p.name, "--email", email_for(p),
-                             purpose=f"add {p.name}")
-            self.ids[p.key] = int(re.search(r"Created guest (\d+)", out).group(1))
-            self.links[p.key] = re.search(r"Their link: (\S+)", out).group(1)
+        # Maya pastes the group from her contacts into a CSV and imports it.
+        people = self.s.workdir / "friends.csv"
+        people.write_text("name,email\n" + "".join(
+            f"{p.name},{email_for(p)}\n" for p in PERSONAS if p.key != ADMIN))
+        out = self.s.cli("guest", "import", str(people), purpose="add the whole group")
+        self.log(ADMIN, "imported the group", guests=out.count(" (new guest"))
+        people.unlink()
         for g in (x["guest"] for x in self.s.admin_json("/guests")):
-            for k, gid in self.ids.items():
-                if g["guest_id"] == gid:
-                    self.feeds[k] = g["feed"]
+            for p in PERSONAS:
+                if g["name"] == p.name:
+                    self.ids[p.key], self.links[p.key], self.feeds[p.key] = g["guest_id"], g["link"], g["feed"]
+        assert len(self.ids) == len(PERSONAS), "import didn't create everyone"
         self.open_link(ADMIN, "admin's own link")
         for k, p in P.items():
             for d, what in p.device_events.items():
@@ -559,11 +582,17 @@ class Sim:
                                       f"waited {wait / 24:.1f} days for Maya to post {ev.title}")
         else:
             self.incident(ADMIN, "hosted")
-        for g in ev.invitees:
-            self.s.cli("invite", "--event", str(ev.id), "--guest", str(self.ids[g]),
-                       purpose=f"invite {P[g].name} to {ev.title}")
-        self.log(ADMIN, "created event and sent invites", event=ev.title, id=ev.id,
-                 cli_calls=1 + len(ev.invitees))
+        # The host texted Maya the guest names; she imports them in one go.
+        if ev.invitees:
+            invite_csv = self.s.workdir / "invite.csv"
+            invite_csv.write_text("name,email\n" + "".join(
+                f"{P[g].name},{email_for(P[g])}\n" for g in ev.invitees))
+            out = self.s.cli("guest", "import", str(invite_csv), "--event", str(ev.id),
+                             purpose=f"invite {len(ev.invitees)} guests to {ev.title}")
+            invite_csv.unlink()
+            assert f"{len(ev.invitees)} newly invited" in out, out
+        self.log(ADMIN, "created event and imported its guest list", event=ev.title, id=ev.id,
+                 guests=len(ev.invitees))
         days_left = (ev.start - self.now).total_seconds() / 86400
         if days_left < 10:
             for h in ev.hosts:
@@ -575,12 +604,11 @@ class Sim:
         # Maya typed the invite herself, so she knows about it already.
         if ADMIN in ev.invitees:
             self.at(self.now + timedelta(minutes=5), self.notice, ADMIN, ev, "created it herself")
-        # First-timers need their link texted by Maya.
-        for g in ev.invitees:
-            if g not in self.has_opened_link and g != ADMIN:
-                self.incident(ADMIN, "texted a first-time link")
-                self.at(self.now + timedelta(minutes=self.rng.randint(10, 300)),
-                        self.first_link, g, ev)
+        # First-timers need their link: Maya mail-merges it from an export.
+        first_timers = [g for g in ev.invitees if g not in self.has_opened_link and g != ADMIN]
+        if first_timers:
+            self.at(self.now + timedelta(minutes=self.rng.randint(10, 300)),
+                    self.mail_merge, ev, first_timers, "invite")
         # The host tells people to check the site (or doesn't).
         host = ev.hosts[0]
         if self.rng.random() < P[host].pinger:
@@ -593,16 +621,37 @@ class Sim:
         for days in (5, 2):
             self.at(ev.start - timedelta(days=days, hours=self.rng.uniform(-6, 6)),
                     self.host_checks, ev, host)
-        self.at((ev.end or ev.start + timedelta(hours=4)) + timedelta(hours=1), self.party_happens, ev)
+        self.at((ev.end or ev.start + timedelta(hours=4)) + timedelta(hours=1), self.party_happens, ev, ev.version)
         if ev.disruption == "cancel":
             self.at(ev.start - timedelta(hours=self.rng.uniform(18, 30)), self.cancel, ev)
         if ev.disruption == "rain":
             self.at(ev.start - timedelta(hours=5), self.rain_out, ev)
 
-    def first_link(self, who: str, ev: Event):
-        self.log(ADMIN, "texted first-time invite link", to=who, event=ev.title)
-        self.at(self.now + timedelta(hours=self.rng.expovariate(1 / 6)), self.notice, who, ev,
-                "Maya's text with their link")
+    def mail_merge(self, ev: Event, recipients: list[str], why: str):
+        """Maya exports the guest list (with links) and mail-merges an email
+        to `recipients`: an invitation, or news of a cancellation or move."""
+        path = self.s.workdir / "merge.csv"
+        self.s.cli("guest", "export", "--event", str(ev.id), "-o", str(path),
+                   purpose=f"mail merge: {why} for {ev.title}")
+        merged = path.read_text()
+        path.unlink()  # The links are logins; she doesn't keep the file around.
+        for g in recipients:
+            assert self.links[g] in merged and email_for(P[g]) in merged, f"{g} missing from export"
+        self.incident(ADMIN, "sent a mail merge")
+        self.log(ADMIN, f"mail-merged {why} emails", event=ev.title, to=len(recipients))
+        for g in recipients:
+            self.at(self.now + self.email_delay(g), self.read_email, g, ev, why)
+
+    def email_delay(self, who: str) -> timedelta:
+        p = P[who]
+        mean_h = 20 if p.tech <= 2 else 8 if p.notice == "text" else 4
+        return timedelta(hours=self.rng.expovariate(1 / mean_h))
+
+    def read_email(self, who: str, ev: Event, why: str):
+        if why == "invite":
+            self.notice(who, ev, "Maya's email with their link")
+        elif ev.change == why and who not in ev.informed and not self.over(ev):
+            self.learn_change(who, ev, "Maya's email")
 
     def host_ping(self, ev: Event, why: str):
         if ev.cancelled_at:
@@ -624,11 +673,15 @@ class Sim:
             for ev in self.events:
                 if ev.id not in seen_ids:
                     continue
-                if who in ev.invitees and (who, ev.id) not in self.noticed and not self.over(ev):
+                if who in ev.invitees and (who, ev.id) not in self.noticed and not self.over(ev) \
+                        and not ev.cancelled_at:
                     self.notice(who, ev, "feed reader")
-                if ev.cancelled_at and self.rsvp.get((who, ev.id)) == "yes" and not self.over(ev):
-                    # The host's CANCELLED comment shows up in the reader.
-                    self.read_event_page(who, ev)
+            for href, title, _ in entries:
+                m = re.search(r"/events/(\d+)", href or "")
+                ev = self.by_id.get(int(m.group(1))) if m else None
+                if ev and ev.change and who in ev.invitees and who not in ev.informed and not self.over(ev) \
+                        and re.match(r"(Cancelled|New time|New place): ", title):
+                    self.learn_change(who, ev, "feed reader")
                 if ev.honoree == who and who not in ev.invitees + ev.hosts:
                     self.privacy_checks.append({"check": f"{P[who].name} can't see their surprise party in the feed",
                                                 "passed": False})
@@ -652,16 +705,18 @@ class Sim:
             status, body = self.get(who, "/events")
             for ev in self.events:
                 if ev.id and who in ev.invitees and f'id="event-{ev.id}"' in body:
-                    if (who, ev.id) not in self.noticed and not self.over(ev):
+                    if (who, ev.id) not in self.noticed and not self.over(ev) and not ev.cancelled_at:
                         self.notice(who, ev, "weekly check of the site")
-                    if ev.cancelled_at and self.rsvp.get((who, ev.id)) == "yes" and not self.over(ev):
-                        self.read_event_page(who, ev)
+                    card = re.search(rf'id="event-{ev.id}".*?</article>', body, re.S)
+                    if ev.change and who not in ev.informed and not self.over(ev) \
+                            and card and "event-banner-" in card.group(0):
+                        self.learn_change(who, ev, "the banner on their weekly look")
         nxt = self.now + timedelta(days=7)
         if nxt.year <= YEAR:
             self.at(nxt.replace(minute=self.rng.randint(0, 59)), self.weekly_check, who)
 
     def notice(self, who: str, ev: Event, how: str):
-        if (who, ev.id) in self.noticed or ev.cancelled_at and how != "caught up":
+        if (who, ev.id) in self.noticed or ev.cancelled_at:
             return
         if not self.ensure_access(who, f"look at {ev.title}"):
             return
@@ -686,13 +741,12 @@ class Sim:
         if status != 200:
             self.log(who, "couldn't open event page", status=status, event=ev.title)
             return body
-        if ev.cancelled_at and "CANCELLED" in body and self.rsvp.get((who, ev.id)) != "no":
-            self.log(who, "saw the cancellation comment", event=ev.title)
-            self.post(who, f"/events/{ev.id}/rsvp", {"response": "no", "from": "event"})
-            self.rsvp[(who, ev.id)] = "no"
-            self.incident(who, "informed of cancellation")
-        if ev.replaced_by and (who, ev.replaced_by.id) not in self.noticed and "moved" in body:
-            self.notice(who, ev.replaced_by, "rain-out comment on the old event")
+        if ev.change and who not in ev.informed and not self.over(ev) and "event-banner-" in body:
+            self.learn_change(who, ev, "the banner on the event page")
+        # Only hosts get the guest list.
+        if who not in ev.hosts:
+            self.privacy_checks.append({"check": "non-host doesn't see the guest list",
+                                        "passed": 'id="guest-list"' not in body})
         # Private comments must stay private.
         for q in self.questions:
             if q["event"] is ev and q["private"] and who != q["who"] and who not in ev.hosts:
@@ -731,6 +785,11 @@ class Sim:
         answer = answer or self.decide(who, ev)
         before = self.rsvp.get((who, ev.id))
         status, body = self.post(who, f"/events/{ev.id}/rsvp", {"response": answer, "from": "event"})
+        if status == 409 and ev.cancelled_at:
+            self.log(who, "RSVP refused: cancelled", event=ev.title)
+            if who not in ev.informed:
+                self.learn_change(who, ev, "the RSVP error page")
+            return
         if status == 409:
             self.incident(who, "RSVP blocked (event over)", f"tried to RSVP to {ev.title} after it started")
             self.log(who, "RSVP refused: event over", event=ev.title)
@@ -811,8 +870,8 @@ class Sim:
             self.incident(q["who"], "slow answer to a question",
                           f"waited {waited / 24:.0f} days for an answer to \"{q['text']}\" on {ev.title}")
 
-    def host_checks(self, ev: Event, host: str):
-        if ev.cancelled_at or self.over(ev):
+    def host_checks(self, ev: Event, host: str, version: int | None = None):
+        if ev.cancelled_at or self.over(ev) or (version is not None and version != ev.version):
             return
         if not self.ensure_access(host, "check headcount"):
             return
@@ -822,78 +881,121 @@ class Sim:
         for q in self.questions:
             if q["event"] is ev and not q["answered"]:
                 self.answer(q, host, "page check")
-        # The host wants names, which only the admin CLI shows.
-        if host == ADMIN:
-            self.s.cli("rsvps", "--event", str(ev.id), purpose=f"headcount for {ev.title}")
-        elif (host, ev.id) not in self.asked_for_list and self.rng.random() < P[host].host_detail:
-            self.asked_for_list.add((host, ev.id))
-            self.incident(host, "couldn't see who's coming",
-                          f"the page for {ev.title} only showed counts, not names")
-            self.log(host, "texted Maya: 'who's actually coming?'", event=ev.title)
-            asked = self.now
-            delay = self.admin_delay()
-            if self.now + delay < ev.start:
-                self.at(self.now + delay, self.admin_headcount, ev, host, asked)
-            else:
-                self.incident(host, "never got the guest list", f"no names before {ev.title}")
-
-    def admin_headcount(self, ev: Event, host: str, asked: datetime):
-        out = self.s.cli("rsvps", "--event", str(ev.id), purpose=f"guest list for {P[host].name}")
-        self.incident(ADMIN, "looked up a guest list for a host")
-        self.waits["guest list"].append((self.now - asked).total_seconds() / 3600)
-        self.log(ADMIN, "texted the guest list", to=host, event=ev.title, lines=out.count("\n"))
+        # Hosts see everyone invited and their answers on the page.
+        section = re.search(r'<section id="guest-list".*?</section>', body, re.S)
+        if not section:
+            self.incident(host, "couldn't see who's coming", f"no guest list on the page for {ev.title}")
+            return
+        listed = sum(1 for g in ev.invitees if P[g].name in section.group(0))
+        assert listed == len(ev.invitees), f"guest list for {ev.title} shows {listed} of {len(ev.invitees)}"
+        if (host, ev.id) not in self.guest_list_checked:
+            self.guest_list_checked.add((host, ev.id))
+            self.incident(host, "saw the guest list")
+            # Menu planners download it for a spreadsheet.
+            if P[host].host_detail >= 0.9 and len(ev.invitees) >= 8:
+                status, csv_text = self.get(host, f"/events/{ev.id}/guests.csv")
+                self.privacy_checks.append({"check": "host's CSV download has no emails or invite links",
+                                            "passed": status == 200 and "@" not in csv_text and "/i/" not in csv_text})
+                self.incident(host, "downloaded the guest list")
+                self.log(host, "downloaded the guest list", event=ev.title, status=status)
 
     # ---- disruptions --------------------------------------------------------
 
     def cancel(self, ev: Event):
         host = ev.hosts[0]
-        ev.cancelled_at = self.now
-        self.log(host, "had to cancel (sick)", event=ev.title)
+        self.log(host, "had to cancel (sick): texted Maya", event=ev.title)
         self.incident(host, "had to cancel")
-        # There's no cancel button: the host posts a comment and asks Maya.
-        if self.ensure_access(host, "cancel"):
-            self.comment(host, ev, "CANCELLED, sorry everyone, I've got the flu 🤒", private=False)
+        self.at(self.now + self.admin_delay(urgent=True), self.admin_cancels, ev, self.now)
         if self.rng.random() < P[host].pinger:
-            self.log(host, "texted some guests about the cancellation", event=ev.title)
-            for g in ev.invitees:
-                if self.rng.random() < 0.6:
-                    self.at(self.now + timedelta(hours=self.rng.uniform(0.5, 6)), self.read_event_page, g, ev)
-        self.incident(ADMIN, "asked to cancel an event (no command for it)")
+            self.at(self.now + timedelta(hours=self.rng.uniform(0.5, 3)), self.host_tells, ev)
+
+    def admin_cancels(self, ev: Event, asked: datetime):
+        out = self.s.cli("event", "cancel", str(ev.id), "--note", "Sorry everyone, I've got the flu 🤒",
+                         purpose=f"cancel {ev.title}")
+        ev.cancelled_at, ev.change, ev.informed = self.now, "cancelled", set(ev.hosts)
+        self.waits["cancel or move"].append((self.now - asked).total_seconds() / 3600)
+        self.log(ADMIN, "cancelled the event", event=ev.title)
+        self.after_change(ev, out)
 
     def rain_out(self, ev: Event):
         host = ev.hosts[0]
-        self.log(host, "it's pouring: moving the party a week", event=ev.title)
-        new = Event(ev.key + "-raindate", ev.title + " (rain date)", "rain-date", ev.hosts,
-                    list(ev.invitees), ev.start + timedelta(days=7), ev.end + timedelta(days=7),
-                    ev.location, ev.description + "\n\n*Moved from last week because of rain.*")
-        ev.replaced_by = new
-        ev.cancelled_at = self.now
-        self.events.append(new)
-        self.incident(ADMIN, "recreated an event to change its date (no edit command)")
+        self.log(host, "it's pouring: texted Maya to move the party a week", event=ev.title)
         self.incident(host, "had to reschedule")
-        new.requested_at = self.now
-        self.at(self.now + timedelta(minutes=self.rng.randint(20, 120)), self.create, new)
-        self.comment(host, ev, "Rain! We moved to next Saturday: CANCELLED for today, see the new invite (moved).",
-                     private=False)
+        self.at(self.now + self.admin_delay(urgent=True), self.admin_moves, ev, self.now)
         if self.rng.random() < 0.9:
-            self.at(self.now + timedelta(hours=1), self.host_ping, ev, "rain-out")
+            self.at(self.now + timedelta(hours=self.rng.uniform(0.5, 2)), self.host_tells, ev)
+
+    def admin_moves(self, ev: Event, asked: datetime):
+        ev.original_start = ev.original_start or ev.start
+        new_start = ev.start + timedelta(days=7)
+        out = self.s.cli("event", "edit", str(ev.id), "--when", new_start.strftime("%Y-%m-%d %H:%M"),
+                         "--note", "Rain! Same place, next Saturday.", purpose=f"move {ev.title}")
+        assert "time was:" in out, out
+        if self.now >= ev.original_start:
+            self.incident(ADMIN, "moved a party after it should have started")
+        duration = (ev.end - ev.start) if ev.end else None
+        ev.start, ev.end = new_start, (new_start + duration if duration else None)
+        ev.moved_at, ev.change, ev.informed = self.now, "moved", set(ev.hosts)
+        ev.version += 1
+        self.waits["cancel or move"].append((self.now - asked).total_seconds() / 3600)
+        self.log(ADMIN, "moved the event", event=ev.title, to=new_start.isoformat(timespec="minutes"))
+        # The original Saturday still comes, for anyone who didn't hear.
+        self.at(ev.original_start + timedelta(minutes=30), self.old_date_passes, ev)
+        self.at((ev.end or ev.start + timedelta(hours=4)) + timedelta(hours=1), self.party_happens, ev, ev.version)
+        self.at(ev.start - timedelta(days=2), self.host_checks, ev, ev.hosts[0], ev.version)
+        self.after_change(ev, out)
+
+    def after_change(self, ev: Event, cli_out: str):
+        """The CLI lists who said yes or maybe; Maya usually emails them."""
+        self.incident(ADMIN, "cancelled or moved a party")
+        m = re.search(r"said yes or maybe and may not check the site: (.+)", cli_out)
+        names = [n.strip() for n in m.group(1).split(",")] if m else []
+        to_tell = [k for k, p in P.items() if p.name in names]
+        if to_tell and self.rng.random() < 0.8:
+            self.at(self.now + timedelta(minutes=self.rng.randint(5, 60)), self.mail_merge, ev, to_tell, ev.change)
+        elif to_tell:
+            self.incident(ADMIN, "skipped the mail merge")
+
+    def host_tells(self, ev: Event):
+        """The host texts the people they remember to."""
+        host = ev.hosts[0]
+        self.log(host, f"texted some guests that it's {ev.change or 'changing'}", event=ev.title)
+        for g in ev.invitees:
+            if self.rng.random() < 0.6:
+                self.at(self.now + timedelta(hours=self.rng.expovariate(1 / 3)), self.heard_by_text, g, ev)
+
+    def heard_by_text(self, g: str, ev: Event):
+        if ev.change and g not in ev.informed and not self.over(ev):
+            self.learn_change(g, ev, "the host's text")
+
+    def learn_change(self, who: str, ev: Event, how: str):
+        ev.informed.add(who)
+        self.incident(who, "heard about a change")
+        self.log(who, f"found out the party was {ev.change}", event=ev.title, how=how)
+        if ev.change == "moved" and self.rsvp.get((who, ev.id)) in ("yes", "maybe") and self.rng.random() < 0.35:
+            # The new date doesn't work for everyone.
+            self.at(self.now + timedelta(hours=self.rng.uniform(0.5, 24)), self.respond, who, ev,
+                    self.rng.choice(["no", "maybe"]))
+
+    def old_date_passes(self, ev: Event):
+        for g in ev.invitees:
+            if self.rsvp.get((g, ev.id)) == "yes" and g not in ev.informed and self.rng.random() < 0.8:
+                self.incident(g, "showed up on the old date",
+                              f"went to {ev.title} on {ev.original_start:%B %-d}, but it had moved a week")
+                self.log(g, "showed up on the old date", event=ev.title)
 
     # ---- the party itself ------------------------------------------------------
 
-    def party_happens(self, ev: Event):
-        if ev.cancelled_at and not ev.replaced_by:
+    def party_happens(self, ev: Event, version: int):
+        if version != ev.version or (ev.disruption == "rain" and not ev.moved_at):
+            return  # It moved (or is about to); a later call covers the new date.
+        if ev.cancelled_at:
             # Who didn't hear about the cancellation and showed up?
             for g in ev.invitees:
-                if self.rsvp.get((g, ev.id)) == "yes" and self.rng.random() < 0.85:
+                if self.rsvp.get((g, ev.id)) == "yes" and g not in ev.informed and self.rng.random() < 0.85:
                     self.incident(g, "showed up to a cancelled party",
                                   f"drove to {ev.title} and nobody was there")
                     self.log(g, "showed up to a cancelled party", event=ev.title)
-            return
-        if ev.replaced_by:
-            for g in ev.invitees:
-                if (g, ev.replaced_by.id) not in self.noticed and self.rsvp.get((g, ev.id)) == "yes":
-                    self.incident(g, "confused by the rain date",
-                                  f"had RSVPed yes to the original {ev.title} and missed the move")
             return
         went = list(ev.hosts)
         surprise_seen = False
@@ -1009,14 +1111,17 @@ def compute_metrics(sim: Sim) -> dict:
         by_route[r["route"]].append(r)
     cli = Counter(c["command"] for c in sim.s.cli_log)
     cli_purpose = Counter()
+    tags = {
+        ("guest", "import"): "import guests (setup and invitations)",
+        ("guest", "export"): "mail-merge exports",
+        ("guest", "list"): "resend lost links",
+        ("event", "add"): "create events",
+        ("event", "edit"): "cancel or move events",
+        ("event", "cancel"): "cancel or move events",
+        ("snapshot", ""): "backups",
+    }
     for c in sim.s.cli_log:
-        tag = ("set up guests" if c["command"] == "guest" and c["purpose"].startswith("add") else
-               "create events" if c["command"] == "event" else
-               "invite guests" if c["command"] == "invite" else
-               "guest lists for hosts" if c["command"] == "rsvps" else
-               "resend lost links" if c["command"] == "guest" else
-               "backups" if c["command"] == "snapshot" else c["command"])
-        cli_purpose[tag] += 1
+        cli_purpose[tags.get((c["command"], c.get("sub", "")), " ".join([c["command"], c.get("sub", "")]).strip())] += 1
     def pct(xs, q):
         xs = sorted(xs)
         return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else None
@@ -1026,8 +1131,14 @@ def compute_metrics(sim: Sim) -> dict:
     return {
         "events_created": len(real),
         "events_held": len(held),
-        "events_cancelled": sum(1 for e in real if e.cancelled_at and not e.replaced_by),
-        "events_rescheduled": sum(1 for e in real if e.replaced_by),
+        "events_cancelled": sum(1 for e in real if e.cancelled_at),
+        "events_rescheduled": sum(1 for e in real if e.moved_at),
+        "change_reach": {
+            e.title: {"change": e.change,
+                      "guests": len(e.invitees),
+                      "heard_before_party": len(e.informed - set(e.hosts))}
+            for e in real if e.change
+        },
         "invitations": invites,
         "invitations_noticed_pct": round(100 * noticed / invites, 1),
         "invitations_answered_pct": round(100 * answered / invites, 1),
@@ -1038,7 +1149,7 @@ def compute_metrics(sim: Sim) -> dict:
         "waits_hours": {k: {"median": round(statistics.median(v), 1), "max": round(max(v), 1), "n": len(v)}
                         for k, v in sim.waits.items() if v},
         "cli_calls": sum(cli.values()),
-        "cli_by_command": dict(cli),
+        "cli_by_command": dict(Counter(" ".join([c["command"], c.get("sub", "")]).strip() for c in sim.s.cli_log)),
         "cli_by_purpose": dict(cli_purpose.most_common()),
         "cli_chars_typed": sum(c["chars"] for c in sim.s.cli_log),
         "http": {route: {"n": len(rs), "p50_ms": round(pct([r["ms"] for r in rs], 0.5), 1),
@@ -1081,6 +1192,7 @@ TASK_ITEMS = {
     "trust": "I trust that only invited people can see our events.",
     "access": "I never had trouble getting into the site.",
     "host": "Hosting a party through the site was easy.",
+    "changes": "When a party was cancelled or moved, I found out in time.",
 }
 
 
@@ -1097,14 +1209,15 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
         pen = {
             "lost access": 0.14, "showed up to a cancelled party": 0.22, "missed an invite entirely": 0.08,
             "found out too late": 0.04, "RSVP blocked (event over)": 0.05, "waited on admin": 0.05,
-            "couldn't see who's coming": 0.035, "never got the guest list": 0.06,
-            "confused by the rain date": 0.1, "short notice": 0.04, "reopened text link": 0.006,
+            "couldn't see who's coming": 0.035, "showed up on the old date": 0.18,
+            "short notice": 0.04, "reopened text link": 0.006,
             "unexpected guests": 0.01, "had to cancel": 0.06, "had to reschedule": 0.06,
             "slow answer to a question": 0.02,
         }
         for k, w in pen.items():
             sat -= w * min(inc[k], 3)
         sat += min(inc["RSVPed"], 10) * 0.006
+        sat += min(inc["saw the guest list"], 3) * 0.02 + min(inc["heard about a change"], 2) * 0.01
         if p.notice == "feed":
             sat += 0.05
         if p.key == "kenji":
@@ -1113,7 +1226,7 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
         sat -= 0.03 * unanswered
         if p.key == ADMIN:
             sat = 0.84 - 0.0005 * max(0, metrics["cli_calls"] - 150) - min(0.08, 0.02 * inc["resent a link"]) \
-                - min(0.1, 0.005 * inc["looked up a guest list for a host"])
+                - min(0.06, 0.004 * inc["sent a mail merge"]) - 0.03 * inc["moved a party after it should have started"]
         sat = max(0.05, min(0.97, sat))
         sus = []
         for i in range(10):
@@ -1135,15 +1248,23 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
             "notice": lik(4.6 - 1.2 * min(inc["missed an invite entirely"] + inc["found out too late"], 2)
                           - (0.6 if p.notice == "text" else 0) - 0.8 * min(inc["lost access"], 1)),
             "rsvp": lik(4.7 - 0.8 * min(inc["RSVP blocked (event over)"], 2) - (0.4 if p.tech <= 1 else 0)),
-            "who": lik(2.6 - 0.7 * min(inc["couldn't see who's coming"], 2) + (1.5 if p.key == ADMIN else 0)),
-            "comments": lik(4.1 - 0.6 * unanswered - (0.8 if inc["showed up to a cancelled party"] else 0)
+            # Hosts see names on their own parties; as guests everyone sees only counts.
+            "who": lik(2.4 + (1.4 if inc["saw the guest list"] else 0)),
+            "comments": lik(4.1 - 0.6 * unanswered
                             + (0.3 if p.notice == "feed" else 0)),
             "trust": lik(4.5 + (0.3 if p.key in ("kenji", "ines", "priya") else 0) - (0.5 if p.key == "sam" else 0)),
             "access": lik(4.8 - 1.8 * min(inc["lost access"], 1) - (0.7 if inc["reopened text link"] else 0)),
         }
         if inc["hosted"] or p.key == ADMIN:
-            tasks["host"] = lik(4.6 if p.key == ADMIN else 3.6 - 0.6 * min(inc["waited on admin"], 2)
-                                - 0.4 * min(inc["couldn't see who's coming"], 2) - 0.6 * min(inc["had to cancel"] + inc["had to reschedule"], 1))
+            tasks["host"] = lik(4.6 if p.key == ADMIN else 3.7 - 0.6 * min(inc["waited on admin"], 2)
+                                + (0.4 if inc["saw the guest list"] else 0)
+                                - 0.4 * min(inc["had to cancel"] + inc["had to reschedule"], 1))
+        tasks["changes"] = lik(4.3 - 1.5 * min(inc["showed up to a cancelled party"] + inc["showed up on the old date"], 1)
+                               + (0.3 if inc["heard about a change"] else 0)) if (
+            inc["heard about a change"] or inc["showed up to a cancelled party"] or inc["showed up on the old date"]
+            or p.key == ADMIN) else None
+        if tasks["changes"] is None:
+            del tasks["changes"]
         nps = int(min(10, max(0, round(sat * 11 - 0.5 + rng.gauss(0, 0.8)))))
 
         liked, disliked, wish = feedback(p, inc, ex, sim, metrics, rng)
@@ -1163,23 +1284,27 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
     liked, disliked, wish = [], [], []
     if p.key == ADMIN:
         m = metrics
+        imports = m["cli_by_command"].get("guest import", 0)
         liked += [
             "Once it's running it just works. I never restarted it all year, and the monthly snapshot is one command.",
-            "Nobody needed an account or a password. I add a person, text them a link, done.",
-            f"The CLI is fast and predictable. `event add` with a few `--host` flags is nice.",
+            f"`guest import` is great: a host texts me names, I paste them into a CSV and the whole list is invited "
+            f"in one command ({imports} imports all year).",
+            "`event edit` and `event cancel` keep everyone's RSVPs, and the banner explains what happened. "
+            "Moving the rain-out took one command.",
+            "Hosts stopped asking me who's coming. They can see the list themselves now.",
         ]
         disliked += [
-            f"I was the bottleneck for everything. I ran {m['cli_calls']} commands this year, "
-            f"{m['cli_by_purpose'].get('invite guests', 0)} of them were `invite`, one guest at a time.",
-            f"Friends texted me to create their parties (median wait {m['waits_hours'].get('event creation', {}).get('median', '?')}h, "
+            f"I'm still the one who creates every party: friends texted me {sum(c['purpose'].startswith('invite ') for c in sim.s.cli_log)} "
+            f"guest lists (median wait {m['waits_hours'].get('event creation', {}).get('median', '?')}h, "
             f"once {m['waits_hours'].get('event creation', {}).get('max', 0) / 24:.0f} days because I was traveling).",
-            "There's no way to edit or cancel an event. For the Fourth of July rain-out I had to make a whole new "
-            "event and re-invite everyone, and Marcus's cancelled birthday is still sitting there looking like it happened.",
-            f"I looked up guest lists for hosts {inc['looked up a guest list for a host']} times"
-            + (f" and re-sent lost links {inc['resent a link']} times" if inc["resent a link"] else "")
-            + ". That's support work, not party planning.",
+            f"The site doesn't send email, so I did {inc['sent a mail merge']} mail merges from `guest export` by hand: "
+            "first-time links, plus every cancellation and move.",
         ]
-        wish.append("Let hosts create and manage their own events, and invite a whole group in one command.")
+        if inc["resent a link"]:
+            disliked.append(f"I still re-sent lost links {inc['resent a link']} times.")
+        if inc["moved a party after it should have started"]:
+            disliked.append("I saw the rain-out text too late and moved the BBQ after people were already there.")
+        wish.append("Let hosts create and edit their own parties, and have the site send the emails itself.")
         return liked, disliked, wish
 
     # Likes, roughly in order of how often people mention them in real studies.
@@ -1195,6 +1320,12 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
     if p.key == "sofia" or inc["commented"] >= 3:
         liked.append("Private comments are great for telling the host about food stuff without announcing it to everyone."
                      if p.key == "sofia" else "Comments on the event page keep the questions out of the group chat.")
+    if inc["saw the guest list"]:
+        liked.append("As a host I can see exactly who's coming, and I downloaded the list to plan food."
+                     if inc["downloaded the guest list"] else
+                     "As a host I can see who said yes, maybe or nothing right on the page.")
+    if inc["heard about a change"] and not (inc["showed up to a cancelled party"] or inc["showed up on the old date"]):
+        liked.append("When a party moved or got cancelled there was a big banner explaining it, and my RSVP stayed put.")
     if p.key == "kenji":
         liked.append("Dark mode toggle, pages load instantly, and it works fine without JavaScript.")
     if p.key == "rosa":
@@ -1214,21 +1345,16 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
         disliked.append(f"I have to find Maya's old text every time I want to look ({inc['reopened text link']} times this year). "
                         "If I delete that text I'm locked out.")
     if inc["showed up to a cancelled party"]:
-        disliked.append(f"I {ex('showed up to a cancelled party')}. The only notice was a comment on the page. "
-                        "Nothing told me it was cancelled.")
-    if inc["confused by the rain date"]:
-        disliked.append(f"The rain date was a separate event and my old yes just sat there. I {ex('confused by the rain date').split(' and ')[-1]}.")
+        disliked.append(f"I {ex('showed up to a cancelled party')}. Apparently there was a banner on the site, "
+                        "but I didn't look and nobody told me.")
+    if inc["showed up on the old date"]:
+        disliked.append(f"I {ex('showed up on the old date')}. The site knew; it just didn't tell me.")
     if inc["missed an invite entirely"] or inc["found out too late"]:
         what = ex("missed an invite entirely") or ex("found out too late")
         disliked.append(f"I {what}. Nothing tells me when I'm invited unless someone texts me." if p.notice != "feed" else
                         f"I {what}.")
     if inc["RSVP blocked (event over)"]:
         disliked.append(f"I {ex('RSVP blocked (event over)')} and got an error. I just wanted to say I was coming late.")
-    if inc["couldn't see who's coming"]:
-        nolist = "couldn't see who's coming"
-        first = ex(nolist)
-        disliked.append(f"As a host I couldn't see who said yes. {first[:1].upper() + first[1:]}, "
-                        f"so I had to text Maya for the list ({inc[nolist]} times).")
     if inc["waited on admin"]:
         disliked.append(f"I can't post my own party. I {ex('waited on admin')}.")
     elif inc["asked admin to create event"] and not inc["waited on admin"]:
@@ -1248,12 +1374,12 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
                         "It's a bit plain looking.")
 
     # One wish each, keyed to their biggest pain.
-    if inc["showed up to a cancelled party"] or inc["confused by the rain date"]:
-        wish.append("Real cancel/reschedule that tells everyone (email or text).")
+    if inc["showed up to a cancelled party"] or inc["showed up on the old date"]:
+        wish.append("An email or text when a party is cancelled or moved, not just a banner.")
     elif inc["lost access"] or p.key == "rosa":
         wish.append("A way to get back in by myself, like emailing me my link.")
-    elif inc["couldn't see who's coming"] or inc["waited on admin"]:
-        wish.append("Let hosts create events and see the guest list with names.")
+    elif inc["waited on admin"] or inc["asked admin to create event"]:
+        wish.append("Let hosts create and edit their own parties without going through Maya.")
     elif inc["missed an invite entirely"] or inc["found out too late"] or p.notice == "text":
         wish.append("Notifications (email or text) when I'm invited and a reminder the day before.")
     elif p.key == "ben":

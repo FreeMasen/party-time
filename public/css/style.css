@@ -197,3 +197,35 @@ html[data-fw="nes"][data-effective="dark"] body {
 .guest-list .rsvp-no td {
     opacity: 0.75;
 }
+
+/* Cancelled / moved / back-on notices on events. The colors are
+   translucent so they sit on any framework's light or dark background. */
+.event-banner {
+    border-left: 0.3rem solid var(--banner-accent, #b26b00);
+    background: color-mix(in srgb, var(--banner-accent, #b26b00) 12%, transparent);
+    padding: 0.6rem 0.9rem;
+    margin: 0.75rem 0;
+    border-radius: 0.25rem;
+}
+.event-banner p {
+    margin: 0.25rem 0;
+}
+.event-banner-headline {
+    margin-right: 0.35rem;
+}
+.event-banner-cancelled {
+    --banner-accent: #c0392b;
+}
+.event-banner-moved {
+    --banner-accent: #b26b00;
+}
+.event-banner-restored {
+    --banner-accent: #2e8b57;
+}
+.event-banner-note {
+    font-style: italic;
+}
+.event-cancelled .event-title a,
+.event-cancelled .event-time {
+    text-decoration: line-through;
+}

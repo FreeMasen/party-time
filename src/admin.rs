@@ -95,6 +95,24 @@ pub struct RsvpRow {
     pub is_host: bool,
 }
 
+/// Body of `POST /events/{id}/cancel` and `/restore`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ChangeNote {
+    #[serde(default)]
+    pub note: String,
+}
+
+/// What an edit, cancel or restore did, and who to tell about it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EventChangeResult {
+    pub event: data::Event,
+    /// `None` when an edit changed nothing.
+    pub change: Option<data::EventChange>,
+    /// Guests (not hosts) who said yes or maybe: the people whose plans it
+    /// changes. Nobody is notified except through the site and feeds.
+    pub to_tell: Vec<String>,
+}
+
 /// Body of `POST /guests/import`: rows parsed from a CSV by the CLI.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ImportGuests {
@@ -153,6 +171,9 @@ pub fn router(state: AppState) -> Router {
     router
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
+        .route("/events/{id}/edit", post(edit_event))
+        .route("/events/{id}/cancel", post(cancel_event))
+        .route("/events/{id}/restore", post(restore_event))
         .route("/events/{id}/comments", get(comments))
         .route("/css", get(get_css).post(set_css))
         .route("/snapshot", post(snapshot))
@@ -226,6 +247,82 @@ async fn create_event(
             "no default host is set; pass --host or run `party-time init`",
         )),
     }
+}
+
+async fn edit_event(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+    Json(edit): Json<data::EventEdit>,
+) -> Result<Json<EventChangeResult>, ApiError> {
+    let edit = data::EventEdit {
+        title: edit.title.map(|t| t.trim().to_string()),
+        location: edit.location.map(|l| l.trim().to_string()),
+        description: edit.description.map(|d| d.trim().to_string()),
+        ..edit
+    };
+    let outcome = state.db(move |c| data::edit_event(c, event_id, &edit)).await?;
+    match outcome {
+        data::EditOutcome::Edited(event, change) => {
+            let to_tell = if change.as_ref().is_some_and(|c| c.before.moved()) {
+                to_tell(&state, event_id).await?
+            } else {
+                Vec::new()
+            };
+            Ok(Json(EventChangeResult { event, change, to_tell }))
+        }
+        data::EditOutcome::NoSuchEvent => Err(ApiError::not_found(format!("no event with id {event_id}"))),
+        data::EditOutcome::Invalid(msg) => Err(ApiError::bad_request(msg)),
+    }
+}
+
+async fn cancel_event(
+    state: State<AppState>,
+    path: Path<i64>,
+    body: Json<ChangeNote>,
+) -> Result<Json<EventChangeResult>, ApiError> {
+    set_cancelled(state, path, body, true).await
+}
+
+async fn restore_event(
+    state: State<AppState>,
+    path: Path<i64>,
+    body: Json<ChangeNote>,
+) -> Result<Json<EventChangeResult>, ApiError> {
+    set_cancelled(state, path, body, false).await
+}
+
+async fn set_cancelled(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+    Json(body): Json<ChangeNote>,
+    cancel: bool,
+) -> Result<Json<EventChangeResult>, ApiError> {
+    let outcome = state.db(move |c| data::set_cancelled(c, event_id, cancel, &body.note)).await?;
+    match outcome {
+        data::CancelOutcome::Done(event, change) => {
+            let to_tell = to_tell(&state, event_id).await?;
+            Ok(Json(EventChangeResult { event, change: Some(change), to_tell }))
+        }
+        data::CancelOutcome::NoSuchEvent => Err(ApiError::not_found(format!("no event with id {event_id}"))),
+        data::CancelOutcome::AlreadyThatWay(event) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            if cancel {
+                format!("event {event_id} ({}) is already cancelled", event.title)
+            } else {
+                format!("event {event_id} ({}) isn't cancelled", event.title)
+            },
+        )),
+    }
+}
+
+/// Names of the non-host guests who said yes or maybe.
+async fn to_tell(state: &AppState, event_id: i64) -> Result<Vec<String>, ApiError> {
+    let rsvps = state.db(move |c| data::rsvps_for_event(c, event_id)).await?;
+    Ok(rsvps
+        .into_iter()
+        .filter(|r| !r.is_host && matches!(r.response.as_deref(), Some("yes" | "maybe")))
+        .map(|r| r.guest.name)
+        .collect())
 }
 
 async fn list_events(State(state): State<AppState>) -> Result<Json<Vec<data::Event>>, ApiError> {

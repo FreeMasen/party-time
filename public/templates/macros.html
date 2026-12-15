@@ -6,12 +6,21 @@
     event is still ahead, their answer once it's over. `from` tells the
     server which page to return to ("list" or "event"). -#}
 {% macro rsvp(invite, from="list") %}
+{% if not invite.cancelled %}
 <p class="event-counts">
     <strong>{{ invite.counts.yes }}</strong> going ·
     <strong>{{ invite.counts.maybe }}</strong> maybe ·
     <strong>{{ invite.counts.no }}</strong> can't make it
 </p>
-{% if invite.over %}
+{% endif %}
+{% if invite.cancelled %}
+<p class="event-response">
+    {% if invite.response == "yes" %}You'd said you were going.
+    {% elif invite.response == "maybe" %}You'd said maybe.
+    {% elif invite.response == "no" %}You'd said you couldn't make it.
+    {% endif %}No need to RSVP now.
+</p>
+{% elif invite.over %}
 <p class="event-response">
     {% if invite.response == "yes" %}You went.
     {% elif invite.response == "maybe" %}You said maybe.
@@ -37,10 +46,26 @@
 {% endif %}
 {% endmacro %}
 
+{#- The notice on a cancelled or changed event. The list shows the
+    headline and what changed; the event page adds the admin's note. -#}
+{% macro banner(invite, full=false) %}
+{% if invite.banner %}
+{% set b = invite.banner %}
+<div class="event-banner event-banner-{{ b.kind }}" role="status">
+    <p><strong class="event-banner-headline">{{ b.headline }}</strong>
+        {{ b.detail }}
+        {% if b.changed %}<small class="{{ cls.muted }}">Changed {{ b.changed }}.</small>{% endif %}</p>
+    {% if full and b.note %}<p class="event-banner-note">“{{ b.note }}”</p>{% endif %}
+    {% if full and b.kind == "moved" and not invite.over %}<p>If that changes your plans, update your RSVP below.</p>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+
 {#- An event's card on the list page (and in lazy-loaded past events). -#}
 {% macro invite_card(invite) %}
-<article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}">
+<article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     <h2 class="event-title"><a href="/events/{{ invite.id }}">{{ invite.title }}</a></h2>
+    {{ banner(invite) }}
     <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
     <p class="event-time"><strong>When:</strong> {{ invite.starts }}</p>
     {% if invite.location %}

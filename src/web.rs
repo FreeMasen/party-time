@@ -117,12 +117,118 @@ struct InviteView {
     hosts: String,
     /// The guest viewing the page hosts this event.
     is_host: bool,
+    cancelled: bool,
+    /// What changed lately: a cancellation, or a new time or place.
+    banner: Option<Banner>,
+}
+
+/// The notice at the top of a changed event.
+#[derive(Serialize)]
+struct Banner {
+    /// "cancelled", "moved" or "restored", for styling.
+    kind: &'static str,
+    /// "Cancelled", "New time", "New place", "New time and place", "Back on".
+    headline: String,
+    /// "Now Saturday, July 10 at 6:00 PM (was Saturday, July 3)."
+    detail: String,
+    /// The admin's note, if they left one.
+    note: String,
+    /// When it changed: "Jul 2".
+    changed: String,
+}
+
+impl Banner {
+    /// The banner for `event`, from its latest changes (see
+    /// `data::banner_changes`). Moves and restores stop showing once the
+    /// event is over; a cancellation always shows.
+    fn for_event(event: &data::Event, changes: &[data::EventChange], over: bool, tz: &TimeZone) -> Option<Banner> {
+        let mine = changes.iter().filter(|c| c.event_id == event.id);
+        let status = mine.clone().find(|c| c.kind != data::ChangeKind::Edited);
+        // Oldest first, so the first one to touch a field holds its original value.
+        let moves: Vec<&data::EventChange> = mine.filter(|c| c.kind == data::ChangeKind::Edited).collect();
+        let moved = moves.last().copied();
+        let changed = |c: &data::EventChange| c.changed_at.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string();
+        if event.cancelled {
+            return Some(Banner {
+                kind: "cancelled",
+                headline: "Cancelled".into(),
+                detail: "This party isn't happening.".into(),
+                note: status.map(|c| c.note.clone()).unwrap_or_default(),
+                changed: status.map(changed).unwrap_or_default(),
+            });
+        }
+        if over {
+            return None;
+        }
+        // Whichever happened last: being restored, or being moved.
+        let latest = match (status, moved) {
+            (Some(s), Some(m)) => if (s.changed_at, s.id) > (m.changed_at, m.id) { s } else { m },
+            (Some(s), None) => s,
+            (None, Some(m)) => m,
+            (None, None) => return None,
+        };
+        if latest.kind == data::ChangeKind::Restored {
+            return Some(Banner {
+                kind: "restored",
+                headline: "Back on".into(),
+                detail: format!("It was cancelled, but it's happening: {}.", describe_when(event.starts_at, event.ends_at)),
+                note: latest.note.clone(),
+                changed: changed(latest),
+            });
+        }
+        // Compare with the original plan, across every move so far.
+        let orig_start = moves.iter().find_map(|c| c.before.starts_at).unwrap_or(event.starts_at);
+        let orig_end = moves.iter().find(|c| c.before.ends_changed).map_or(event.ends_at, |c| c.before.ends_at);
+        let orig_location = moves.iter().find_map(|c| c.before.location.clone());
+        let time_changed = orig_start != event.starts_at || orig_end != event.ends_at;
+        let orig_location = orig_location.filter(|l| *l != event.location);
+        let place_changed = orig_location.is_some();
+        if !time_changed && !place_changed {
+            // Moved and moved back.
+            return None;
+        }
+        let mut detail = Vec::new();
+        if time_changed {
+            detail.push(format!(
+                "Now {} (was {}).",
+                describe_when(event.starts_at, event.ends_at),
+                describe_when(orig_start, orig_end)
+            ));
+        }
+        if let Some(old) = &orig_location {
+            let now_at = if event.location.is_empty() { "no location given".to_string() } else { format!("at {}", event.location) };
+            let was = if old.is_empty() { "no location".to_string() } else { old.clone() };
+            detail.push(format!("Now {now_at} (was {was})."));
+        }
+        Some(Banner {
+            kind: "moved",
+            headline: match (time_changed, place_changed) {
+                (true, true) => "New time and place",
+                (true, false) => "New time",
+                _ => "New place",
+            }
+            .into(),
+            detail: detail.join(" "),
+            // The newest explanation anyone gave for a move.
+            note: moves.iter().rev().map(|c| c.note.clone()).find(|n| !n.is_empty()).unwrap_or_default(),
+            changed: changed(latest),
+        })
+    }
 }
 
 impl InviteView {
-    fn new(invite: data::GuestInvite, viewer_name: &str, now: DateTime) -> Self {
+    fn new(
+        invite: data::GuestInvite,
+        viewer_name: &str,
+        now: DateTime,
+        changes: &[data::EventChange],
+        tz: &TimeZone,
+    ) -> Self {
         let e = invite.event;
+        let over = e.over_at() <= now;
         Self {
+            banner: Banner::for_event(&e, changes, over, tz),
+            cancelled: e.cancelled,
             is_host: invite.is_host,
             hosts: describe_hosts(&e.hosts, viewer_name, invite.is_host),
             over: e.over_at() <= now,
@@ -149,8 +255,20 @@ struct CommentView {
     private: bool,
 }
 
-fn invite_views(invites: Vec<data::GuestInvite>, viewer_name: &str, now: DateTime) -> Vec<InviteView> {
-    invites.into_iter().map(|i| InviteView::new(i, viewer_name, now)).collect()
+fn invite_views(
+    invites: Vec<data::GuestInvite>,
+    viewer_name: &str,
+    now: DateTime,
+    changes: &[data::EventChange],
+    tz: &TimeZone,
+) -> Vec<InviteView> {
+    invites.into_iter().map(|i| InviteView::new(i, viewer_name, now, changes, tz)).collect()
+}
+
+/// The banner-worthy changes for a page of invitations.
+fn changes_for(c: &duckdb::Connection, invites: &[data::GuestInvite]) -> anyhow::Result<Vec<data::EventChange>> {
+    let ids: Vec<i64> = invites.iter().map(|i| i.event.id).collect();
+    data::banner_changes(c, &ids)
 }
 
 /// Lists hosts in plain English, with the viewer (if hosting) as "you" at
@@ -231,18 +349,19 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
     let guest_id = guest.id;
-    let (recent, has_past) = state
+    let (recent, has_past, changes) = state
         .db(move |c| {
             let recent = data::recent_invitations(c, guest_id, cutoff)?;
             // A zero-size page still reports whether any past events exist.
             let has_past = data::past_invitations(c, guest_id, cutoff, 0, 0)?.has_more;
-            Ok((recent, has_past))
+            let changes = changes_for(c, &recent)?;
+            Ok((recent, has_past, changes))
         })
         .await?;
     // Upcoming events go first, soonest first. Events that ended this week
     // start the "past" section, newest first, so they line up with the
     // lazily loaded older ones that follow.
-    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime())
+    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime(), &changes, &state.tz)
         .into_iter()
         .partition(|i| i.over);
     ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
@@ -290,10 +409,11 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             };
             let invites = data::feed_invitations(c, guest.id, FEED_ENTRIES)?;
             let comments = data::feed_comments(c, guest.id, FEED_ENTRIES)?;
-            Ok(Some((guest, invites, comments)))
+            let changes = data::feed_changes(c, guest.id, FEED_ENTRIES)?;
+            Ok(Some((guest, invites, comments, changes)))
         })
         .await?;
-    let Some((guest, invites, comments)) = found else {
+    let Some((guest, invites, comments, changes)) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
 
@@ -308,6 +428,9 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             summary += &format!(" at {}", e.location);
         }
         summary += &format!(". Hosted by {hosts}.");
+        if e.cancelled {
+            summary = format!("Cancelled. {summary}");
+        }
         entries.push(FeedEntry {
             id: format!("{tag}:invite:{}:{}", e.id, guest.id),
             title: if invite.is_host {
@@ -338,6 +461,19 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             content: Some(c.content),
         });
     }
+    for (change, event) in changes {
+        let (title, summary) = describe_change(&change, &event);
+        entries.push(FeedEntry {
+            id: format!("{tag}:change:{}", change.id),
+            title,
+            updated: change.changed_at.to_string(),
+            sort_key: change.changed_at,
+            link: format!("{base}/events/{}", event.id),
+            author: event.hosts.join(", "),
+            summary: Some(summary),
+            content: None,
+        });
+    }
     entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
     entries.truncate(FEED_ENTRIES as usize);
     let updated = entries.first().map(|e| e.sort_key).unwrap_or_else(crate::clock::now);
@@ -358,6 +494,48 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
         xml,
     )
         .into_response())
+}
+
+/// A feed entry's title and summary for one change to an event. Unlike the
+/// banner this describes the change itself, so it reads right even after
+/// later edits.
+fn describe_change(change: &data::EventChange, event: &data::Event) -> (String, String) {
+    let note = if change.note.is_empty() { String::new() } else { format!(" \u{201c}{}\u{201d}", change.note) };
+    match change.kind {
+        data::ChangeKind::Cancelled => (format!("Cancelled: {}", event.title), format!("This party is off.{note}")),
+        data::ChangeKind::Restored => (
+            format!("Back on: {}", event.title),
+            format!("It's happening after all: {}.{note}", describe_when(event.starts_at, event.ends_at)),
+        ),
+        data::ChangeKind::Edited => {
+            let b = &change.before;
+            let mut what = Vec::new();
+            if b.starts_at.is_some() || b.ends_changed {
+                let old_end = if b.ends_changed { b.ends_at } else { event.ends_at };
+                what.push(format!("Was {}.", describe_when(b.starts_at.unwrap_or(event.starts_at), old_end)));
+            }
+            if let Some(old) = &b.location {
+                what.push(if old.is_empty() { "No location before.".to_string() } else { format!("Was at {old}.") });
+            }
+            if let Some(old) = &b.title {
+                what.push(format!("Renamed from {old}."));
+            }
+            if b.description_changed {
+                what.push("The description changed.".to_string());
+            }
+            let headline = match (b.starts_at.is_some() || b.ends_changed, b.location.is_some()) {
+                (true, true) => "New time and place",
+                (true, false) => "New time",
+                (false, true) => "New place",
+                _ => "Updated",
+            };
+            let mut now = describe_when(event.starts_at, event.ends_at);
+            if !event.location.is_empty() {
+                now += &format!(" at {}", event.location);
+            }
+            (format!("{headline}: {}", event.title), format!("Now {now}. {}{note}", what.join(" ")))
+        }
+    }
 }
 
 /// The start of this site's Atom IDs: a `tag:` URI (RFC 4151) on the site's
@@ -393,14 +571,19 @@ async fn past_events(
     let cutoff = recent_cutoff(&now)?;
     let guest_id = guest.id;
     let page = state
-        .db(move |c| data::past_invitations(c, guest_id, cutoff, q.offset, PAST_PAGE_SIZE))
+        .db(move |c| {
+            let page = data::past_invitations(c, guest_id, cutoff, q.offset, PAST_PAGE_SIZE)?;
+            let changes = changes_for(c, &page.invites)?;
+            Ok((page, changes))
+        })
         .await?;
+    let (page, changes) = page;
     let next_offset = page.has_more.then(|| q.offset + PAST_PAGE_SIZE);
     render(
         &state,
         "past_events.html",
         minijinja::context! {
-            invites => Serde(invite_views(page.invites, &guest.name, now.datetime())),
+            invites => Serde(invite_views(page.invites, &guest.name, now.datetime(), &changes, &state.tz)),
             next_offset => next_offset,
         },
     )
@@ -425,10 +608,11 @@ async fn event_page(
             let comments = data::comments_visible_to(c, guest_id, &[event_id])?;
             // Only hosts see who else is invited and how they answered.
             let guest_list = if invite.is_host { data::rsvps_for_event(c, event_id)? } else { Vec::new() };
-            Ok(Some((invite, comments, guest_list)))
+            let changes = data::banner_changes(c, &[event_id])?;
+            Ok(Some((invite, comments, guest_list, changes)))
         })
         .await?;
-    let Some((invite, comments, guest_list)) = found else {
+    let Some((invite, comments, guest_list, changes)) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let now = state.now();
@@ -442,7 +626,7 @@ async fn event_page(
         "event.html",
         minijinja::context! {
             guest => Serde(&guest),
-            invite => Serde(InviteView::new(invite, &guest.name, now.datetime())),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state.tz)),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz)),
@@ -573,6 +757,7 @@ async fn rsvp(
         data::RsvpOutcome::Saved => back_to_list(event_id),
         data::RsvpOutcome::NotInvited => ErrorPage::not_found().into_response(),
         data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id).into_response(),
+        data::RsvpOutcome::Cancelled => ErrorPage::event_cancelled(event_id).into_response(),
     })
 }
 
@@ -681,6 +866,16 @@ impl ErrorPage {
             template: "error.html",
             title: "That event is already over".into(),
             message: "RSVPs close once an event ends.".into(),
+            back: Some((format!("/events/{event_id}"), "Back to the event".into())),
+        }
+    }
+
+    fn event_cancelled(event_id: i64) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            template: "error.html",
+            title: "That party was cancelled".into(),
+            message: "There's nothing to RSVP to. The event page has the details.".into(),
             back: Some((format!("/events/{event_id}"), "Back to the event".into())),
         }
     }

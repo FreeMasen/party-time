@@ -1,32 +1,49 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
     <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Party Party Party</title>
         <link rel="stylesheet" href="https://cdn.simplecss.org/simple.min.css" />
         <link rel="stylesheet" href="/css/style.css" />
     </head>
     <body>
         <header>
             <h1>Party Party Party</h1>
+            <p>Hi {{ guest.name }}!</p>
         </header>
         <main>
-            <ul id="event-list">
-                {%for event in events %}
-                <li class="event">
-                    <h2 class="event-title">{{event.title}}</h2>
-                    <ul>
-                        <li class="event-time">{{event.time}}</li>
-                        <li class="event-location">{{event.location}}</li>
-                    </ul>
-                </li>
-                {% endfor %}
-            </ul>
+            {% for invite in invites %}
+            <article class="event">
+                <h2 class="event-title">{{ invite.event.title }}</h2>
+                <p class="event-time"><strong>When:</strong> {{ invite.event.when }}</p>
+                {% if invite.event.location %}
+                <p class="event-location"><strong>Where:</strong> {{ invite.event.location }}</p>
+                {% endif %}
+                {% if invite.event.description %}
+                <p class="event-description">{{ invite.event.description }}</p>
+                {% endif %}
+                <form method="post" action="/events/{{ invite.event.id }}/rsvp">
+                    <fieldset>
+                        <legend>Will you be there?</legend>
+                        {% for value, label in [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]] %}
+                        <label>
+                            <input type="radio" name="response" value="{{ value }}" required
+                                {% if invite.response == value %}checked{% endif %} />
+                            {{ label }}
+                        </label>
+                        {% endfor %}
+                    </fieldset>
+                    <label>
+                        Note for the host (optional)
+                        <textarea name="note" maxlength="1000">{{ invite.note }}</textarea>
+                    </label>
+                    <button type="submit">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
+                </form>
+            </article>
+            {% else %}
+            <p>You don't have any invitations right now.</p>
+            {% endfor %}
         </main>
-        <footer></footer>
-        <template id="event-template">
-            
-        </template>
-        <script type="module">
-            
-        </script>
     </body>
 </html>

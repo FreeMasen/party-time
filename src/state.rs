@@ -1,39 +1,63 @@
 use std::{path::Path, sync::Arc};
 
-use axum_macros::FromRef;
 use deadpool_r2d2::Pool;
-use duckdb::{Config, DuckdbConnectionManager};
+use duckdb::{Config, Connection, DuckdbConnectionManager};
+
+use crate::data;
 
 type DuckManager = deadpool_r2d2::Manager<DuckdbConnectionManager>;
 type DuckPool = deadpool_r2d2::Pool<DuckManager>;
 
-#[derive(Clone, FromRef)]
+#[derive(Clone)]
 pub struct AppState {
-    pub signer: Arc<jsonwebtokens::Algorithm>,
-    pub verifier: jsonwebtokens::Verifier,
-    pub template_env: Arc<minijinja::Environment<'static>>,
-    pub db: DuckPool,
+    db: DuckPool,
+    pub templates: Arc<minijinja::Environment<'static>>,
+    /// Where guests reach the site, e.g. `https://mashton.party`. Used to
+    /// build invite links.
+    pub public_url: Arc<str>,
+    /// Shared secret the CLI must present to the admin API.
+    pub admin_token: Arc<str>,
 }
 
 impl AppState {
-    pub fn new(
-        key: Vec<u8>,
-        env: minijinja::Environment<'static>,
+    pub async fn new(
         db_path: impl AsRef<Path>,
-    ) -> Self {
-        let mgr =
-            DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default()).unwrap();
+        templates: minijinja::Environment<'static>,
+        public_url: &str,
+        admin_token: String,
+    ) -> anyhow::Result<Self> {
+        let mgr = DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default())?;
         let mgr = DuckManager::new(mgr, deadpool_r2d2::Runtime::Tokio1);
-        let p = Pool::builder(mgr).build().unwrap();
-        let signer =
-            jsonwebtokens::Algorithm::new_rsa_pem_signer(jsonwebtokens::AlgorithmID::PS512, &key)
-                .unwrap();
-        let verifier = jsonwebtokens::Verifier::create().build().unwrap();
-        Self {
-            signer: Arc::new(signer),
-            verifier,
-            template_env: Arc::new(env),
-            db: p,
-        }
+        let db = Pool::builder(mgr).build()?;
+        let state = Self {
+            db,
+            templates: Arc::new(templates),
+            public_url: public_url.trim_end_matches('/').into(),
+            admin_token: admin_token.into(),
+        };
+        state.db(data::init).await?;
+        Ok(state)
+    }
+
+    /// Runs `f` with a pooled connection on a blocking thread.
+    pub async fn db<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.db.get().await?;
+        conn.interact(f)
+            .await
+            .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
+    }
+
+    pub fn invite_link(&self, token: &str) -> String {
+        format!("{}/i/{token}", self.public_url)
+    }
+
+    /// Only mark cookies `Secure` when the site is actually served over
+    /// HTTPS, otherwise local http testing can't log in.
+    pub fn secure_cookies(&self) -> bool {
+        self.public_url.starts_with("https://")
     }
 }

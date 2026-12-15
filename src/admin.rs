@@ -30,6 +30,14 @@ pub struct NewEvent {
     pub location: String,
     #[serde(default)]
     pub description: String,
+    /// Guest IDs of the hosts; just the default host when empty.
+    #[serde(default)]
+    pub host_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HostChangeBody {
+    pub guest_id: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +76,7 @@ pub struct GuestLink {
 pub struct RsvpRow {
     pub guest: GuestLink,
     pub response: Option<String>,
+    pub is_host: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,6 +99,8 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
         .route("/events/{id}/comments", get(comments))
+        .route("/events/{id}/hosts", post(add_host))
+        .route("/events/{id}/hosts/remove", post(remove_host))
         .route("/guests", get(list_guests).post(create_guest))
         .route("/invites", post(invite))
         .route("/guests/{id}/rotate-link", post(rotate_link))
@@ -128,19 +139,33 @@ async fn create_event(
     if new.ends_at.is_some_and(|end| end <= new.starts_at) {
         return Err(ApiError::bad_request("the end time must be after the start time"));
     }
-    let event = state
+    let outcome = state
         .db(move |c| {
             data::create_event(
                 c,
-                &title,
-                new.starts_at,
-                new.ends_at,
-                new.location.trim(),
-                new.description.trim(),
+                data::NewEventRow {
+                    title: &title,
+                    starts_at: new.starts_at,
+                    ends_at: new.ends_at,
+                    location: new.location.trim(),
+                    description: new.description.trim(),
+                    host_ids: &new.host_ids,
+                },
             )
         })
         .await?;
-    Ok(Json(event))
+    match outcome {
+        data::CreateEvent::Created(event) => Ok(Json(event)),
+        data::CreateEvent::NoSuchHost(id) => {
+            Err(ApiError::not_found(format!("no guest with id {id} to host it")))
+        }
+        // The server refuses to start before `init`, so this means the
+        // settings row was removed out from under it.
+        data::CreateEvent::NoDefaultHost => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no default host is set; pass --host or run `party-time init`",
+        )),
+    }
 }
 
 async fn list_events(State(state): State<AppState>) -> Result<Json<Vec<data::Event>>, ApiError> {
@@ -226,6 +251,7 @@ async fn rsvps(
             .map(|r| RsvpRow {
                 guest: guest_link(&state, r.guest),
                 response: r.response,
+                is_host: r.is_host,
             })
             .collect(),
     ))
@@ -258,6 +284,54 @@ async fn comments(
             })
             .collect(),
     ))
+}
+
+async fn add_host(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+    Json(body): Json<HostChangeBody>,
+) -> Result<Json<GuestLink>, ApiError> {
+    let guest_id = body.guest_id;
+    let change = state.db(move |c| data::add_host(c, event_id, guest_id)).await?;
+    host_change_response(&state, change, event_id, guest_id)
+}
+
+async fn remove_host(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+    Json(body): Json<HostChangeBody>,
+) -> Result<Json<GuestLink>, ApiError> {
+    let guest_id = body.guest_id;
+    let change = state.db(move |c| data::remove_host(c, event_id, guest_id)).await?;
+    host_change_response(&state, change, event_id, guest_id)
+}
+
+fn host_change_response(
+    state: &AppState,
+    change: data::HostChange,
+    event_id: i64,
+    guest_id: i64,
+) -> Result<Json<GuestLink>, ApiError> {
+    match change {
+        data::HostChange::Done(g) => Ok(Json(guest_link(state, g))),
+        data::HostChange::NoSuchEvent => {
+            Err(ApiError::not_found(format!("no event with id {event_id}")))
+        }
+        data::HostChange::NoSuchGuest => {
+            Err(ApiError::not_found(format!("no guest with id {guest_id}")))
+        }
+        data::HostChange::LastHost(g) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} is the only host of event {event_id}; add another host first",
+                g.name
+            ),
+        )),
+        data::HostChange::NotAHost(g) => Err(ApiError::bad_request(format!(
+            "{} isn't a host of event {event_id}",
+            g.name
+        ))),
+    }
 }
 
 async fn rotate_link(

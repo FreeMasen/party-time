@@ -1,5 +1,6 @@
 <article id="event-{{ invite.id }}" class="event{% if invite.over %} event-over{% endif %}">
     <h2 class="event-title"><a href="/events/{{ invite.id }}">{{ invite.title }}</a></h2>
+    <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
     <p class="event-time"><strong>When:</strong> {{ invite.starts }}</p>
     {% if invite.location %}
     <p class="event-location"><strong>Where:</strong> {{ invite.location }}</p>

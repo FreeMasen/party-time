@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, GuestLink, GuestSummary, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, GuestLink, GuestSummary, HostChangeBody, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -28,12 +28,33 @@ struct Cli {
     #[arg(long, env = "PARTY_ADMIN_TOKEN_FILE", default_value = "admin.token", global = true)]
     admin_token_file: PathBuf,
 
+    /// Database file. Used by `serve` and `init`.
+    #[arg(long, env = "PARTY_DB", default_value = "data.duckdb", global = true)]
+    db: PathBuf,
+
+    /// Base URL used in invite links, e.g. https://mashton.party. Used by
+    /// `serve` and `init`.
+    #[arg(long, env = "PARTY_PUBLIC_URL", default_value = "http://localhost:6565", global = true)]
+    public_url: String,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Set up the database and its default host. Run once, with the server
+    /// stopped, before the first `serve`.
+    Init {
+        /// Create a new guest with this name as the default host.
+        #[arg(long, required_unless_present = "guest", conflicts_with = "guest")]
+        name: Option<String>,
+        #[arg(long, requires = "name")]
+        email: Option<String>,
+        /// Make an existing guest the default host instead.
+        #[arg(long)]
+        guest: Option<i64>,
+    },
     /// Run the web server and the local admin API.
     Serve {
         /// Public address guests connect to.
@@ -42,16 +63,14 @@ enum Command {
         /// Admin API address. Must be a loopback address.
         #[arg(long, env = "PARTY_ADMIN_LISTEN", default_value = "127.0.0.1:6566")]
         admin_listen: SocketAddr,
-        #[arg(long, env = "PARTY_DB", default_value = "data.duckdb")]
-        db: PathBuf,
-        /// Base URL used in invite links, e.g. https://mashton.party
-        #[arg(long, env = "PARTY_PUBLIC_URL", default_value = "http://localhost:6565")]
-        public_url: String,
         /// IANA time zone that event times are in, e.g. America/Chicago.
         /// Defaults to this machine's zone.
         #[arg(long, env = "PARTY_TZ")]
         timezone: Option<String>,
     },
+    /// Add or remove an event's hosts.
+    #[command(subcommand)]
+    Host(HostCommand),
     /// Manage events.
     #[command(subcommand)]
     Event(EventCommand),
@@ -105,9 +124,31 @@ enum EventCommand {
         /// Read the Markdown description from a file instead.
         #[arg(long)]
         description_file: Option<PathBuf>,
+        /// Guest ID of a host; repeat for several. Defaults to the default
+        /// host from `init`. Hosts are RSVP'd yes automatically.
+        #[arg(long = "host")]
+        hosts: Vec<i64>,
     },
     /// List all events.
     List,
+}
+
+#[derive(Subcommand)]
+enum HostCommand {
+    /// Make a guest a host of an event (inviting them if needed).
+    Add {
+        #[arg(long)]
+        event: i64,
+        #[arg(long)]
+        guest: i64,
+    },
+    /// Stop a guest hosting an event. They stay invited.
+    Remove {
+        #[arg(long)]
+        event: i64,
+        #[arg(long)]
+        guest: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -135,7 +176,16 @@ fn parse_datetime(s: &str) -> Result<DateTime, String> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { listen, admin_listen, db, public_url, timezone } => {
+        Command::Init { name, email, guest } => {
+            let spec = match (guest, name) {
+                (Some(id), _) => data::HostSpec::Existing(id),
+                (None, Some(name)) => data::HostSpec::New { name, email },
+                (None, None) => unreachable!("clap requires --name or --guest"),
+            };
+            init(&cli.db, &cli.public_url, spec)
+        }
+        Command::Serve { listen, admin_listen, timezone } => {
+            let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
                 Some(name) => TimeZone::get(&name)
                     .with_context(|| format!("unknown time zone {name:?}"))?,
@@ -155,6 +205,48 @@ fn main() -> anyhow::Result<()> {
             AdminClient::new(&cli.admin_url, &cli.admin_token_file)?,
         ),
     }
+}
+
+/// Opens the database directly (not through the server), so it must run
+/// while the server is stopped: DuckDB lets only one process open the file.
+fn init(db: &Path, public_url: &str, spec: data::HostSpec) -> anyhow::Result<()> {
+    let spec = match spec {
+        data::HostSpec::New { name, email } => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                bail!("--name can't be empty");
+            }
+            let email = email.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+            data::HostSpec::New { name, email }
+        }
+        existing => existing,
+    };
+    let mut conn = duckdb::Connection::open(db).with_context(|| {
+        format!("opening {} (stop `party-time serve` first; only one process can use it)", db.display())
+    })?;
+    let link = |g: &data::Guest| format!("{}/i/{}", public_url.trim_end_matches('/'), g.token);
+    match data::initialize(&mut conn, spec)? {
+        data::InitOutcome::Initialized { host, events_assigned } => {
+            println!("Initialized {}. Default host: {} (guest {}).", db.display(), host.name, host.id);
+            if events_assigned > 0 {
+                println!("They now host the {events_assigned} existing events, RSVP'd yes.");
+            }
+            println!("Their link: {}", link(&host));
+            println!("Start the server with `party-time serve`.");
+        }
+        data::InitOutcome::AlreadyInitialized(host) => {
+            bail!("{} is already initialized; the default host is {} (guest {})", db.display(), host.name, host.id)
+        }
+        data::InitOutcome::NoSuchGuest(id) => bail!("no guest with id {id}"),
+        data::InitOutcome::EmailTaken(g) => bail!(
+            "{} already belongs to guest {} ({}); use `init --guest {}`",
+            g.email.as_deref().unwrap_or_default(),
+            g.id,
+            g.name,
+            g.id
+        ),
+    }
+    Ok(())
 }
 
 async fn serve(
@@ -244,8 +336,8 @@ fn describe_span(e: &Event) -> String {
 
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
-        Command::Serve { .. } => unreachable!("handled in main"),
-        Command::Event(EventCommand::Add { title, when, ends, location, description, description_file }) => {
+        Command::Serve { .. } | Command::Init { .. } => unreachable!("handled in main"),
+        Command::Event(EventCommand::Add { title, when, ends, location, description, description_file, hosts }) => {
             let description = match description_file {
                 Some(path) => std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?,
@@ -253,9 +345,20 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             };
             let event: Event = client.post(
                 "/events",
-                &NewEvent { title, starts_at: when, ends_at: ends, location, description },
+                &NewEvent { title, starts_at: when, ends_at: ends, location, description, host_ids: hosts },
             )?;
             println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
+            println!("Hosted by {}", event.hosts.join(", "));
+        }
+        Command::Host(HostCommand::Add { event, guest }) => {
+            let g: GuestLink = client.post(&format!("/events/{event}/hosts"), &HostChangeBody { guest_id: guest })?;
+            println!("{} (guest {}) now hosts event {event}, RSVP'd yes.", g.name, g.guest_id);
+            println!("Their link: {}", g.link);
+        }
+        Command::Host(HostCommand::Remove { event, guest }) => {
+            let g: GuestLink =
+                client.post(&format!("/events/{event}/hosts/remove"), &HostChangeBody { guest_id: guest })?;
+            println!("{} (guest {}) no longer hosts event {event}; they're still invited.", g.name, g.guest_id);
         }
         Command::Event(EventCommand::List) => {
             let events: Vec<Event> = client.get("/events")?;
@@ -264,6 +367,7 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             }
             for e in events {
                 println!("{:>4}  {:<33}  {}  {}", e.id, describe_span(&e), e.title, e.location);
+                println!("      hosted by {}", e.hosts.join(", "));
             }
         }
         Command::Guest(GuestCommand::Add { name, email }) => {
@@ -303,7 +407,8 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             for r in rows {
                 let email = r.guest.email.as_deref().unwrap_or("-");
                 let response = r.response.as_deref().unwrap_or("(no reply)");
-                println!("{:>4}  {:<10}  {}  <{email}>", r.guest.guest_id, response, r.guest.name);
+                let host = if r.is_host { "  [host]" } else { "" };
+                println!("{:>4}  {:<10}  {}  <{email}>{host}", r.guest.guest_id, response, r.guest.name);
                 println!("      link: {}", r.guest.link);
             }
         }

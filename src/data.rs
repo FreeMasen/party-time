@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS guests (
 
 ALTER TABLE events ADD COLUMN IF NOT EXISTS ends_at TIMESTAMP;
 
+-- Key/value settings, e.g. `default_host_id`, written by `party-time init`.
+CREATE TABLE IF NOT EXISTS settings (
+    key   VARCHAR PRIMARY KEY,
+    value VARCHAR NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS invitations (
     event_id     BIGINT NOT NULL,
     guest_id     BIGINT NOT NULL,
@@ -39,8 +45,14 @@ CREATE TABLE IF NOT EXISTS invitations (
     PRIMARY KEY (event_id, guest_id)
 );
 
+-- Hosts are invitees with `host` set; an event can have several. Every
+-- event needs at least one: `serve` won't start while any lack a host, and
+-- `party-time init` assigns events from before hosts existed. NULL (from
+-- rows that predate the column) means not a host.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host BOOLEAN DEFAULT false;
+
 -- `created_at` is UTC. Private comments are visible only to their author
--- and the host.
+-- and the event's hosts.
 CREATE SEQUENCE IF NOT EXISTS comments_id_seq;
 CREATE TABLE IF NOT EXISTS comments (
     id         BIGINT PRIMARY KEY DEFAULT nextval('comments_id_seq'),
@@ -89,6 +101,154 @@ fn migrate_notes_to_comments(c: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+const DEFAULT_HOST_KEY: &str = "default_host_id";
+
+/// The host new events get when none is named. `None` until
+/// `party-time init` has run.
+pub fn default_host(c: &Connection) -> anyhow::Result<Option<Guest>> {
+    let id: Option<String> = c
+        .query_row("SELECT value FROM settings WHERE key = ?", [DEFAULT_HOST_KEY], |r| r.get(0))
+        .optional()?;
+    match id {
+        Some(id) => get_guest(c, id.parse()?),
+        None => Ok(None),
+    }
+}
+
+/// Who `init` should make the default host.
+pub enum HostSpec {
+    New { name: String, email: Option<String> },
+    Existing(i64),
+}
+
+pub enum InitOutcome {
+    Initialized { host: Guest, events_assigned: usize },
+    AlreadyInitialized(Guest),
+    NoSuchGuest(i64),
+    EmailTaken(Guest),
+}
+
+/// Sets up the schema and the default host. Events from before hosts
+/// existed are given to that host, who is RSVP'd "yes" to them.
+pub fn initialize(c: &mut Connection, host: HostSpec) -> anyhow::Result<InitOutcome> {
+    init(c)?;
+    if let Some(existing) = default_host(c)? {
+        return Ok(InitOutcome::AlreadyInitialized(existing));
+    }
+    let t = c.transaction()?;
+    let host = match host {
+        HostSpec::Existing(id) => match get_guest(&t, id)? {
+            Some(g) => g,
+            None => return Ok(InitOutcome::NoSuchGuest(id)),
+        },
+        HostSpec::New { name, email } => match create_guest_in(&t, &name, email.as_deref())? {
+            CreateGuest::Created(g) => g,
+            CreateGuest::EmailTaken(g) => return Ok(InitOutcome::EmailTaken(g)),
+        },
+    };
+    t.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?)",
+        params![DEFAULT_HOST_KEY, host.id.to_string()],
+    )?;
+    let orphans = hostless_events(&t)?;
+    for event_id in &orphans {
+        make_host(&t, *event_id, host.id)?;
+    }
+    t.commit()?;
+    Ok(InitOutcome::Initialized { host, events_assigned: orphans.len() })
+}
+
+const HOSTLESS_EVENTS: &str = "SELECT e.id FROM events e WHERE NOT EXISTS \
+     (SELECT 1 FROM invitations h WHERE h.event_id = e.id AND h.host)";
+
+fn hostless_events(c: &Connection) -> anyhow::Result<Vec<i64>> {
+    let mut stmt = c.prepare(HOSTLESS_EVENTS)?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Why the server can't start yet, if anything.
+pub fn not_ready_reason(c: &Connection) -> anyhow::Result<Option<String>> {
+    if default_host(c)?.is_none() {
+        return Ok(Some("no default host yet".into()));
+    }
+    let orphans = hostless_events(c)?.len();
+    if orphans > 0 {
+        return Ok(Some(format!("{orphans} events have no host")));
+    }
+    Ok(None)
+}
+
+/// Makes the guest a host of the event: invited, flagged as host and
+/// RSVP'd "yes".
+fn make_host(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<()> {
+    c.execute(
+        "INSERT INTO invitations (event_id, guest_id, response, responded_at, host) \
+         VALUES (?, ?, 'yes', current_timestamp, true) \
+         ON CONFLICT (event_id, guest_id) DO UPDATE \
+         SET host = true, response = 'yes', responded_at = excluded.responded_at",
+        [event_id, guest_id],
+    )?;
+    Ok(())
+}
+
+pub enum HostChange {
+    Done(Guest),
+    NoSuchEvent,
+    NoSuchGuest,
+    /// Removing them would leave the event without a host.
+    LastHost(Guest),
+    /// `remove_host` on someone who isn't a host.
+    NotAHost(Guest),
+}
+
+/// Adds a host to an event, inviting them if they weren't already.
+pub fn add_host(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Result<HostChange> {
+    let t = c.transaction()?;
+    if !event_exists(&t, event_id)? {
+        return Ok(HostChange::NoSuchEvent);
+    }
+    let Some(guest) = get_guest(&t, guest_id)? else {
+        return Ok(HostChange::NoSuchGuest);
+    };
+    make_host(&t, event_id, guest_id)?;
+    t.commit()?;
+    Ok(HostChange::Done(guest))
+}
+
+/// Stops a guest hosting an event. They stay invited, keeping their RSVP.
+pub fn remove_host(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Result<HostChange> {
+    let t = c.transaction()?;
+    if !event_exists(&t, event_id)? {
+        return Ok(HostChange::NoSuchEvent);
+    }
+    let Some(guest) = get_guest(&t, guest_id)? else {
+        return Ok(HostChange::NoSuchGuest);
+    };
+    let (is_host, hosts): (bool, i64) = t.query_row(
+        "SELECT coalesce(bool_or(guest_id = ? AND host), false), count(*) FILTER (WHERE host) \
+         FROM invitations WHERE event_id = ?",
+        [guest_id, event_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if !is_host {
+        return Ok(HostChange::NotAHost(guest));
+    }
+    if hosts <= 1 {
+        return Ok(HostChange::LastHost(guest));
+    }
+    t.execute(
+        "UPDATE invitations SET host = false WHERE event_id = ? AND guest_id = ?",
+        [event_id, guest_id],
+    )?;
+    t.commit()?;
+    Ok(HostChange::Done(guest))
+}
+
+fn event_exists(c: &Connection, event_id: i64) -> anyhow::Result<bool> {
+    Ok(c.query_row("SELECT count(*) > 0 FROM events WHERE id = ?", [event_id], |r| r.get(0))?)
+}
+
 fn utc_civil(ts: Timestamp) -> DateTime {
     ts.to_zoned_datetime(TimeZone::UTC).datetime()
 }
@@ -111,6 +271,8 @@ pub struct Event {
     pub ends_at: Option<DateTime>,
     pub location: String,
     pub description: String,
+    /// Host names, alphabetical.
+    pub hosts: Vec<String>,
 }
 
 impl Event {
@@ -131,9 +293,18 @@ const SQL_ISO: &str = "'%Y-%m-%dT%H:%M:%S'";
 fn event_cols() -> String {
     format!(
         "e.id, e.title, strftime(e.starts_at, {SQL_ISO}), strftime(e.ends_at, {SQL_ISO}), \
-         e.location, e.description"
+         e.location, e.description, \
+         (SELECT string_agg(hg.name, '{HOST_SEP}' ORDER BY hg.name, hg.id) \
+            FROM invitations hi JOIN guests hg ON hg.id = hi.guest_id \
+           WHERE hi.event_id = e.id AND hi.host)"
     )
 }
+
+/// Joins host names in SQL and splits them in Rust. The ASCII unit
+/// separator won't appear in a name typed at the CLI.
+const HOST_SEP: &str = "\u{1f}";
+/// How many columns `event_cols` produces; later columns start here.
+const EVENT_COL_COUNT: usize = 7;
 
 fn parse_datetime(r: &Row<'_>, idx: usize) -> duckdb::Result<Option<DateTime>> {
     let Some(text) = r.get::<_, Option<String>>(idx)? else {
@@ -156,6 +327,10 @@ fn event_from_row(r: &Row<'_>) -> duckdb::Result<Event> {
         ends_at: parse_datetime(r, 3)?,
         location: r.get(4)?,
         description: r.get(5)?,
+        hosts: r
+            .get::<_, Option<String>>(6)?
+            .map(|names| names.split(HOST_SEP).map(str::to_string).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -185,6 +360,8 @@ pub struct GuestInvite {
     pub event: Event,
     pub response: Option<String>,
     pub counts: RsvpCounts,
+    /// This guest is one of the event's hosts.
+    pub is_host: bool,
 }
 
 /// How many invitees have answered each way.
@@ -200,31 +377,64 @@ pub struct RsvpCounts {
 pub struct Rsvp {
     pub guest: Guest,
     pub response: Option<String>,
+    pub is_host: bool,
 }
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
 
-pub fn create_event(
-    c: &mut Connection,
-    title: &str,
-    starts_at: DateTime,
-    ends_at: Option<DateTime>,
-    location: &str,
-    description: &str,
-) -> anyhow::Result<Event> {
-    let id: i64 = c.query_row(
+pub struct NewEventRow<'a> {
+    pub title: &'a str,
+    pub starts_at: DateTime,
+    pub ends_at: Option<DateTime>,
+    pub location: &'a str,
+    pub description: &'a str,
+    /// Guest IDs of the hosts. Empty means just the default host.
+    pub host_ids: &'a [i64],
+}
+
+pub enum CreateEvent {
+    Created(Event),
+    NoSuchHost(i64),
+    /// `init` hasn't run, so there's no default host to fall back on.
+    NoDefaultHost,
+}
+
+/// Creates an event with its hosts, each RSVP'd "yes".
+pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<CreateEvent> {
+    let t = c.transaction()?;
+    let mut host_ids = new.host_ids.to_vec();
+    if host_ids.is_empty() {
+        match default_host(&t)? {
+            Some(h) => host_ids.push(h.id),
+            None => return Ok(CreateEvent::NoDefaultHost),
+        }
+    }
+    host_ids.sort_unstable();
+    host_ids.dedup();
+    for &id in &host_ids {
+        if get_guest(&t, id)?.is_none() {
+            return Ok(CreateEvent::NoSuchHost(id));
+        }
+    }
+    let id: i64 = t.query_row(
         "INSERT INTO events (title, starts_at, ends_at, location, description) \
          VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?) RETURNING id",
         params![
-            title,
-            starts_at.to_string(),
-            ends_at.map(|e| e.to_string()),
-            location,
-            description
+            new.title,
+            new.starts_at.to_string(),
+            new.ends_at.map(|e| e.to_string()),
+            new.location,
+            new.description,
         ],
         |r| r.get(0),
     )?;
-    get_event(c, id)?.ok_or_else(|| anyhow::anyhow!("event {id} vanished right after insert"))
+    for &host_id in &host_ids {
+        make_host(&t, id, host_id)?;
+    }
+    t.commit()?;
+    let event = get_event(c, id)?
+        .ok_or_else(|| anyhow::anyhow!("event {id} vanished right after insert"))?;
+    Ok(CreateEvent::Created(event))
 }
 
 pub fn get_event(c: &mut Connection, id: i64) -> anyhow::Result<Option<Event>> {
@@ -258,8 +468,15 @@ pub fn create_guest(
     email: Option<&str>,
 ) -> anyhow::Result<CreateGuest> {
     let t = c.transaction()?;
+    let outcome = create_guest_in(&t, name, email)?;
+    t.commit()?;
+    Ok(outcome)
+}
+
+/// `create_guest` for a caller that already holds a transaction.
+fn create_guest_in(c: &Connection, name: &str, email: Option<&str>) -> anyhow::Result<CreateGuest> {
     if let Some(email) = email {
-        let existing = t
+        let existing = c
             .query_row(
                 &format!("SELECT {GUEST_COLS} FROM guests WHERE email = ?"),
                 [email],
@@ -270,12 +487,11 @@ pub fn create_guest(
             return Ok(CreateGuest::EmailTaken(existing));
         }
     }
-    let guest = t.query_row(
+    let guest = c.query_row(
         &format!("INSERT INTO guests (name, email, token) VALUES (?, ?, ?) RETURNING {GUEST_COLS}"),
         params![name, email, new_token()],
         guest_from_row,
     )?;
-    t.commit()?;
     Ok(CreateGuest::Created(guest))
 }
 
@@ -311,12 +527,7 @@ pub enum InviteOutcome {
 /// shows every event they're invited to.
 pub fn invite(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Result<InviteOutcome> {
     let t = c.transaction()?;
-    let event_exists: bool = t.query_row(
-        "SELECT count(*) > 0 FROM events WHERE id = ?",
-        [event_id],
-        |r| r.get(0),
-    )?;
-    if !event_exists {
+    if !event_exists(&t, event_id)? {
         return Ok(InviteOutcome::NoSuchEvent);
     }
     let Some(guest) = get_guest(&t, guest_id)? else {
@@ -347,18 +558,19 @@ pub fn guest_by_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<
 fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
     Ok(GuestInvite {
         event: event_from_row(r)?,
-        response: r.get(6)?,
+        response: r.get(EVENT_COL_COUNT)?,
         counts: RsvpCounts {
-            yes: r.get(7)?,
-            no: r.get(8)?,
-            maybe: r.get(9)?,
+            yes: r.get(EVENT_COL_COUNT + 1)?,
+            no: r.get(EVENT_COL_COUNT + 2)?,
+            maybe: r.get(EVENT_COL_COUNT + 3)?,
         },
+        is_host: r.get(EVENT_COL_COUNT + 4)?,
     })
 }
 
 /// Columns for `guest_invite_from_row`: the event, the guest's own answer,
-/// then everyone's yes/no/maybe counts. Expects `events e` and
-/// `invitations i` in the FROM clause.
+/// everyone's yes/no/maybe counts, then whether the guest hosts it. Expects
+/// `events e` and `invitations i` in the FROM clause.
 fn guest_invite_cols() -> String {
     let count = |answer: &str| {
         format!(
@@ -367,7 +579,7 @@ fn guest_invite_cols() -> String {
         )
     };
     format!(
-        "{}, i.response, {}, {}, {}",
+        "{}, i.response, {}, {}, {}, coalesce(i.host, false)",
         event_cols(),
         count("yes"),
         count("no"),
@@ -487,14 +699,15 @@ pub fn set_rsvp(
 
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
-        "SELECT g.id, g.name, g.email, g.token, i.response \
+        "SELECT g.id, g.name, g.email, g.token, i.response, coalesce(i.host, false) \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
-         WHERE i.event_id = ? ORDER BY g.name",
+         WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name",
     )?;
     let rows = stmt.query_map([event_id], |r| {
         Ok(Rsvp {
             guest: guest_from_row(r)?,
             response: r.get(4)?,
+            is_host: r.get(5)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -567,9 +780,9 @@ pub fn add_comment(
     Ok(true)
 }
 
-/// Comments on `event_ids` that `guest_id` may see: every public comment
-/// plus their own private ones, and only on events they're invited to.
-/// Oldest first.
+/// Comments on `event_ids` that `guest_id` may see: every public comment,
+/// their own private ones, and all private ones on events they host. Only
+/// for events they're invited to (hosts always are). Oldest first.
 pub fn comments_visible_to(
     c: &mut Connection,
     guest_id: i64,
@@ -582,11 +795,14 @@ pub fn comments_visible_to(
     let mut stmt = c.prepare(&format!(
         "{} WHERE c.event_id IN ({placeholders}) \
            AND c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
-           AND (NOT c.private OR c.guest_id = ?) \
+           AND (NOT c.private \
+                OR c.guest_id = ? \
+                OR EXISTS (SELECT 1 FROM invitations h \
+                           WHERE h.event_id = c.event_id AND h.guest_id = ? AND h.host)) \
          ORDER BY c.created_at, c.id",
         comment_select()
     ))?;
-    let args = event_ids.iter().copied().chain([guest_id, guest_id]);
+    let args = event_ids.iter().copied().chain([guest_id, guest_id, guest_id]);
     let rows = stmt.query_map(duckdb::params_from_iter(args), comment_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }

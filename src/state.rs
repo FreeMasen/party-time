@@ -41,6 +41,9 @@ impl AppState {
             tz,
         };
         state.db(data::init).await?;
+        if let Some(reason) = state.db(|c| data::not_ready_reason(c)).await? {
+            anyhow::bail!("the database isn't set up yet ({reason}); run `party-time init` first");
+        }
         Ok(state)
     }
 

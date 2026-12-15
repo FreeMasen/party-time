@@ -109,12 +109,18 @@ struct InviteView {
     over: bool,
     #[serde(skip)]
     over_at: DateTime,
+    /// "Alice and Bob", "Alice, Bob and You" and so on.
+    hosts: String,
+    /// The guest viewing the page hosts this event.
+    is_host: bool,
 }
 
 impl InviteView {
-    fn new(invite: data::GuestInvite, now: DateTime) -> Self {
+    fn new(invite: data::GuestInvite, viewer_name: &str, now: DateTime) -> Self {
         let e = invite.event;
         Self {
+            is_host: invite.is_host,
+            hosts: describe_hosts(&e.hosts, viewer_name, invite.is_host),
             over: e.over_at() <= now,
             over_at: e.over_at(),
             starts: describe_when(e.starts_at, None),
@@ -139,8 +145,26 @@ struct CommentView {
     private: bool,
 }
 
-fn invite_views(invites: Vec<data::GuestInvite>, now: DateTime) -> Vec<InviteView> {
-    invites.into_iter().map(|i| InviteView::new(i, now)).collect()
+fn invite_views(invites: Vec<data::GuestInvite>, viewer_name: &str, now: DateTime) -> Vec<InviteView> {
+    invites.into_iter().map(|i| InviteView::new(i, viewer_name, now)).collect()
+}
+
+/// Lists hosts in plain English, with the viewer (if hosting) as "you" at
+/// the end: "Alice", "Alice and Bob", "Alice, Bob and you".
+fn describe_hosts(hosts: &[String], viewer_name: &str, viewer_is_host: bool) -> String {
+    let mut names: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    if viewer_is_host {
+        // Drop one copy of the viewer's name; another guest may share it.
+        if let Some(pos) = names.iter().position(|n| *n == viewer_name) {
+            names.remove(pos);
+        }
+        names.push("you");
+    }
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 impl CommentView {
@@ -214,7 +238,7 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
     // Upcoming events go first, soonest first. Events that ended this week
     // start the "past" section, newest first, so they line up with the
     // lazily loaded older ones that follow.
-    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, now.datetime())
+    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime())
         .into_iter()
         .partition(|i| i.over);
     ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
@@ -257,7 +281,7 @@ async fn past_events(
         .templates
         .get_template("past_events.html")?
         .render(minijinja::context! {
-            invites => Serde(invite_views(page.invites, now.datetime())),
+            invites => Serde(invite_views(page.invites, &guest.name, now.datetime())),
             next_offset => next_offset,
         })?;
     Ok(Html(html).into_response())
@@ -297,7 +321,7 @@ async fn event_page(
         .get_template("event.html")?
         .render(minijinja::context! {
             guest => Serde(&guest),
-            invite => Serde(InviteView::new(invite, now.datetime())),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime())),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
         })?;

@@ -1,0 +1,29 @@
+[package]
+name = "party"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "party"
+
+[[bin]]
+path = "src/main.rs"
+name = "party-time"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+axum-extra = { version = "0.12", features = ["cookie", "file-stream", "form", "typed-header"] }
+axum-macros = { version = "0.5.0-rc.1" }
+deadpool-r2d2 = "0.4.2"
+duckdb = { version = "1.20001.0", features = ["r2d2"] }
+futures = "0.3.34"
+jsonwebtokens = "1"
+minijinja = { version = "3.1.0", features = ["json", "loop_controls", "urlencode", "unicode", "serde"] }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

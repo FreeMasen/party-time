@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <link rel="stylesheet" href="https://cdn.simplecss.org/simple.min.css" />
+        <link rel="stylesheet" href="/css/style.css" />
+    </head>
+    <body>
+        <header>
+            <h1>Enroll</h1>
+        </header>
+        <main>
+            <form id="enrollment-form" method="post" action="enroll">
+                <label for="name">
+                    Name
+                    <input type="text" id="name" name="name" />
+                </label>
+                <label for="email">
+                    Email
+                    <input type="email" id="email" name="email" />
+                </label>
+                <button type="reset">Reset</button>
+                <button type="submit">Submit</button>
+            </form>
+        </main>
+    </body>
+    <script type="module">
+        import {auth} from "/js/auth.js";
+        // await auth();
+    </script>
+</html>

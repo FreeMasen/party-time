@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <link rel="stylesheet" href="https://cdn.simplecss.org/simple.min.css" />
+        <link rel="stylesheet" href="/css/style.css" />
+    </head>
+    <body>
+        <header>
+            <h1>Party Party Party</h1>
+        </header>
+        <main>
+            <ul id="event-list">
+                {%for event in events %}
+                <li class="event">
+                    <h2 class="event-title">{{event.title}}</h2>
+                    <ul>
+                        <li class="event-time">{{event.time}}</li>
+                        <li class="event-location">{{event.location}}</li>
+                    </ul>
+                </li>
+                {% endfor %}
+            </ul>
+        </main>
+        <footer></footer>
+        <template id="event-template">
+            
+        </template>
+        <script type="module">
+            
+        </script>
+    </body>
+</html>

@@ -1,0 +1,53 @@
+# Usability study: a simulated year
+
+`simulate_year.py` replays 2027 for a friend group against a real
+party-time server, then has each participant answer a survey based on what
+happened to them.
+
+```sh
+python3 study/simulate_year.py             # builds target/sim, writes study/out/
+python3 study/simulate_year.py --seed 7    # a different year
+```
+
+It needs only Python 3.11+ and cargo. A run takes under a minute.
+
+## How it works
+
+- **A real server.** The script builds party-time with the `sim-clock`
+  feature, in `target/sim` so your normal build is untouched. That feature
+  adds `POST /clock` to the admin API. Before each action the script moves
+  the server's clock to the simulated moment. RSVP deadlines, past events,
+  feed timestamps and comment times all follow the simulated date. Never
+  build production with this feature.
+- **Real actions.** Maya, the admin, uses the CLI: `guest add`,
+  `event add`, `invite`, `rsvps`, `snapshot`. Everyone else uses the website
+  over HTTP, with one cookie jar per device. Feed readers poll their Atom
+  feed. Blocked RSVPs (409), lost-cookie 404s and privacy checks all come
+  from the server's actual responses.
+- **Simulated people.** `PERSONAS` defines 12 friends and 6 partners or
+  plus-ones. Each persona's traits decide behavior:
+  - how they hear about invites: feed, a weekly look at the site, or only
+    when texted;
+  - how fast they RSVP and how flaky they are;
+  - whether they get a new phone partway through the year.
+- **The calendar.** Every friend gets a birthday party. Theo's is a
+  surprise, hosted by others. There's also one seasonal party a month
+  (`SEASONAL`). The July BBQ gets rained out and Marcus's birthday is
+  cancelled, to see how the product handles changes.
+- **The survey.** Each participant's System Usability Scale (SUS) score, task
+  ratings, Net Promoter Score (NPS) and written comments come from their own
+  incidents. Examples: a lost cookie, showing up to a cancelled party, a host
+  who can't see names. The written comments name the actual events. The
+  answers are **synthetic**. Use them to rank where the friction is, not as a
+  stand-in for asking real people.
+
+## Output (`study/out/`)
+
+| File | What |
+|---|---|
+| `report.md` | summary numbers, the survey table, every response |
+| `metrics.json` | invitation funnel, waits, CLI usage, HTTP latency, privacy checks |
+| `survey.json` | each response with the incidents behind it |
+| `diary.jsonl` | every action in time order |
+| `cli_log.json` | every admin command, as typed |
+| `study.duckdb` | the year's database; open it with `party-time --db study/out/study.duckdb …` |

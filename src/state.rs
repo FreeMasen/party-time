@@ -5,7 +5,7 @@ use std::{
 
 use deadpool_r2d2::Pool;
 use duckdb::{Config, Connection, DuckdbConnectionManager};
-use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+use jiff::{ZonedDateTime, tz::TimeZone};
 
 use crate::{css::CssChoice, data};
 
@@ -115,7 +115,7 @@ impl AppState {
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
         drop(exclusive);
 
-        let taken = Timestamp::now();
+        let taken = crate::clock::now();
         let name = self
             .db_path
             .file_name()
@@ -133,7 +133,7 @@ impl AppState {
 
     /// The current wall-clock time in the events' zone.
     pub fn now(&self) -> ZonedDateTime {
-        ZonedDateTime::now().with_time_zone(self.tz.clone())
+        crate::clock::now().to_zoned_datetime(self.tz.clone())
     }
 
     pub fn invite_link(&self, token: &str) -> String {

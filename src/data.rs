@@ -96,7 +96,7 @@ fn backfill_feed_columns(c: &mut Connection) -> anyhow::Result<()> {
     }
     t.execute(
         "UPDATE invitations SET invited_at = CAST(? AS TIMESTAMP) WHERE invited_at IS NULL",
-        [utc_civil(Timestamp::now()).to_string()],
+        [utc_civil(crate::clock::now()).to_string()],
     )?;
     t.commit()?;
     c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS guests_feed_token_idx ON guests (feed_token)")?;
@@ -125,7 +125,7 @@ fn migrate_notes_to_comments(c: &mut Connection) -> anyhow::Result<()> {
                 coalesce(make_timestamp(epoch_us(responded_at)), CAST(? AS TIMESTAMP)), \
                 note, true \
          FROM invitations WHERE trim(note) <> ''",
-        [utc_civil(Timestamp::now()).to_string()],
+        [utc_civil(crate::clock::now()).to_string()],
     )?;
     t.execute_batch("ALTER TABLE invitations DROP COLUMN note")?;
     t.commit()?;
@@ -231,10 +231,15 @@ pub fn not_ready_reason(c: &Connection) -> anyhow::Result<Option<String>> {
 fn make_host(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<()> {
     c.execute(
         "INSERT INTO invitations (event_id, guest_id, response, responded_at, host, invited_at) \
-         VALUES (?, ?, 'yes', current_timestamp, true, CAST(? AS TIMESTAMP)) \
+         VALUES (?, ?, 'yes', CAST(? AS TIMESTAMPTZ), true, CAST(? AS TIMESTAMP)) \
          ON CONFLICT (event_id, guest_id) DO UPDATE \
          SET host = true, response = 'yes', responded_at = excluded.responded_at",
-        params![event_id, guest_id, utc_civil(Timestamp::now()).to_string()],
+        params![
+            event_id,
+            guest_id,
+            crate::clock::now().to_string(),
+            utc_civil(crate::clock::now()).to_string()
+        ],
     )?;
     Ok(())
 }
@@ -593,7 +598,7 @@ pub fn invite(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::Resul
     let inserted = t.execute(
         "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at) \
          VALUES (?, ?, CAST(? AS TIMESTAMP))",
-        params![event_id, guest_id, utc_civil(Timestamp::now()).to_string()],
+        params![event_id, guest_id, utc_civil(crate::clock::now()).to_string()],
     )?;
     t.commit()?;
     Ok(if inserted == 1 {
@@ -744,9 +749,9 @@ pub fn set_rsvp(
         Some(true) => RsvpOutcome::EventOver,
         Some(false) => {
             t.execute(
-                "UPDATE invitations SET response = ?, responded_at = current_timestamp \
+                "UPDATE invitations SET response = ?, responded_at = CAST(? AS TIMESTAMPTZ) \
                  WHERE event_id = ? AND guest_id = ?",
-                params![response, event_id, guest_id],
+                params![response, crate::clock::now().to_string(), event_id, guest_id],
             )?;
             RsvpOutcome::Saved
         }

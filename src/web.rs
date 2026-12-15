@@ -339,7 +339,7 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
     }
     entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
     entries.truncate(FEED_ENTRIES as usize);
-    let updated = entries.first().map(|e| e.sort_key).unwrap_or_else(Timestamp::now);
+    let updated = entries.first().map(|e| e.sort_key).unwrap_or_else(crate::clock::now);
 
     let xml = state.templates.get_template("feed.xml")?.render(minijinja::context! {
         id => format!("{tag}:feed:{}", guest.id),
@@ -523,7 +523,7 @@ async fn add_comment(
     }
     let private = form.private.is_some();
     let guest_id = guest.id;
-    let now = Timestamp::now();
+    let now = crate::clock::now();
     let added = state
         .db(move |c| data::add_comment(c, event_id, guest_id, &content, private, now))
         .await?;

@@ -10,6 +10,11 @@ name = "party"
 path = "src/main.rs"
 name = "party-time"
 
+[features]
+# Lets the admin API move the server clock (POST /clock). Only for the
+# usability-study simulation in study/; never build production with it.
+sim-clock = []
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["macros"] }

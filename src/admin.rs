@@ -108,10 +108,33 @@ pub struct ApiErrorBody {
     pub error: String,
 }
 
+/// Body of `POST /clock` (sim-clock builds only).
+#[cfg(feature = "sim-clock")]
+#[derive(Debug, Deserialize)]
+pub struct SetClock {
+    /// An RFC 3339 instant, e.g. `2027-03-01T18:00:00Z`.
+    pub at: String,
+}
+
+#[cfg(feature = "sim-clock")]
+async fn set_clock(Json(body): Json<SetClock>) -> Response {
+    match body.at.parse::<jiff::Timestamp>() {
+        Ok(at) => {
+            crate::clock::set(at);
+            Json(serde_json::json!({ "now": crate::clock::now().to_string() })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiErrorBody { error: e.to_string() }))
+            .into_response(),
+    }
+}
+
 // ---- routes ----
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "sim-clock")]
+    let router = router.route("/clock", post(set_clock));
+    router
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
         .route("/events/{id}/comments", get(comments))

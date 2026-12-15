@@ -1,0 +1,25 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+# Where to host releases
+hosting = "github"
+# party-time reads its templates and stylesheets from ./public at runtime,
+# and scripts/ has the systemd unit and installer, so ship them alongside
+# the binary in each archive.
+include = ["public/", "scripts/"]
+# DuckDB is compiled from C++ (the `bundled` feature), which doesn't
+# cross-compile reliably, so build ARM on a native ARM runner. Both use
+# Ubuntu 22.04, so the binaries run on any Linux with glibc 2.35 or newer.
+[dist.github-custom-runners]
+aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
+x86_64-unknown-linux-gnu = "ubuntu-22.04"

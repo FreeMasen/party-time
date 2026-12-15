@@ -2,6 +2,9 @@
 name = "party"
 version = "0.1.0"
 edition = "2024"
+description = "Invite-only party planning: a small self-hosted events site"
+repository = "https://github.com/FreeMasen/party-time"
+license-file = "license.txt"
 
 [lib]
 name = "party"
@@ -22,7 +25,13 @@ axum-extra = { version = "0.12", features = ["cookie", "file-stream", "form", "t
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1.4.0"
 deadpool-r2d2 = "0.4.2"
-duckdb = { version = "1.20001.0", features = ["r2d2"] }
+# `bundled` compiles DuckDB into the binary, so releases are one
+# self-contained file: no libduckdb.so to ship, and no build-time download
+# (which pulled in rustls and aws-lc). Defaults are off for the same reason.
+duckdb = { version = "1.20001.0", default-features = false, features = ["bundled", "r2d2"] }
+# Only here to turn on the C API bindings, which duckdb's defaults normally
+# enable; keep the version in step with duckdb's.
+libduckdb-sys = { version = "=1.20001.0", default-features = false, features = ["capi-v1"] }
 getrandom = "0.3"
 jiff = { version = "1.1.1", features = ["serde"] }
 liblzma = { version = "0.4.9", features = ["static"] }
@@ -37,3 +46,8 @@ tower-http = { version = "0.7", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", default-features = false, features = ["json"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -4,6 +4,7 @@
 {% block head %}
 {#- Lets feed readers find the guest's feed from this page. #}
 <link rel="alternate" type="application/atom+xml" title="Your invitations" href="{{ feed_url }}" />
+<link rel="alternate" type="text/calendar" title="Your parties" href="{{ calendar_url }}" />
 {% endblock %}
 
 {% block header %}
@@ -31,10 +32,20 @@
 {% endif %}
 
 <p class="feed-link">
+    Put your parties in your calendar:
+    <a href="{{ calendar_url | replace("https://", "webcal://") | replace("http://", "webcal://") }}">subscribe in your calendar app</a>.
+    Changes and cancellations update on their own.
+</p>
+<details class="calendar-url">
+    <summary>Using Google Calendar or another app?</summary>
+    <p>Add a calendar "from URL" and paste this address:</p>
+    <p><input type="text" readonly value="{{ calendar_url }}" aria-label="Your calendar address" onfocus="this.select()" /></p>
+</details>
+<p class="feed-link">
     Get new invitations and comments in your feed reader:
     <a href="{{ feed_url }}">subscribe to your Atom feed</a>.
-    The link is private to you, so don't share it.
 </p>
+<p class="{{ cls.muted }}">These links are private to you, so don't share them.</p>
 {% endblock %}
 
 {% block scripts %}

@@ -229,3 +229,10 @@ html[data-fw="nes"][data-effective="dark"] body {
 .event-cancelled .event-time {
     text-decoration: line-through;
 }
+
+/* The copyable calendar address on the events page. */
+.calendar-url input {
+    width: 100%;
+    font-family: monospace;
+    font-size: 0.85em;
+}

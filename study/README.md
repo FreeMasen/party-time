@@ -26,7 +26,10 @@ It needs only Python 3.11+ and cargo. A run takes under a minute.
   `event cancel`, and takes a monthly `snapshot`. Everyone else uses the
   website over HTTP, with one cookie jar per device. Hosts check their
   guest list on the event page, and some download it as CSV. Feed readers
-  poll their Atom feed. Blocked RSVPs (409), lost-cookie 404s, banners and
+  poll their Atom feed. Calendar subscribers (`CALENDAR_APPS`) subscribe
+  from the events page, and their app polls the `.ics` URL every few hours
+  (Apple) or once or twice a day (Google). Every fetch is checked for
+  correct times, cancellations and the surprise party staying hidden. Blocked RSVPs (409), lost-cookie 404s, banners and
   privacy checks all come from the server's actual responses.
 - **Simulated people.** `PERSONAS` defines 12 friends and 6 partners or
   plus-ones. Each persona's traits decide behavior:

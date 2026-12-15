@@ -1369,6 +1369,43 @@ pub fn feed_invitations(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// One of the guest's invitations, for their calendar subscription.
+pub struct CalendarInvite {
+    pub event: Event,
+    pub response: Option<String>,
+    pub is_host: bool,
+    pub invited_at: Option<Timestamp>,
+    /// Edits, cancellations and restores so far.
+    pub changes: i64,
+    pub last_change: Option<Timestamp>,
+}
+
+/// Every event the guest is invited to or hosts, soonest first.
+pub fn calendar_invitations(c: &mut Connection, guest_id: i64) -> anyhow::Result<Vec<CalendarInvite>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {}, i.response, coalesce(i.host, false), strftime(i.invited_at, {SQL_ISO}), \
+                (SELECT count(*) FROM event_changes ch WHERE ch.event_id = e.id), \
+                (SELECT strftime(max(ch.changed_at), {SQL_ISO}) FROM event_changes ch WHERE ch.event_id = e.id) \
+         FROM invitations i JOIN events e ON e.id = i.event_id \
+         WHERE i.guest_id = ? ORDER BY e.starts_at, e.id",
+        event_cols()
+    ))?;
+    let utc = |r: &Row<'_>, idx| -> duckdb::Result<Option<Timestamp>> {
+        Ok(parse_datetime(r, idx)?.and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()).map(|z| z.timestamp()))
+    };
+    let rows = stmt.query_map([guest_id], |r| {
+        Ok(CalendarInvite {
+            event: event_from_row(r)?,
+            response: r.get(EVENT_COL_COUNT)?,
+            is_host: r.get(EVENT_COL_COUNT + 1)?,
+            invited_at: utc(r, EVENT_COL_COUNT + 2)?,
+            changes: r.get(EVENT_COL_COUNT + 3)?,
+            last_change: utc(r, EVENT_COL_COUNT + 4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// A comment for the guest's feed, with the title of its event.
 pub struct FeedComment {
     pub comment: Comment,

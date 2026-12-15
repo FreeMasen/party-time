@@ -86,6 +86,9 @@ pub struct GuestLink {
     /// Their Atom feed (read-only).
     #[serde(default)]
     pub feed: String,
+    /// Their calendar subscription (read-only, same token as the feed).
+    #[serde(default)]
+    pub calendar: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -612,6 +615,7 @@ fn guest_link(state: &AppState, g: data::Guest) -> GuestLink {
     GuestLink {
         link: state.invite_link(&g.token),
         feed: state.feed_link(&g.feed_token),
+        calendar: state.calendar_link(&g.feed_token),
         guest_id: g.id,
         name: g.name,
         email: g.email,

@@ -145,6 +145,12 @@ impl AppState {
         format!("{}/feed/{feed_token}", self.public_url)
     }
 
+    /// A guest's calendar subscription URL. Same read-only token as the
+    /// feed, so rotating a guest's link changes both.
+    pub fn calendar_link(&self, feed_token: &str) -> String {
+        format!("{}/calendar/{feed_token}.ics", self.public_url)
+    }
+
     /// Only mark cookies `Secure` when the site is actually served over
     /// HTTPS, otherwise local http testing can't log in.
     pub fn secure_cookies(&self) -> bool {

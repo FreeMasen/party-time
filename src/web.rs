@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/comments", post(add_comment))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
         .route("/feed/{token}", get(feed))
+        .route("/calendar/{file}", get(calendar))
         // Only stylesheets are served from disk, so nothing else in
         // `public/` is exposed by accident.
         .nest_service("/css", ServeDir::new("public/css"))
@@ -374,6 +375,7 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
             recently_ended => Serde(ended),
             has_older => has_past,
             feed_url => state.feed_link(&guest.feed_token),
+            calendar_url => state.calendar_link(&guest.feed_token),
         },
     )
 }
@@ -538,17 +540,74 @@ fn describe_change(change: &data::EventChange, event: &data::Event) -> (String, 
     }
 }
 
-/// The start of this site's Atom IDs: a `tag:` URI (RFC 4151) on the site's
-/// host, so IDs stay the same when a guest's feed token is rotated.
-fn tag_prefix(public_url: &str) -> String {
-    let host = public_url
+/// The guest's calendar subscription: every party they're invited to or
+/// hosting, as iCalendar. Keyed by the read-only feed token (calendar apps
+/// can't send the cookie either); the URL ends in `.ics`, which some apps
+/// insist on. Event links carry no token.
+async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Result<Response, WebError> {
+    let Some(token) = file.strip_suffix(".ics") else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let token = token.to_string();
+    let found = state
+        .db(move |c| {
+            let Some(guest) = data::guest_by_feed_token(c, &token)? else {
+                return Ok(None);
+            };
+            let invites = data::calendar_invitations(c, guest.id)?;
+            Ok(Some((guest, invites)))
+        })
+        .await?;
+    let Some((guest, invites)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let base = &state.public_url;
+    let entries = invites
+        .iter()
+        .map(|i| crate::ical::CalendarEntry {
+            event: &i.event,
+            response: i.response.as_deref(),
+            is_host: i.is_host,
+            hosts: describe_hosts(&i.event.hosts, &guest.name, i.is_host),
+            sequence: i.changes,
+            last_modified: i.last_change.or(i.invited_at).unwrap_or_else(crate::clock::now),
+            url: format!("{base}/events/{}", i.event.id),
+        })
+        .collect();
+    let ics = crate::ical::Calendar {
+        name: "Party Party Party",
+        uid_domain: &host_name(base),
+        tz: &state.tz,
+        now: crate::clock::now(),
+        entries,
+    }
+    .render();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        ics,
+    )
+        .into_response())
+}
+
+/// The host part of the public URL, e.g. "party.example.com".
+fn host_name(public_url: &str) -> String {
+    public_url
         .split("://")
         .nth(1)
         .unwrap_or(public_url)
         .split(['/', ':'])
         .next()
-        .unwrap_or("localhost");
-    format!("tag:{host},2026")
+        .unwrap_or("localhost")
+        .to_string()
+}
+
+/// The start of this site's Atom IDs: a `tag:` URI (RFC 4151) on the site's
+/// host, so IDs stay the same when a guest's feed token is rotated.
+fn tag_prefix(public_url: &str) -> String {
+    format!("tag:{},2026", host_name(public_url))
 }
 
 #[derive(Deserialize)]

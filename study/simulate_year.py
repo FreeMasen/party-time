@@ -10,6 +10,11 @@ fill in a survey grounded in what actually happened to them.
   one `guest import --event`, and mail-merges first-time links from
   `guest export`. Hosts read their guest list on the event page (and some
   download it as CSV).
+* Ten people subscribe to their party calendar from the events page, in
+  Apple Calendar (refreshes every few hours) or Google Calendar (once or
+  twice a day). Their app polls the real .ics URL; new parties there count
+  as noticing an invite, and a glance at the next few days shows changes,
+  if the app has refreshed since.
 * Plans change: the July BBQ is rained out and moved a week with
   `event edit`, and Marcus's birthday is called off with `event cancel`.
   Guests find out from the banner, their feed, the host's texts or Maya's
@@ -85,6 +90,9 @@ class Persona:
     note: str = ""                     # one-line description for the report
     # Device events: date -> what happens to their browser cookie.
     device_events: dict[date, str] = field(default_factory=dict)
+    # Subscribes to their party calendar: "apple" (refreshes every few
+    # hours) or "google" (refreshes about once or twice a day), or None.
+    calendar: str | None = None
 
 
 ADMIN = "maya"
@@ -131,6 +139,14 @@ PERSONAS = [
     Persona("sam", "Sam Rivera", (1, 1), 3, "text", 2.0, 0.25, 0.1, 0.5, 0.5, 0.5, friend=False,
             note="Theo's roommate; invited to the big parties."),
 ]
+# Who subscribes to the calendar link on their events page, and with what.
+CALENDAR_APPS = {
+    "maya": "google", "theo": "apple", "priya": "apple", "ines": "google", "sofia": "apple",
+    "kenji": "apple", "ben": "google", "hannah": "google", "dev": "google", "mei": "apple",
+}
+for _p in PERSONAS:
+    _p.calendar = CALENDAR_APPS.get(_p.key)
+
 P = {p.key: p for p in PERSONAS}
 FRIENDS = [p.key for p in PERSONAS if p.friend]
 OUTSIDERS = [p.key for p in PERSONAS if not p.friend]
@@ -299,6 +315,7 @@ class Event:
     # The latest cancel/move, and who has heard about it.
     change: str | None = None      # "cancelled" | "moved"
     informed: set = field(default_factory=set)
+    informed_how: dict = field(default_factory=dict)
 
 
 class Sim:
@@ -330,6 +347,12 @@ class Sim:
         self.locked_out: set[str] = set()
         self.snapshots: list[int] = []
         self.guest_list_checked: set[tuple[str, int]] = set()
+        # Calendar subscriptions: the URL each subscriber's app polls, when
+        # it last did, and every check of what it got back.
+        self.cal_url: dict[str, str] = {}
+        self.cal_last_poll: dict[str, datetime] = {}
+        self.calendar_checks: list[dict] = []
+        self.calendar_app = Device("calendar app")
 
     # ---- logging -----------------------------------------------------------
 
@@ -363,8 +386,9 @@ class Sim:
     def post(self, who: str, path: str, form: dict) -> tuple[int, str]:
         return self.request(who, "POST", path, urllib.parse.urlencode(form).encode())
 
-    def request(self, who: str, method: str, path: str, data: bytes | None = None):
-        dev = self.devices[who]
+    def request(self, who: str, method: str, path: str, data: bytes | None = None,
+                device: Device | None = None):
+        dev = device or self.devices[who]
         req = urllib.request.Request(self.s.base + path, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/x-www-form-urlencoded")
@@ -375,7 +399,7 @@ class Sim:
         except urllib.error.HTTPError as e:
             status, body = e.code, e.read().decode()
         ms = (time.perf_counter() - t0) * 1000
-        route = re.sub(r"/\d+", "/{id}", re.sub(r"/(i|feed)/[0-9a-f]+", r"/\1/{token}", path))
+        route = re.sub(r"/\d+", "/{id}", re.sub(r"/(i|feed|calendar)/[0-9a-f]+", r"/\1/{token}", path))
         self.http_log.append({"route": f"{method} {route}", "status": status, "ms": ms,
                               "bytes": len(body)})
         return status, body
@@ -386,7 +410,87 @@ class Sim:
         status, body = self.get(who, "/i/" + self.links[who].rsplit("/", 1)[1])
         self.has_opened_link.add(who)
         self.log(who, "opened invite link", why=why, status=status)
+        if status == 200 and P[who].calendar and who not in self.cal_url:
+            self.subscribe_calendar(who, body)
         return status == 200
+
+    # ---- calendar subscriptions -------------------------------------------
+
+    def subscribe_calendar(self, who: str, events_page: str):
+        """Subscribes from the link on the events page: Apple users tap the
+        webcal:// link, Google users paste the address from the box."""
+        page = events_page.replace("&#x2f;", "/")
+        if P[who].calendar == "apple":
+            m = re.search(r'href="webcal://([^"]+\.ics)"', page)
+            url = "http://" + m.group(1) if m else None
+        else:
+            m = re.search(r'value="(http[^"]+\.ics)"', page)
+            url = m.group(1) if m else None
+        self.calendar_checks.append({"check": "events page offers a calendar link", "passed": url is not None})
+        if not url:
+            return
+        self.cal_url[who] = url
+        self.incident(who, "subscribed to calendar")
+        self.log(who, f"subscribed in {P[who].calendar} calendar")
+        self.at(self.now + timedelta(minutes=self.rng.randint(5, 60)), self.poll_calendar, who)
+
+    def poll_calendar(self, who: str):
+        """The calendar app refreshes; the person glances at it now and then."""
+        # Calendar apps send no cookies: only the token in the URL.
+        path = urllib.parse.urlsplit(self.cal_url[who]).path
+        status, ics = self.request(who, "GET", path, device=self.calendar_app)
+        self.cal_last_poll[who] = self.now
+        if status == 200:
+            self.check_calendar(who, ics)
+        hours = 6 if P[who].calendar == "apple" else self.rng.uniform(12, 24)
+        nxt = self.now + timedelta(hours=hours)
+        if nxt.year <= YEAR:
+            self.at(nxt, self.poll_calendar, who)
+
+    def check_calendar(self, who: str, ics: str):
+        lines = ics.split("\r\n")
+        self.calendar_checks.append({"check": "calendar is well-formed (CRLF, lines of 75 octets or less)",
+                                     "passed": "\n" not in ics.replace("\r\n", "")
+                                     and all(len(l.encode()) <= 75 for l in lines)})
+        shown: dict[int, dict] = {}
+        for block in ics.replace("\r\n ", "").split("BEGIN:VEVENT")[1:]:
+            props = dict(l.split(":", 1) for l in block.split("\r\n") if ":" in l)
+            m = re.match(r"party-(\d+)@", props.get("UID", ""))
+            if m:
+                shown[int(m.group(1))] = props
+        for ev in self.events:
+            if not ev.id:
+                continue
+            invited = who in ev.invitees or who in ev.hosts
+            if ev.honoree == who and not invited:
+                self.privacy_checks.append({"check": f"surprise party absent from {P[who].name}'s calendar",
+                                            "passed": ev.id not in shown})
+                continue
+            if not invited:
+                continue
+            props = shown.get(ev.id)
+            if props is None:
+                self.calendar_checks.append({"check": "every invitation is in the calendar", "passed": False})
+                continue
+            start_utc = ev.start.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            self.calendar_checks.append({"check": "calendar times match the site",
+                                         "passed": props.get("DTSTART") == start_utc})
+            cancelled = props.get("STATUS") == "CANCELLED"
+            self.calendar_checks.append({"check": "cancellations show in the calendar",
+                                         "passed": cancelled == bool(ev.cancelled_at)})
+            if self.over(ev):
+                continue
+            # A new party in the calendar is how some people notice invites.
+            if (who, ev.id) not in self.noticed and not ev.cancelled_at and who in ev.invitees:
+                self.notice(who, ev, "calendar app")
+            # They look at the coming days' plans, and see what changed.
+            planned = ev.original_start or ev.start
+            if ev.change and who not in ev.informed and planned - self.now < timedelta(days=3):
+                self.learn_change(who, ev, "calendar app")
+
+    def calendar_was_stale(self, who: str, changed_at: datetime | None) -> bool:
+        """They subscribe, but their app hadn't refreshed since the change."""
+        return who in self.cal_url and changed_at is not None and self.cal_last_poll.get(who, changed_at) <= changed_at
 
     def ensure_access(self, who: str, purpose: str) -> bool:
         """Gets `who` onto /events. Returns False if they're stuck for now."""
@@ -970,6 +1074,7 @@ class Sim:
 
     def learn_change(self, who: str, ev: Event, how: str):
         ev.informed.add(who)
+        ev.informed_how[who] = how
         self.incident(who, "heard about a change")
         self.log(who, f"found out the party was {ev.change}", event=ev.title, how=how)
         if ev.change == "moved" and self.rsvp.get((who, ev.id)) in ("yes", "maybe") and self.rng.random() < 0.35:
@@ -982,6 +1087,9 @@ class Sim:
             if self.rsvp.get((g, ev.id)) == "yes" and g not in ev.informed and self.rng.random() < 0.8:
                 self.incident(g, "showed up on the old date",
                               f"went to {ev.title} on {ev.original_start:%B %-d}, but it had moved a week")
+                if self.calendar_was_stale(g, ev.moved_at):
+                    self.incident(g, "calendar still had the old plan",
+                                  f"my {P[g].calendar.title()} Calendar hadn't refreshed yet and still had {ev.title} on the old date")
                 self.log(g, "showed up on the old date", event=ev.title)
 
     # ---- the party itself ------------------------------------------------------
@@ -995,6 +1103,9 @@ class Sim:
                 if self.rsvp.get((g, ev.id)) == "yes" and g not in ev.informed and self.rng.random() < 0.85:
                     self.incident(g, "showed up to a cancelled party",
                                   f"drove to {ev.title} and nobody was there")
+                    if self.calendar_was_stale(g, ev.cancelled_at):
+                        self.incident(g, "calendar still had the old plan",
+                                      f"my {P[g].calendar.title()} Calendar hadn't refreshed and still showed {ev.title} as on")
                     self.log(g, "showed up to a cancelled party", event=ev.title)
             return
         went = list(ev.hosts)
@@ -1054,6 +1165,10 @@ class Sim:
                 status, body = self.request(h, "GET", "/feed/" + self.feeds[h].rsplit("/", 1)[1])
                 self.privacy_checks.append({"check": f"surprise party absent from {P[h].name}'s feed",
                                             "passed": ev.title not in body})
+                status, body = self.request(h, "GET", "/calendar/" + self.feeds[h].rsplit("/", 1)[1] + ".ics")
+                self.privacy_checks.append({"check": f"surprise party absent from {P[h].name}'s calendar",
+                                            "passed": status == 200 and f"party-{ev.id}@" not in body
+                                            and ev.title not in body})
         # Everyone looks back at their year (lazy-loaded past events).
         for k in P:
             if self.ensure_access(k, "year in review"):
@@ -1136,7 +1251,8 @@ def compute_metrics(sim: Sim) -> dict:
         "change_reach": {
             e.title: {"change": e.change,
                       "guests": len(e.invitees),
-                      "heard_before_party": len(e.informed - set(e.hosts))}
+                      "heard_before_party": len(e.informed - set(e.hosts)),
+                      "heard_from": dict(Counter(h for g, h in e.informed_how.items() if g not in e.hosts))}
             for e in real if e.change
         },
         "invitations": invites,
@@ -1161,6 +1277,14 @@ def compute_metrics(sim: Sim) -> dict:
         "privacy_checks": {"run": len(sim.privacy_checks),
                            "failed": [c["check"] for c in sim.privacy_checks if not c["passed"]],
                            "kinds": sorted({c["check"] for c in sim.privacy_checks})},
+        "calendar": {
+            "subscribers": {k: P[k].calendar for k in sim.cal_url},
+            "fetches": sum(1 for r in sim.http_log if r["route"] == "GET /calendar/{token}.ics"),
+            "checks_run": len(sim.calendar_checks),
+            "checks_failed": sorted({c["check"] for c in sim.calendar_checks if not c["passed"]}),
+            "invites_noticed_via_calendar": sum(1 for d in sim.diary
+                                                if d["action"] == "noticed invitation" and d.get("how") == "calendar app"),
+        },
         "questions_asked": len(sim.questions),
         "questions_unanswered": sum(1 for q in sim.questions if not q["answered"]),
         "snapshot_kb": [round(s / 1024) for s in sim.snapshots],
@@ -1220,6 +1344,9 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
         sat += min(inc["saw the guest list"], 3) * 0.02 + min(inc["heard about a change"], 2) * 0.01
         if p.notice == "feed":
             sat += 0.05
+        if inc["subscribed to calendar"]:
+            sat += 0.03
+        sat -= 0.05 * min(inc["calendar still had the old plan"], 1)
         if p.key == "kenji":
             sat += 0.06  # values no accounts/no tracking a lot
         unanswered = sum(1 for q in sim.questions if q["who"] == p.key and not q["answered"])
@@ -1246,7 +1373,8 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
 
         tasks = {
             "notice": lik(4.6 - 1.2 * min(inc["missed an invite entirely"] + inc["found out too late"], 2)
-                          - (0.6 if p.notice == "text" else 0) - 0.8 * min(inc["lost access"], 1)),
+                          - (0.6 if p.notice == "text" and not inc["subscribed to calendar"] else 0)
+                          + (0.2 if inc["subscribed to calendar"] else 0) - 0.8 * min(inc["lost access"], 1)),
             "rsvp": lik(4.7 - 0.8 * min(inc["RSVP blocked (event over)"], 2) - (0.4 if p.tech <= 1 else 0)),
             # Hosts see names on their own parties; as guests everyone sees only counts.
             "who": lik(2.4 + (1.4 if inc["saw the guest list"] else 0)),
@@ -1311,6 +1439,11 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
     if inc["RSVPed"]:
         liked.append("RSVPing is one tap, no app, no login." if simple else
                      "No account, no password, no app. Tap the link, pick yes/maybe/no, done.")
+    if inc["subscribed to calendar"]:
+        via_cal = [ev.title for ev in sim.events if ev.informed_how.get(p.key) == "calendar app"]
+        liked.append(f"Every party just shows up in my {p.calendar.title()} calendar" + (
+            f", and when {via_cal[0]} changed, my calendar changed with it." if via_cal else
+            ". I don't have to remember to check the site."))
     if p.notice == "feed" and inc["subscribed to feed"]:
         liked.append("The Atom feed in my reader means I see new invites and comments the same morning.")
     if p.key in ("kenji", "ines", "priya") or (inc["commented"] and rng.random() < 0.3):
@@ -1349,6 +1482,8 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
                         "but I didn't look and nobody told me.")
     if inc["showed up on the old date"]:
         disliked.append(f"I {ex('showed up on the old date')}. The site knew; it just didn't tell me.")
+    if inc["calendar still had the old plan"]:
+        disliked.append(f"I trusted the calendar subscription, but {ex('calendar still had the old plan')}.")
     if inc["missed an invite entirely"] or inc["found out too late"]:
         what = ex("missed an invite entirely") or ex("found out too late")
         disliked.append(f"I {what}. Nothing tells me when I'm invited unless someone texts me." if p.notice != "feed" else
@@ -1365,8 +1500,6 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
         disliked.append("People who never RSVPed showed up anyway, so my headcount was off.")
     if p.key == "ben":
         disliked.append("There's no plus-one. I had to ask privately every time if Lena could come.")
-    if p.key in ("hannah", "theo", "priya") and rng.random() < 0.7:
-        disliked.append("No way to add the party to my calendar. I copy the date by hand.")
     if not p.friend:
         disliked.append("I didn't know most of the names on the page, and I couldn't see who was coming, just numbers.")
     if not disliked:
@@ -1387,8 +1520,8 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
     elif not p.friend:
         wish.append("Show who else is going (names, not just numbers).")
     else:
-        wish.append(rng.choice(["Add to calendar (.ics) link.", "Show who else is going.",
-                                "Reminders the day before."]))
+        wish.append(rng.choice(["Show who else is going.", "Reminders the day before.",
+                                "A plus-one option on the RSVP."]))
     return liked, disliked, wish
 
 

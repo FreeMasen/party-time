@@ -4,6 +4,7 @@ pub mod clock;
 pub mod css;
 pub mod data;
 pub mod guest_csv;
+pub mod ical;
 pub mod snapshot;
 pub mod state;
 pub mod web;

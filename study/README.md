@@ -9,7 +9,8 @@ python3 study/simulate_year.py             # builds target/sim, writes study/out
 python3 study/simulate_year.py --seed 7    # a different year
 ```
 
-It needs only Python 3.11+ and cargo. A run takes under a minute.
+It needs only Python 3.11+ and cargo. The first run compiles DuckDB (several
+minutes); after that a run takes a few minutes.
 
 ## How it works
 

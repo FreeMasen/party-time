@@ -47,6 +47,7 @@ report.md (summary tables and every survey response).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import heapq
 import html
 import http.cookiejar
@@ -259,8 +260,10 @@ class Server:
         cmd = self.globals() + ["serve", "--listen", f"127.0.0.1:{self.port}",
                                 "--admin-listen", f"127.0.0.1:{self.admin_port}",
                                 "--timezone", "America/Chicago"]
+        # Logs go to a file: an unread pipe would fill up and stall the server.
+        self.log_file = open(self.workdir / "server.log", "w")
         self.proc = subprocess.Popen(cmd, cwd=REPO, env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                     stdout=self.log_file, stderr=subprocess.STDOUT)
         for _ in range(100):
             try:
                 urllib.request.urlopen(self.base + "/css/style.css", timeout=1)
@@ -269,7 +272,7 @@ class Server:
             except Exception:
                 time.sleep(0.1)
         else:
-            raise SystemExit("server didn't start: " + (self.proc.stderr.read().decode() if self.proc.stderr else ""))
+            raise SystemExit("server didn't start; see " + str(self.workdir / "server.log"))
         self.token = self.token_file.read_text().strip()
 
     def stop(self):
@@ -415,12 +418,25 @@ class Sim:
         heapq.heappush(self.queue, (when, next(self.seq), fn, args))
 
     def run(self):
+        started = time.time()
+        month = (self.now.year, self.now.month)
         while self.queue:
             when, _, fn, args = heapq.heappop(self.queue)
             if when > self.now:
                 self.now = when
+            if (self.now.year, self.now.month) != month:
+                month = (self.now.year, self.now.month)
+            self.progress(started)
             self.s.set_clock(self.now)
             fn(*args)
+
+    def progress(self, started: float):
+        """One line per simulated month on stderr, so long runs show signs of life."""
+        made = sum(1 for e in self.events if e.id)
+        held = len(self.attended)
+        print(f"    {self.now:%B %Y}: {made} parties created, {held} held, "
+              f"{len(self.http_log)} HTTP requests, {len(self.s.cli_log)} CLI commands "
+              f"({time.time() - started:.0f}s)", file=sys.stderr, flush=True)
 
     # ---- HTTP --------------------------------------------------------------
 
@@ -803,7 +819,7 @@ class Sim:
         self.can_create.add(who)
         self.incident(who, "was allowed to create parties")
         self.incident(ADMIN, "let a friend create parties")
-        self.log(ADMIN, "let a friend create parties", who=who, why=why)
+        self.log(ADMIN, "let a friend create parties", friend=who, why=why)
 
     def create_on_site(self, ev: Event):
         """The host fills in the "Plan a party" form, invites their guests
@@ -1952,7 +1968,16 @@ def main():
                        cwd=REPO, check=True)
         binary = REPO / "target" / "sim" / "debug" / "party-time"
 
-    out = args.out
+    out = args.out.resolve()
+    # Two runs sharing an output folder would wipe each other's database and
+    # admin token mid-year ("missing or wrong admin token"), so take a lock.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(out.parent / f".{out.name}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"another simulation is already writing to {out}; wait for it to finish, "
+                         f"or pass a different --out")
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)

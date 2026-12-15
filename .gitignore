@@ -2,3 +2,5 @@
 /data.duckdb*
 /admin.token
 /study/out
+/study/.out.lock
+/**/__pycache__

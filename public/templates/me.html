@@ -1,0 +1,67 @@
+{#- The guest's own link, feed and calendar addresses; making a new link;
+    and, for guests a host added, fixing their name. Sent no-store, since
+    it shows the guest's login link. -#}
+{% extends "base.html" %}
+
+{% block title %}Your link · {{ super() }}{% endblock %}
+
+{% block header %}
+<nav class="{{ cls.nav }}">
+    {% if cls.nav_left %}<div class="{{ cls.nav_left }}">{% endif %}
+    <a href="/events">← All your events</a>
+    {% if cls.nav_left %}</div>{% endif %}
+</nav>
+<h1>Your link</h1>
+{% endblock %}
+
+{% block content %}
+{% if notice == "welcome" %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>Welcome, {{ guest.name }}!</strong> Save the link below. It's your own private way back in.</p>
+    <p>The link you opened only works once, so it can't be used again by anyone, including whoever sent it.</p>
+</div>
+{% elif notice == "rotated" %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>Here's your new link.</strong> Your old link stopped working, and any other phones or
+        computers are signed out until you open this one there.</p>
+</div>
+{% elif notice == "renamed" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong> Hosts now see you as {{ guest.name }}.</p></div>
+{% endif %}
+{% if error %}
+<p class="form-error" role="alert"><strong>{{ error }}</strong></p>
+{% endif %}
+
+<section class="me-link {{ cls.card }}">
+    <h2>Your private link</h2>
+    <p>Open it on each phone or computer you use. It signs you in, so don't share it.</p>
+    <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
+    <form method="post" action="/me/rotate">
+        <p class="{{ cls.muted }}">Think someone else has it? Get a new one. The old link stops working, other
+            devices are signed out, and your feed and calendar addresses change too, so you'll need to subscribe
+            again. You can do this once every {{ rotate_minutes }} minutes.</p>
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get a new link</button>
+    </form>
+</section>
+
+{% if can_rename %}
+<section class="me-name">
+    <h2>Your name</h2>
+    <form method="post" action="/me/name">
+        <label>
+            <span>This is what hosts and other guests see.</span>
+            <input type="text" name="name" value="{{ guest.name }}" maxlength="{{ max_name }}" required />
+        </label>
+        <button type="submit" class="{{ cls.button }}">Save name</button>
+    </form>
+</section>
+{% endif %}
+
+<section class="me-subscriptions">
+    <h2>Calendar and feed</h2>
+    <p>Calendar app: <a href="{{ calendar_url | replace("https://", "webcal://") | replace("http://", "webcal://") }}">subscribe</a>,
+        or add this address "from URL":</p>
+    <p><input type="text" readonly value="{{ calendar_url }}" aria-label="Your calendar address" onfocus="this.select()" /></p>
+    <p>Feed reader: <a href="{{ feed_url }}">your Atom feed</a>.</p>
+</section>
+{% endblock %}

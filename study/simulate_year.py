@@ -6,9 +6,17 @@ Drives a real party-time server (built with the `sim-clock` feature) through
 fill in a survey grounded in what actually happened to them.
 
 * Maya is the group's admin: she runs the CLI. Everyone else hosts too, but
-  has to text Maya to create their party. She invites each guest list with
-  one `guest import --event`, and mail-merges first-time links from
-  `guest export`. Hosts read their guest list on the event page (and some
+  has to text Maya to create their party, until she lets them use the
+  "Plan a party" form (Ines and Theo from the start, anyone else after
+  their second request). Either way the host invites their own guests by
+  email from the party's page; Maya only imports lists for her own
+  parties and adds co-hosts. She mail-merges everyone's link at the start.
+* Newcomers (Carmen, Raj, Zoe) join mid-year when a host adds them by
+  email. Their link works once: opening it gives them their own and lands
+  them on "Your link" (Carmen fixes the nickname Ines typed). Dev opens
+  Raj's link "to check it", which locks Raj out until Maya runs
+  `rotate-link`. Kenji makes himself a new link after losing his phone,
+  and has to resubscribe his feed and calendar. Hosts read their guest list on the event page (and some
   download it as CSV).
 * Ten people subscribe to their party calendar from the events page, in
   Apple Calendar (refreshes every few hours) or Google Calendar (once or
@@ -40,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import heapq
+import html
 import http.cookiejar
 import itertools
 import json
@@ -93,6 +102,10 @@ class Persona:
     # Subscribes to their party calendar: "apple" (refreshes every few
     # hours) or "google" (refreshes about once or twice a day), or None.
     calendar: str | None = None
+    # Not imported by Maya: a host adds them on the site, typing this name
+    # (which they may fix later on their Your link page).
+    joins_later: bool = False
+    typed_name: str | None = None
 
 
 ADMIN = "maya"
@@ -138,6 +151,14 @@ PERSONAS = [
             partner="ben", note="Ben's partner."),
     Persona("sam", "Sam Rivera", (1, 1), 3, "text", 2.0, 0.25, 0.1, 0.5, 0.5, 0.5, friend=False,
             note="Theo's roommate; invited to the big parties."),
+    # Newcomers a host adds by email from the party page during the year.
+    Persona("carmen", "Carmen Ortiz", (1, 1), 3, "text", 1.0, 0.10, 0.2, 0.5, 0.5, 0.8, friend=False,
+            joins_later=True, typed_name="Carm",
+            note="Ines's sister, new in town; Ines adds her as \"Carm\"."),
+    Persona("raj", "Raj Mehta", (1, 1), 4, "text", 1.5, 0.15, 0.1, 0.5, 0.5, 0.9, friend=False,
+            joins_later=True, note="Dev's coworker; Dev adds him to his parties."),
+    Persona("zoe", "Zoe Park", (1, 1), 3, "text", 1.5, 0.10, 0.2, 0.5, 0.5, 0.7, friend=False,
+            joins_later=True, note="Hannah's new neighbor after the move."),
 ]
 # Who subscribes to the calendar link on their events page, and with what.
 CALENDAR_APPS = {
@@ -147,9 +168,21 @@ CALENDAR_APPS = {
 for _p in PERSONAS:
     _p.calendar = CALENDAR_APPS.get(_p.key)
 
+# Hosts Maya lets create parties from day one (`guest allow-events`). Anyone
+# else who texts her to create a party twice gets it after the second time.
+INITIAL_CREATORS = ["ines", "theo"]
+
 P = {p.key: p for p in PERSONAS}
 FRIENDS = [p.key for p in PERSONAS if p.friend]
-OUTSIDERS = [p.key for p in PERSONAS if not p.friend]
+OUTSIDERS = [p.key for p in PERSONAS if not p.friend and not p.joins_later]
+NEWCOMERS = [p.key for p in PERSONAS if p.joins_later]
+# Which hosts' parties each newcomer is invited to (from the given month on).
+NEWCOMER_HOSTS = {"carmen": ("ines", 6), "raj": ("dev", 1), "zoe": ("hannah", 8)}
+# The host who opens a newcomer's link "to check it works" before sending
+# it, claiming it themselves and locking the newcomer out.
+LINK_TESTER = ("dev", "raj")
+# Who makes themselves a new link mid-year, and why.
+SELF_ROTATOR = ("kenji", date(YEAR, 6, 5), "left their phone in a cab")
 
 SEASONAL = [
     # month, day, title, host keys, location, description
@@ -316,6 +349,9 @@ class Event:
     change: str | None = None      # "cancelled" | "moved"
     informed: set = field(default_factory=set)
     informed_how: dict = field(default_factory=dict)
+    # Made by the host with the "Plan a party" form rather than by Maya.
+    created_on_site: bool = False
+    list_sent_at: datetime | None = None
 
 
 class Sim:
@@ -353,6 +389,14 @@ class Sim:
         self.cal_last_poll: dict[str, datetime] = {}
         self.calendar_checks: list[dict] = []
         self.calendar_app = Device("calendar app")
+        # Guests Maya has let create parties, and how often each has had to
+        # text her to create one (two requests and she gives them the form).
+        self.can_create: set[str] = set()
+        self.create_requests: Counter = Counter()
+        self.form_checks: list[dict] = []
+        # One-time links, the Your link page and self-service rotation.
+        self.link_checks: list[dict] = []
+        self.tested_links: set[str] = set()
 
     # ---- logging -----------------------------------------------------------
 
@@ -410,9 +454,72 @@ class Sim:
         status, body = self.get(who, "/i/" + self.links[who].rsplit("/", 1)[1])
         self.has_opened_link.add(who)
         self.log(who, "opened invite link", why=why, status=status)
+        if status == 200 and "Welcome, " in body and 'aria-label="Your private link"' in body:
+            self.claimed(who, body)
         if status == 200 and P[who].calendar and who not in self.cal_url:
             self.subscribe_calendar(who, body)
         return status == 200
+
+    # ---- one-time links, the Your link page, renaming, rotating ------------
+
+    def my_links(self, page: str) -> dict:
+        """The link, feed and calendar addresses shown on a Your link page."""
+        page = page.replace("&#x2f;", "/")
+        link = re.search(r'value="([^"]*/i/[0-9a-f]{64})"', page)
+        feed = re.search(r'href="([^"]*/feed/[0-9a-f]{64})"', page)
+        cal = re.search(r'value="([^"]*/calendar/[0-9a-f]{64}\.ics)"', page)
+        return {"link": link and link.group(1), "feed": feed and feed.group(1), "calendar": cal and cal.group(1)}
+
+    def still_works(self, url: str) -> bool:
+        status, _ = self.request("nobody", "GET", urllib.parse.urlsplit(url).path, device=Device("throwaway"))
+        return status == 200
+
+    def claimed(self, who: str, page: str):
+        """A host-added guest opened their one-time link and got their own."""
+        old = self.links[who]
+        new = self.my_links(page)
+        self.link_checks.append({"check": "the first open swaps in a link the host never saw",
+                                 "passed": bool(new["link"]) and new["link"] != old and not self.still_works(old)})
+        self.links[who] = new["link"] or old
+        if new["feed"]:
+            self.feeds[who] = new["feed"]
+        self.incident(who, "claimed their link")
+        self.log(who, "claimed their link and landed on Your link")
+        p = P[who]
+        if p.typed_name and p.typed_name != p.name:
+            self.at(self.now + timedelta(minutes=self.rng.randint(2, 30)), self.rename_self, who)
+
+    def rename_self(self, who: str):
+        if not self.ensure_access(who, "fix their name"):
+            return
+        status, page = self.post(who, "/me/name", {"name": P[who].name})
+        self.link_checks.append({"check": "a host-added guest can fix their name",
+                                 "passed": status == 200 and f"see you as {P[who].name}" in html.unescape(page)})
+        self.incident(who, "fixed their name")
+        self.log(who, "fixed the name the host typed", was=P[who].typed_name, now=P[who].name)
+
+    def self_rotate(self, who: str, why: str):
+        """Makes themselves a new link from the Your link page (and double-clicks)."""
+        if not self.ensure_access(who, "make a new link"):
+            return
+        old = {"link": self.links[who], "feed": self.feeds[who], "calendar": self.cal_url.get(who)}
+        status, page = self.post(who, "/me/rotate", {})
+        new = self.my_links(page)
+        self.link_checks.append({"check": "a guest can make themselves a new link",
+                                 "passed": status == 200 and bool(new["link"]) and new["link"] != old["link"]})
+        status2, page2 = self.post(who, "/me/rotate", {})
+        self.link_checks.append({"check": "a second new link within 5 minutes is refused",
+                                 "passed": status2 == 422 and "You can make another in" in html.unescape(page2)})
+        self.link_checks.append({"check": "the old link, feed and calendar addresses stop working",
+                                 "passed": not any(self.still_works(u) for u in old.values() if u)})
+        self.links[who] = new["link"] or self.links[who]
+        if new["feed"]:
+            self.feeds[who] = new["feed"]
+        if who in self.cal_url and new["calendar"]:
+            self.cal_url[who] = new["calendar"]
+            self.incident(who, "resubscribed after a new link")
+        self.incident(who, "made themselves a new link")
+        self.log(who, "made themselves a new link", why=why)
 
     # ---- calendar subscriptions -------------------------------------------
 
@@ -495,7 +602,7 @@ class Sim:
     def ensure_access(self, who: str, purpose: str) -> bool:
         """Gets `who` onto /events. Returns False if they're stuck for now."""
         p = P[who]
-        if who in self.locked_out:
+        if who in self.locked_out or who not in self.links:
             return False
         if p.device_events.get(date(YEAR, 1, 1)) == "private browsing":
             # Every visit starts cookieless; Rosa reopens the text each time.
@@ -576,7 +683,7 @@ class Sim:
         # Maya pastes the group from her contacts into a CSV and imports it.
         people = self.s.workdir / "friends.csv"
         people.write_text("name,email\n" + "".join(
-            f"{p.name},{email_for(p)}\n" for p in PERSONAS if p.key != ADMIN))
+            f"{p.name},{email_for(p)}\n" for p in PERSONAS if p.key != ADMIN and not p.joins_later))
         out = self.s.cli("guest", "import", str(people), purpose="add the whole group")
         self.log(ADMIN, "imported the group", guests=out.count(" (new guest"))
         people.unlink()
@@ -584,9 +691,25 @@ class Sim:
             for p in PERSONAS:
                 if g["name"] == p.name:
                     self.ids[p.key], self.links[p.key], self.feeds[p.key] = g["guest_id"], g["link"], g["feed"]
-        assert len(self.ids) == len(PERSONAS), "import didn't create everyone"
+        assert len(self.ids) == len(PERSONAS) - len(NEWCOMERS), "import didn't create everyone"
+        # Everyone gets their link once, by email, from an export.
+        welcome = self.s.workdir / "welcome.csv"
+        self.s.cli("guest", "export", "-o", str(welcome), purpose="mail merge: welcome links")
+        merged = welcome.read_text()
+        welcome.unlink()
+        assert all(self.links[k] in merged for k in self.ids), "export is missing links"
+        self.incident(ADMIN, "sent a mail merge")
+        self.log(ADMIN, "mail-merged everyone their link", to=len(self.ids) - 1)
+        # `init` already lets Maya create parties; she lets her keenest hosts too.
+        self.can_create.add(ADMIN)
+        for k in INITIAL_CREATORS:
+            self.allow_events(k, "loves hosting")
         self.open_link(ADMIN, "admin's own link")
+        who, day, why = SELF_ROTATOR
+        self.at(datetime(day.year, day.month, day.day, 9, tzinfo=TZ), self.self_rotate, who, why)
         for k, p in P.items():
+            if p.joins_later:
+                continue
             for d, what in p.device_events.items():
                 if what != "private browsing":
                     self.at(datetime(d.year, d.month, d.day, 12, tzinfo=TZ), self.device_event, k, what)
@@ -641,6 +764,10 @@ class Sim:
                                                  "Lucky Lane Bowling", "Sakura Garden (karaoke room 3)"]),
                                 "Come celebrate! 🎂", honoree=k,
                                 disruption="cancel" if k == "marcus" else None))
+        for k, (host, from_month) in NEWCOMER_HOSTS.items():
+            for ev in events:
+                if host in ev.hosts and ev.start.month >= from_month and k not in ev.invitees:
+                    ev.invitees.append(k)
         events.sort(key=lambda e: e.start)
         for ev in events:
             lead = timedelta(days=self.rng.uniform(16, 35))
@@ -658,11 +785,176 @@ class Sim:
         if ADMIN in ev.hosts:
             self.log(host, "decided to throw a party", event=ev.title)
             self.create(ev)
+        elif host in self.can_create:
+            self.create_on_site(ev)
         else:
-            self.log(host, "texted Maya to set up their party", event=ev.title,
-                     guests=len(ev.invitees))
-            self.incident(host, "asked admin to create event")
-            self.at(self.now + self.admin_delay(), self.create, ev)
+            self.ask_admin_to_create(ev)
+
+    def ask_admin_to_create(self, ev: Event):
+        host = ev.hosts[0]
+        self.log(host, "texted Maya to set up their party", event=ev.title, guests=len(ev.invitees))
+        self.incident(host, "asked admin to create event")
+        self.create_requests[host] += 1
+        self.at(self.now + self.admin_delay(), self.create, ev)
+
+    def allow_events(self, who: str, why: str):
+        out = self.s.cli("guest", "allow-events", str(self.ids[who]), purpose=f"let {P[who].name} create parties")
+        assert "can now create parties" in out, out
+        self.can_create.add(who)
+        self.incident(who, "was allowed to create parties")
+        self.incident(ADMIN, "let a friend create parties")
+        self.log(ADMIN, "let a friend create parties", who=who, why=why)
+
+    def create_on_site(self, ev: Event):
+        """The host fills in the "Plan a party" form, invites their guests
+        from its page, and texts Maya only to add a co-host."""
+        host = ev.hosts[0]
+        if not self.ensure_access(host, "plan a party"):
+            self.ask_admin_to_create(ev)
+            return
+        _, events_page = self.get(host, "/events")
+        has_button = "/events/new" in events_page.replace("&#x2f;", "/")
+        status, _ = self.get(host, "/events/new")
+        if not has_button or status != 200:
+            self.incident(host, "couldn't find the Plan a party form")
+            self.ask_admin_to_create(ev)
+            return
+        fields = {"title": ev.title, "starts": ev.start.strftime("%Y-%m-%dT%H:%M"),
+                  "ends": ev.end.strftime("%Y-%m-%dT%H:%M") if ev.end else "",
+                  "location": ev.location, "description": ev.description}
+        # A classic slip: an 11 o'clock end entered as 11 AM.
+        if ev.end and P[host].tech <= 4 and self.rng.random() < 0.3:
+            slip = dict(fields, ends=(ev.end - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M"))
+            status, page = self.post(host, "/events/new", slip)
+            caught = status == 422 and "has to end after it starts" in page and ev.title in html.unescape(page)
+            self.form_checks.append({"check": "the form catches an end before the start", "passed": caught})
+            self.incident(host, "form caught a mistake")
+            self.log(host, "the form caught an end time before the start", event=ev.title, status=status)
+        status, page = self.post(host, "/events/new", fields)
+        m = re.search(r'<article id="event-(\d+)"', page)
+        if status != 200 or not m:
+            self.incident(host, "couldn't create a party", f"the form failed for {ev.title}")
+            self.ask_admin_to_create(ev)
+            return
+        ev.id, ev.created_at, ev.created_on_site = int(m.group(1)), self.now, True
+        self.by_id[ev.id] = ev
+        self.form_checks.append({"check": "a new party says only the host is invited so far",
+                                     "passed": "Only you" in page and "Hosted by you" in page})
+        self.noticed[(host, ev.id)] = self.now
+        self.rsvp[(host, ev.id)] = "yes"
+        self.incident(host, "hosted")
+        self.incident(host, "created a party on the site")
+        self.log(host, "created their party on the site", event=ev.title, id=ev.id)
+        if len(ev.hosts) > 1:
+            ev.list_sent_at = self.now
+            self.log(host, "texted Maya to add a co-host", event=ev.title)
+            self.at(self.now + self.admin_delay(), self.admin_adds_cohosts, ev)
+        self.at(self.now + timedelta(minutes=self.rng.randint(5, 120)), self.host_invites, ev)
+
+    def admin_adds_cohosts(self, ev: Event):
+        """Only Maya can add a co-host to a party a guest made."""
+        for co in ev.hosts[1:]:
+            out = self.s.cli("host", "add", "--event", str(ev.id), "--guest", str(self.ids[co]),
+                             purpose=f"add co-host {P[co].name} to {ev.title}")
+            assert "now hosts" in out, out
+            self.noticed[(co, ev.id)] = self.now
+            self.rsvp[(co, ev.id)] = "yes"
+            if P[co].friend:
+                self.incident(co, "hosted")
+        wait = (self.now - ev.list_sent_at).total_seconds() / 3600
+        self.waits["co-host added (site-made parties)"].append(wait)
+        if wait > 24:
+            self.incident(ev.hosts[0], "waited on admin",
+                          f"waited {wait / 24:.1f} days for Maya to add my co-host to {ev.title}")
+
+    def host_invites(self, ev: Event, attempt: int = 0):
+        """The host types their guests into "Invite people" on the party's
+        page: emails for people on the site, names too for newcomers."""
+        host = ev.hosts[0]
+        if not self.ensure_access(host, "invite guests"):
+            if attempt < 3:
+                self.at(self.now + timedelta(days=1), self.host_invites, ev, attempt + 1)
+            else:
+                self.incident(host, "couldn't invite anyone", f"couldn't get in to invite people to {ev.title}")
+            return
+        new = [g for g in ev.invitees if g not in self.ids]
+
+        def line(g: str, with_name: bool) -> str:
+            name = P[g].typed_name or P[g].name
+            return f"{name} <{email_for(P[g])}>" if with_name else email_for(P[g])
+
+        lines = [line(g, g in new or self.rng.random() < 0.5) for g in ev.invitees]
+        # A newcomer typed without a name: the box asks for it.
+        if new and P[host].tech <= 3 and self.rng.random() < 0.5:
+            slip = [line(g, g not in new[:1] and (g in new or self.rng.random() < 0.5)) for g in ev.invitees]
+            status, page = self.post(host, f"/events/{ev.id}/invite", {"people": "\n".join(slip)})
+            self.form_checks.append({"check": "the invite box asks for a newcomer's name",
+                                     "passed": status == 422 and "isn't on the site yet" in html.unescape(page)})
+            self.incident(host, "invite box caught a mistake")
+        status, page = self.post(host, f"/events/{ev.id}/invite", {"people": "\n".join(lines)})
+        if status != 200:
+            self.incident(host, "couldn't invite anyone", f"the invite box failed for {ev.title}")
+            return
+        page_u = html.unescape(page.replace("&#x2f;", "/"))
+        shown = dict((m.group(1), m.group(2)) for m in re.finditer(
+            r'<span[^>]*>([^<]+@[^<]+)</span><br />\s*<input type="text" readonly value="([^"]+)"', page_u))
+        self.form_checks.append({"check": "hosts see links only for newcomers",
+                                 "passed": set(shown) == {email_for(P[g]) for g in new}
+                                 and not any(self.links[g] in page_u for g in ev.invitees if g in self.ids)})
+        for g in new:
+            self.register_newcomer(g, host, shown.get(email_for(P[g])))
+        self.incident(host, "invited guests on the site")
+        self.log(host, "invited guests from the party page", event=ev.title, guests=len(ev.invitees), new=len(new))
+        self.invite_and_schedule(ev, by_host=True)
+
+    def register_newcomer(self, g: str, host: str, link: str | None):
+        for x in (x["guest"] for x in self.s.admin_json("/guests")):
+            if x["email"] == email_for(P[g]):
+                self.ids[g], self.feeds[g] = x["guest_id"], x["feed"]
+        assert link and g in self.ids, f"newcomer {g} wasn't created"
+        self.incident(host, "added someone new")
+        self.at(self.now + timedelta(minutes=self.rng.randint(5, 240)), self.host_sends_link, host, g, link)
+
+    def host_sends_link(self, host: str, g: str, link: str):
+        if (host, g) == LINK_TESTER and g not in self.tested_links:
+            # "Let me just check it works..." That claims it as the host.
+            self.tested_links.add(g)
+            status, page = self.get(host, urllib.parse.urlsplit(link).path)
+            self.link_checks.append({"check": "a host opening a newcomer's link claims it",
+                                     "passed": status == 200 and f"Welcome, {P[g].typed_name or P[g].name}" in html.unescape(page)})
+            self.devices[host].reset()  # Their browser is now signed in as the newcomer.
+            self.incident(host, "opened a newcomer's link first",
+                          f"opened {P[g].name.split()[0]}'s link to check it, which signed me in as them and locked them out")
+            self.log(host, "opened the newcomer's link before sending it", newcomer=g)
+        self.log(host, "texted the newcomer their link", to=g)
+        self.at(self.now + timedelta(hours=self.rng.expovariate(1 / 4)), self.newcomer_opens, g, link)
+
+    def newcomer_opens(self, g: str, link: str):
+        self.links[g] = link
+        if self.open_link(g, "the host's text"):
+            for ev in self.events:
+                if ev.id and g in ev.invitees and (g, ev.id) not in self.noticed and not self.over(ev):
+                    self.notice(g, ev, "the host's text with their link")
+            return
+        self.link_checks.append({"check": "a link someone else claimed shows not-found", "passed": True})
+        self.incident(g, "locked out by the host", "the link the host sent me said 'not found': the host had opened it first")
+        self.log(g, "texted the host: 'your link says not found'")
+        self.at(self.now + timedelta(hours=self.rng.uniform(1, 6)) + self.admin_delay(), self.admin_rotates_for, g)
+
+    def admin_rotates_for(self, g: str):
+        out = self.s.cli("rotate-link", "--guest", str(self.ids[g]), purpose=f"fix {P[g].name}'s claimed link")
+        new = re.search(r"\n(http\S+/i/[0-9a-f]{64})", out).group(1)
+        self.incident(ADMIN, "rotated a link a host had claimed")
+        self.log(ADMIN, "rotated a newcomer's link and texted it to them", to=g)
+        self.at(self.now + timedelta(hours=self.rng.expovariate(1 / 3)), self.newcomer_reopens, g, new)
+
+    def newcomer_reopens(self, g: str, link: str):
+        self.links[g] = link
+        ok = self.open_link(g, "Maya's new link")
+        self.link_checks.append({"check": "the admin's rotate-link gets a locked-out newcomer back in", "passed": ok})
+        for ev in self.events:
+            if ev.id and g in ev.invitees and (g, ev.id) not in self.noticed and not self.over(ev):
+                self.notice(g, ev, "caught up after getting back in")
 
     def create(self, ev: Event):
         args = ["event", "add", "--title", ev.title, "--when", ev.start.strftime("%Y-%m-%d %H:%M"),
@@ -686,8 +978,23 @@ class Sim:
                                       f"waited {wait / 24:.1f} days for Maya to post {ev.title}")
         else:
             self.incident(ADMIN, "hosted")
-        # The host texted Maya the guest names; she imports them in one go.
-        if ev.invitees:
+        # After two requests, Maya gives them the form instead.
+        host = ev.hosts[0]
+        if host != ADMIN and host not in self.can_create and self.create_requests[host] >= 2:
+            self.allow_events(host, "asked me to create two parties")
+        if ADMIN in ev.hosts:
+            self.invite_and_schedule(ev)
+        else:
+            # Maya texts them it's up; they invite their own guests.
+            for h in ev.hosts:
+                self.noticed[(h, ev.id)] = self.now
+                self.rsvp[(h, ev.id)] = "yes"
+            self.at(self.now + timedelta(hours=self.rng.uniform(1, 24)), self.host_invites, ev)
+
+    def invite_and_schedule(self, ev: Event, by_host: bool = False):
+        """Invites the guest list (Maya imports it for her own parties; hosts
+        already did it on the site), then everything that follows."""
+        if ev.invitees and not by_host:
             invite_csv = self.s.workdir / "invite.csv"
             invite_csv.write_text("name,email\n" + "".join(
                 f"{P[g].name},{email_for(P[g])}\n" for g in ev.invitees))
@@ -695,8 +1002,9 @@ class Sim:
                              purpose=f"invite {len(ev.invitees)} guests to {ev.title}")
             invite_csv.unlink()
             assert f"{len(ev.invitees)} newly invited" in out, out
-        self.log(ADMIN, "created event and imported its guest list", event=ev.title, id=ev.id,
-                 guests=len(ev.invitees))
+        if not by_host:
+            self.log(ADMIN, "created event and imported its guest list", event=ev.title, id=ev.id,
+                     guests=len(ev.invitees))
         days_left = (ev.start - self.now).total_seconds() / 86400
         if days_left < 10:
             for h in ev.hosts:
@@ -709,8 +1017,9 @@ class Sim:
         if ADMIN in ev.invitees:
             self.at(self.now + timedelta(minutes=5), self.notice, ADMIN, ev, "created it herself")
         # First-timers need their link: Maya mail-merges it from an export.
-        first_timers = [g for g in ev.invitees if g not in self.has_opened_link and g != ADMIN]
-        if first_timers:
+        first_timers = [g for g in ev.invitees if g not in self.has_opened_link and g != ADMIN
+                        and not P[g].joins_later]
+        if first_timers and not by_host:
             self.at(self.now + timedelta(minutes=self.rng.randint(10, 300)),
                     self.mail_merge, ev, first_timers, "invite")
         # The host tells people to check the site (or doesn't).
@@ -990,7 +1299,9 @@ class Sim:
         if not section:
             self.incident(host, "couldn't see who's coming", f"no guest list on the page for {ev.title}")
             return
-        listed = sum(1 for g in ev.invitees if P[g].name in section.group(0))
+        shown_names = html.unescape(section.group(0))
+        listed = sum(1 for g in ev.invitees
+                     if P[g].name in shown_names or (P[g].typed_name and P[g].typed_name in shown_names))
         assert listed == len(ev.invitees), f"guest list for {ev.title} shows {listed} of {len(ev.invitees)}"
         if (host, ev.id) not in self.guest_list_checked:
             self.guest_list_checked.add((host, ev.id))
@@ -1170,7 +1481,7 @@ class Sim:
                                             "passed": status == 200 and f"party-{ev.id}@" not in body
                                             and ev.title not in body})
         # Everyone looks back at their year (lazy-loaded past events).
-        for k in P:
+        for k in self.ids:
             if self.ensure_access(k, "year in review"):
                 status, body = self.get(k, "/events/past")
                 n = body.count('class="event ')
@@ -1230,13 +1541,17 @@ def compute_metrics(sim: Sim) -> dict:
         ("guest", "import"): "import guests (setup and invitations)",
         ("guest", "export"): "mail-merge exports",
         ("guest", "list"): "resend lost links",
+        ("guest", "allow-events"): "let friends create parties",
+        ("rotate-link", ""): "rotate links",
+        ("host", "add"): "add co-hosts to site-made parties",
         ("event", "add"): "create events",
         ("event", "edit"): "cancel or move events",
         ("event", "cancel"): "cancel or move events",
         ("snapshot", ""): "backups",
     }
     for c in sim.s.cli_log:
-        cli_purpose[tags.get((c["command"], c.get("sub", "")), " ".join([c["command"], c.get("sub", "")]).strip())] += 1
+        sub = "" if c.get("sub", "").startswith("-") else c.get("sub", "")
+        cli_purpose[tags.get((c["command"], sub), " ".join([c["command"], sub]).strip())] += 1
     def pct(xs, q):
         xs = sorted(xs)
         return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else None
@@ -1246,6 +1561,18 @@ def compute_metrics(sim: Sim) -> dict:
     return {
         "events_created": len(real),
         "events_held": len(held),
+        "events_created_on_site": sum(1 for e in real if e.created_on_site),
+        "plan_a_party_checks": {"run": len(sim.form_checks),
+                                "failed": sorted({c["check"] for c in sim.form_checks if not c["passed"]})},
+        "invitations_sent_by": {
+            "hosts on the site": sum(len(e.invitees) for e in real if ADMIN not in e.hosts),
+            "Maya's imports": sum(len(e.invitees) for e in real if ADMIN in e.hosts),
+        },
+        "newcomers_added_by_hosts": sorted(P[k].name for k in NEWCOMERS if k in sim.ids),
+        "link_checks": {"run": len(sim.link_checks),
+                        "failed": sorted({c["check"] for c in sim.link_checks if not c["passed"]}),
+                        "kinds": sorted({c["check"] for c in sim.link_checks})},
+        "can_create_events": sorted(P[k].name for k in sim.can_create),
         "events_cancelled": sum(1 for e in real if e.cancelled_at),
         "events_rescheduled": sum(1 for e in real if e.moved_at),
         "change_reach": {
@@ -1265,7 +1592,8 @@ def compute_metrics(sim: Sim) -> dict:
         "waits_hours": {k: {"median": round(statistics.median(v), 1), "max": round(max(v), 1), "n": len(v)}
                         for k, v in sim.waits.items() if v},
         "cli_calls": sum(cli.values()),
-        "cli_by_command": dict(Counter(" ".join([c["command"], c.get("sub", "")]).strip() for c in sim.s.cli_log)),
+        "cli_by_command": dict(Counter(" ".join([c["command"], "" if c.get("sub", "").startswith("-") else c.get("sub", "")]).strip()
+                                       for c in sim.s.cli_log)),
         "cli_by_purpose": dict(cli_purpose.most_common()),
         "cli_chars_typed": sum(c["chars"] for c in sim.s.cli_log),
         "http": {route: {"n": len(rs), "p50_ms": round(pct([r["ms"] for r in rs], 0.5), 1),
@@ -1346,6 +1674,9 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
             sat += 0.05
         if inc["subscribed to calendar"]:
             sat += 0.03
+        sat += 0.03 * min(inc["created a party on the site"], 2) + 0.02 * min(inc["invited guests on the site"], 2)
+        sat -= 0.12 * min(inc["locked out by the host"], 1) + 0.04 * min(inc["opened a newcomer's link first"], 1)
+        sat += 0.03 if inc["claimed their link"] else 0
         sat -= 0.05 * min(inc["calendar still had the old plan"], 1)
         if p.key == "kenji":
             sat += 0.06  # values no accounts/no tracking a lot
@@ -1381,11 +1712,14 @@ def survey(sim: Sim, metrics: dict) -> list[dict]:
             "comments": lik(4.1 - 0.6 * unanswered
                             + (0.3 if p.notice == "feed" else 0)),
             "trust": lik(4.5 + (0.3 if p.key in ("kenji", "ines", "priya") else 0) - (0.5 if p.key == "sam" else 0)),
-            "access": lik(4.8 - 1.8 * min(inc["lost access"], 1) - (0.7 if inc["reopened text link"] else 0)),
+            "access": lik(4.8 - 1.8 * min(inc["lost access"] + inc["locked out by the host"], 1)
+                          - (0.7 if inc["reopened text link"] else 0)),
         }
         if inc["hosted"] or p.key == ADMIN:
             tasks["host"] = lik(4.6 if p.key == ADMIN else 3.7 - 0.6 * min(inc["waited on admin"], 2)
                                 + (0.4 if inc["saw the guest list"] else 0)
+                                + (0.5 if inc["created a party on the site"] else 0)
+                                + (0.4 if inc["invited guests on the site"] else 0)
                                 - 0.4 * min(inc["had to cancel"] + inc["had to reschedule"], 1))
         tasks["changes"] = lik(4.3 - 1.5 * min(inc["showed up to a cancelled party"] + inc["showed up on the old date"], 1)
                                + (0.3 if inc["heard about a change"] else 0)) if (
@@ -1421,10 +1755,22 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
             "Moving the rain-out took one command.",
             "Hosts stopped asking me who's coming. They can see the list themselves now.",
         ]
+        creators = [P[k].name.split()[0] for k in sim.can_create if k != ADMIN]
+        if m["events_created_on_site"]:
+            liked.append(f"Letting {', '.join(creators)} use the Plan a party form took "
+                         f"{m['events_created_on_site']} parties off my plate.")
+        made_for_others = m["waits_hours"].get("event creation", {})
+        liked.append(f"Hosts invite their own guests now: {m['invitations_sent_by']['hosts on the site']} invitations "
+                     f"this year that never went through me.")
+        rotated = inc["rotated a link a host had claimed"]
+        if rotated:
+            disliked.append("A host opened a newcomer's link before sending it, which used it up. "
+                            "I had to `rotate-link` and send the newcomer a new one myself.")
+        if made_for_others:
+            disliked.append(
+                f"I still created {made_for_others['n']} parties for friends without the form "
+                f"(median wait {made_for_others['median']}h, once {made_for_others['max'] / 24:.0f} days because I was traveling).")
         disliked += [
-            f"I'm still the one who creates every party: friends texted me {sum(c['purpose'].startswith('invite ') for c in sim.s.cli_log)} "
-            f"guest lists (median wait {m['waits_hours'].get('event creation', {}).get('median', '?')}h, "
-            f"once {m['waits_hours'].get('event creation', {}).get('max', 0) / 24:.0f} days because I was traveling).",
             f"The site doesn't send email, so I did {inc['sent a mail merge']} mail merges from `guest export` by hand: "
             "first-time links, plus every cancellation and move.",
         ]
@@ -1432,7 +1778,7 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
             disliked.append(f"I still re-sent lost links {inc['resent a link']} times.")
         if inc["moved a party after it should have started"]:
             disliked.append("I saw the rain-out text too late and moved the BBQ after people were already there.")
-        wish.append("Let hosts create and edit their own parties, and have the site send the emails itself.")
+        wish.append("Have the site email new guests their link, and let hosts add co-hosts and edit their own parties.")
         return liked, disliked, wish
 
     # Likes, roughly in order of how often people mention them in real studies.
@@ -1457,6 +1803,20 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
         liked.append("As a host I can see exactly who's coming, and I downloaded the list to plan food."
                      if inc["downloaded the guest list"] else
                      "As a host I can see who said yes, maybe or nothing right on the page.")
+    if inc["created a party on the site"]:
+        n = inc["created a party on the site"]
+        liked.append(f"I put {'my party' if n == 1 else f'{n} parties'} up myself with the Plan a party form"
+                     + (", and it caught when I typed the end time wrong." if inc["form caught a mistake"] else
+                        " instead of waiting on Maya."))
+    if inc["invited guests on the site"]:
+        liked.append("I invite people myself from the party page with their emails. For someone new, it gives me "
+                     "their link to send.")
+    if inc["claimed their link"]:
+        host = next((P[h].name.split()[0] for ev in sim.events for h in ev.hosts if p.key in ev.invitees), "my friend")
+        liked.append(f"The link {host} sent me became my own private link when I opened it"
+                     + (", and I could fix the nickname they'd typed for me." if inc["fixed their name"] else "."))
+    if inc["made themselves a new link"]:
+        liked.append("When I lost my phone I made myself a new link in seconds, and the old one stopped working.")
     if inc["heard about a change"] and not (inc["showed up to a cancelled party"] or inc["showed up on the old date"]):
         liked.append("When a party moved or got cancelled there was a big banner explaining it, and my RSVP stayed put.")
     if p.key == "kenji":
@@ -1490,6 +1850,14 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
                         f"I {what}.")
     if inc["RSVP blocked (event over)"]:
         disliked.append(f"I {ex('RSVP blocked (event over)')} and got an error. I just wanted to say I was coming late.")
+    if inc["opened a newcomer's link first"]:
+        tested = "opened a newcomer's link first"
+        disliked.append(f"I {ex(tested)}. The warning was on the page; I didn't read it.")
+    if inc["locked out by the host"]:
+        disliked.append(f"The link my host sent me just said 'not found'. They'd opened it themselves first. "
+                        "Maya had to send me a new one.")
+    if inc["made themselves a new link"] and inc["resubscribed after a new link"]:
+        disliked.append("Making a new link also changed my calendar and feed addresses, so I had to subscribe again.")
     if inc["waited on admin"]:
         disliked.append(f"I can't post my own party. I {ex('waited on admin')}.")
     elif inc["asked admin to create event"] and not inc["waited on admin"]:
@@ -1511,6 +1879,10 @@ def feedback(p: Persona, inc: Counter, ex, sim: Sim, metrics: dict, rng: random.
         wish.append("An email or text when a party is cancelled or moved, not just a banner.")
     elif inc["lost access"] or p.key == "rosa":
         wish.append("A way to get back in by myself, like emailing me my link.")
+    elif inc["locked out by the host"] or inc["opened a newcomer's link first"]:
+        wish.append("Have the site email new people their link, so the host never has to handle it.")
+    elif inc["created a party on the site"] and len([e for e in sim.events if e.hosts[0] == p.key and len(e.hosts) > 1]):
+        wish.append("Let me add a co-host myself.")
     elif inc["waited on admin"] or inc["asked admin to create event"]:
         wish.append("Let hosts create and edit their own parties without going through Maya.")
     elif inc["missed an invite entirely"] or inc["found out too late"] or p.notice == "text":

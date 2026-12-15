@@ -1,0 +1,48 @@
+{#- "Plan a party", for guests the admin lets create events. They host
+    whatever they make, and invite people by email from its page. -#}
+{% extends "base.html" %}
+
+{% block title %}Plan a party · {{ super() }}{% endblock %}
+
+{% block header %}
+<nav class="{{ cls.nav }}">
+    {% if cls.nav_left %}<div class="{{ cls.nav_left }}">{% endif %}
+    <a href="/events">← All your events</a>
+    {% if cls.nav_left %}</div>{% endif %}
+</nav>
+<h1>Plan a party</h1>
+{% endblock %}
+
+{% block content %}
+{% if error %}
+<p class="form-error" role="alert"><strong>{{ error }}</strong></p>
+{% endif %}
+<form method="post" action="/events/new" class="new-event {{ cls.card }}">
+    <label>
+        <span>Name</span>
+        <input type="text" name="title" value="{{ form.title }}" maxlength="{{ max_title }}" required
+            placeholder="Game night" />
+    </label>
+    <label>
+        <span>Starts</span>
+        <input type="datetime-local" name="starts" value="{{ form.starts }}" min="{{ min_start }}" required />
+    </label>
+    <label>
+        <span>Ends <small class="{{ cls.muted }}">(optional)</small></span>
+        <input type="datetime-local" name="ends" value="{{ form.ends }}" min="{{ min_start }}" />
+    </label>
+    <label>
+        <span>Where</span>
+        <input type="text" name="location" value="{{ form.location }}" maxlength="{{ max_location }}"
+            placeholder="My place" />
+    </label>
+    <label>
+        <span>Details <small class="{{ cls.muted }}">(Markdown works: **bold**, lists, links)</small></span>
+        <textarea name="description" class="{{ cls.textarea }}" rows="6" maxlength="{{ max_description }}"
+            placeholder="What to bring, parking, dress code…">{{ form.description }}</textarea>
+    </label>
+    <p class="{{ cls.muted }}">You'll be the host. Once it's created, invite people from the party's page
+        with their email addresses.</p>
+    <button type="submit" class="{{ cls.button }}">Create party</button>
+</form>
+{% endblock %}

@@ -89,6 +89,21 @@ pub struct GuestLink {
     /// Their calendar subscription (read-only, same token as the feed).
     #[serde(default)]
     pub calendar: String,
+    /// They may create parties on the site.
+    #[serde(default)]
+    pub can_create_events: bool,
+    /// The host who added them on the site, if one did.
+    #[serde(default)]
+    pub added_by: Option<i64>,
+    /// A host-added guest who hasn't opened their (one-time) first link yet.
+    #[serde(default)]
+    pub link_unclaimed: bool,
+}
+
+/// Body of `POST /guests/{id}/event-creation`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EventCreation {
+    pub allowed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -188,6 +203,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/guests.csv", get(event_guests_csv))
         .route("/invites", post(invite))
         .route("/guests/{id}/rotate-link", post(rotate_link))
+        .route("/guests/{id}/event-creation", post(set_event_creation))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .with_state(state)
 }
@@ -234,6 +250,7 @@ async fn create_event(
                     location: new.location.trim(),
                     description: new.description.trim(),
                     host_ids: &new.host_ids,
+                    created_by: None,
                 },
             )
         })
@@ -616,10 +633,26 @@ fn guest_link(state: &AppState, g: data::Guest) -> GuestLink {
         link: state.invite_link(&g.token),
         feed: state.feed_link(&g.feed_token),
         calendar: state.calendar_link(&g.feed_token),
+        can_create_events: g.can_create_events,
+        added_by: g.added_by,
+        link_unclaimed: g.needs_claim(),
         guest_id: g.id,
         name: g.name,
         email: g.email,
     }
+}
+
+/// Lets a guest create parties on the site, or stops them.
+async fn set_event_creation(
+    State(state): State<AppState>,
+    Path(guest_id): Path<i64>,
+    Json(body): Json<EventCreation>,
+) -> Result<Json<GuestLink>, ApiError> {
+    let guest = state
+        .db(move |c| data::set_can_create_events(c, guest_id, body.allowed))
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("no guest with id {guest_id}")))?;
+    Ok(Json(guest_link(&state, guest)))
 }
 
 // ---- errors ----

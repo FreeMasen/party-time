@@ -9,7 +9,10 @@
 
 {% block header %}
 <h1>Party Party Party</h1>
-<p>Hi {{ guest.name }}!</p>
+<p>Hi {{ guest.name }}! <a href="/me">Your link and settings</a></p>
+{% if guest.can_create_events %}
+<p><a class="{{ cls.button }}" href="/events/new">Plan a party</a></p>
+{% endif %}
 {% endblock %}
 
 {% block content %}

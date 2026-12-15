@@ -32,6 +32,10 @@
 {#- Hosts only: everyone invited and how they answered. -#}
 <section id="guest-list" class="guest-list">
     <h2>Guest list</h2>
+    {% if guest_list.rows | length == 1 %}
+    <p class="guest-list-empty"><strong>Only you're invited so far.</strong> Add people below with their email
+        addresses.</p>
+    {% endif %}
     <p class="{{ cls.muted }}">
         {{ guest_list.rows | length }} invited{% if guest_list.no_reply %}, {{ guest_list.no_reply }} still to reply{% endif %}.
         Only hosts see this.
@@ -58,6 +62,18 @@
         </table>
     </div>
     <p><a class="{{ cls.button }}" href="/events/{{ invite.id }}/guests.csv" download>Download guest list (CSV)</a></p>
+    {% if not invite.over and not invite.cancelled %}
+    <form id="invite" method="post" action="/events/{{ invite.id }}/invite" class="invite-form">
+        <h3>Invite people</h3>
+        <label>
+            <span>One person per line: <code>Name &lt;email&gt;</code> or <code>Name, email</code>.
+                For people already on the site, the email alone is enough.</span>
+            <textarea name="people" class="{{ cls.textarea }}" rows="4" required
+                placeholder="Sam Rivera <sam@example.com>"></textarea>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Invite</button>
+    </form>
+    {% endif %}
 </section>
 {% endif %}
 

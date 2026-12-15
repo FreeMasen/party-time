@@ -90,6 +90,25 @@ CREATE TABLE IF NOT EXISTS event_changes (
     note       VARCHAR NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS event_changes_event_idx ON event_changes (event_id);
+
+-- Guests the admin lets plan their own parties on the site
+-- (`party-time guest allow-events`).
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS can_create_events BOOLEAN DEFAULT false;
+
+-- Who made the event on the site; NULL when the admin made it with the CLI.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS created_by BIGINT;
+
+-- The host who invited this guest from the event page; NULL for the admin.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS invited_by BIGINT;
+
+-- Guests a host added on the site (NULL: added by the admin). A host saw
+-- their first link, so it works once: opening it swaps in a fresh token
+-- (`claimed_at`, UTC) that only the guest's browser has. They may also fix
+-- the name the host typed.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS added_by BIGINT;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP;
+-- When the guest last made themselves a new link (UTC), for the rate limit.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_rotated_at TIMESTAMP;
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -214,6 +233,8 @@ pub fn initialize(c: &mut Connection, host: HostSpec) -> anyhow::Result<InitOutc
         "INSERT INTO settings (key, value) VALUES (?, ?)",
         params![DEFAULT_HOST_KEY, host.id.to_string()],
     )?;
+    // The admin can always plan parties on the site too.
+    t.execute("UPDATE guests SET can_create_events = true WHERE id = ?", [host.id])?;
     let orphans = hostless_events(&t)?;
     for event_id in &orphans {
         make_host(&t, *event_id, host.id)?;
@@ -423,13 +444,36 @@ pub struct Guest {
     /// Read-only secret for the guest's Atom feed URL.
     #[serde(skip_serializing, default)]
     pub feed_token: String,
+    /// The admin lets them create parties on the site.
+    #[serde(default)]
+    pub can_create_events: bool,
+    /// The host who added them on the site; `None` if the admin did.
+    #[serde(default)]
+    pub added_by: Option<i64>,
+    /// They've opened their first link (only tracked for host-added guests).
+    #[serde(default)]
+    pub claimed: bool,
 }
 
-const GUEST_COLS: &str = "id, name, email, token, feed_token";
+impl Guest {
+    /// Host-added guests haven't been named by the admin, so they may fix it.
+    pub fn can_rename(&self) -> bool {
+        self.added_by.is_some()
+    }
+
+    /// Their current link was seen by the host who added them.
+    pub fn needs_claim(&self) -> bool {
+        self.added_by.is_some() && !self.claimed
+    }
+}
+
+const GUEST_COLS: &str =
+    "id, name, email, token, feed_token, coalesce(can_create_events, false), added_by, claimed_at IS NOT NULL";
 /// `GUEST_COLS` for a query that aliases `guests` as `g`.
-const GUEST_COLS_G: &str = "g.id, g.name, g.email, g.token, g.feed_token";
+const GUEST_COLS_G: &str = "g.id, g.name, g.email, g.token, g.feed_token, coalesce(g.can_create_events, false), \
+     g.added_by, g.claimed_at IS NOT NULL";
 /// How many columns `guest_from_row` reads; later columns start here.
-const GUEST_COL_COUNT: usize = 5;
+const GUEST_COL_COUNT: usize = 8;
 
 fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
     Ok(Guest {
@@ -438,6 +482,9 @@ fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
         email: r.get(2)?,
         token: r.get(3)?,
         feed_token: r.get(4)?,
+        can_create_events: r.get(5)?,
+        added_by: r.get(6)?,
+        claimed: r.get(7)?,
     })
 }
 
@@ -479,6 +526,8 @@ pub struct NewEventRow<'a> {
     pub description: &'a str,
     /// Guest IDs of the hosts. Empty means just the default host.
     pub host_ids: &'a [i64],
+    /// The guest who made it on the site (`None`: the admin, via the CLI).
+    pub created_by: Option<i64>,
 }
 
 pub enum CreateEvent {
@@ -506,14 +555,15 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
         }
     }
     let id: i64 = t.query_row(
-        "INSERT INTO events (title, starts_at, ends_at, location, description) \
-         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?) RETURNING id",
+        "INSERT INTO events (title, starts_at, ends_at, location, description, created_by) \
+         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?) RETURNING id",
         params![
             new.title,
             new.starts_at.to_string(),
             new.ends_at.map(|e| e.to_string()),
             new.location,
             new.description,
+            new.created_by,
         ],
         |r| r.get(0),
     )?;
@@ -641,6 +691,102 @@ fn invite_in(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<boo
         params![event_id, guest_id, utc_civil(crate::clock::now()).to_string()],
     )?;
     Ok(inserted == 1)
+}
+
+/// One person a host typed into "Invite people": an email, and a name for
+/// anyone who isn't a guest yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInviteRow {
+    pub line: usize,
+    pub name: Option<String>,
+    pub email: String,
+}
+
+pub struct HostInvited {
+    pub guest: Guest,
+    /// A new guest made for this invitation: the host sends them their link.
+    pub created: bool,
+    pub already_invited: bool,
+}
+
+pub enum HostInviteOutcome {
+    Done(Vec<HostInvited>),
+    /// Not invited, or invited but not a host: same answer, so it doesn't
+    /// reveal the event.
+    NotHost,
+    /// Over or cancelled: nothing to invite people to.
+    Closed,
+    /// Nothing was changed; the message names the line at fault.
+    Rejected(String),
+}
+
+/// Invites people to an event on behalf of one of its hosts, matching them
+/// by email (case-insensitively) and creating guests for new emails. All
+/// or nothing.
+pub fn host_invite(
+    c: &mut Connection,
+    event_id: i64,
+    host_id: i64,
+    rows: &[HostInviteRow],
+    now: DateTime,
+) -> anyhow::Result<HostInviteOutcome> {
+    let t = c.transaction()?;
+    let state: Option<(bool, bool, bool)> = t
+        .query_row(
+            &format!(
+                "SELECT coalesce(i.host, false), e.cancelled_at IS NOT NULL, {OVER_AT} <= CAST(? AS TIMESTAMP) \
+                 FROM invitations i JOIN events e ON e.id = i.event_id \
+                 WHERE i.event_id = ? AND i.guest_id = ?"
+            ),
+            params![now.to_string(), event_id, host_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match state {
+        None | Some((false, _, _)) => return Ok(HostInviteOutcome::NotHost),
+        Some((true, cancelled, over)) if cancelled || over => return Ok(HostInviteOutcome::Closed),
+        Some(_) => {}
+    }
+    let mut done = Vec::with_capacity(rows.len());
+    for row in rows {
+        let existing = t
+            .query_row(
+                &format!("SELECT {GUEST_COLS} FROM guests WHERE lower(email) = lower(?) ORDER BY id LIMIT 1"),
+                [&row.email],
+                guest_from_row,
+            )
+            .optional()?;
+        let (guest, created) = match existing {
+            Some(g) => (g, false),
+            None => {
+                let Some(name) = row.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+                    return Ok(HostInviteOutcome::Rejected(format!(
+                        "Line {}: {} isn't on the site yet, so add their name too, like \"Their Name <{}>\".",
+                        row.line, row.email, row.email
+                    )));
+                };
+                match create_guest_in(&t, name, Some(&row.email))? {
+                    CreateGuest::Created(g) => {
+                        let g = t.query_row(
+                            &format!("UPDATE guests SET added_by = ? WHERE id = ? RETURNING {GUEST_COLS}"),
+                            params![host_id, g.id],
+                            guest_from_row,
+                        )?;
+                        (g, true)
+                    }
+                    CreateGuest::EmailTaken(g) => (g, false),
+                }
+            }
+        };
+        let inserted = t.execute(
+            "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at, invited_by) \
+             VALUES (?, ?, CAST(? AS TIMESTAMP), ?)",
+            params![event_id, guest.id, utc_civil(crate::clock::now()).to_string(), host_id],
+        )?;
+        done.push(HostInvited { guest, created, already_invited: inserted == 0 });
+    }
+    t.commit()?;
+    Ok(HostInviteOutcome::Done(done))
 }
 
 /// One guest to import: matched by ID, then email, then (unique) name, and
@@ -1058,6 +1204,88 @@ pub fn comments_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<V
 }
 
 /// Gives a guest a new token, which kills their old link.
+/// Lets a guest create parties on the site, or stops them. Parties they
+/// already made are unaffected.
+pub fn set_can_create_events(c: &mut Connection, guest_id: i64, allowed: bool) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(
+            &format!("UPDATE guests SET can_create_events = ? WHERE id = ? RETURNING {GUEST_COLS}"),
+            params![allowed, guest_id],
+            guest_from_row,
+        )
+        .optional()?)
+}
+
+/// The first time a host-added guest opens their link, swaps in a token
+/// the host never saw. Returns `None` if it was already claimed (by
+/// someone), so the caller treats the old link as used up.
+pub fn claim_link(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(
+            &format!(
+                "UPDATE guests SET token = ?, claimed_at = CAST(? AS TIMESTAMP) \
+                 WHERE id = ? AND added_by IS NOT NULL AND claimed_at IS NULL RETURNING {GUEST_COLS}"
+            ),
+            params![new_token(), utc_civil(crate::clock::now()).to_string(), guest_id],
+            guest_from_row,
+        )
+        .optional()?)
+}
+
+/// How often a guest may make themselves a new link.
+pub const SELF_ROTATE_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
+
+pub enum SelfRotate {
+    /// New invite link and new feed/calendar token.
+    Done(Guest),
+    /// Try again after this long.
+    TooSoon(jiff::SignedDuration),
+}
+
+/// A guest replacing their own link (and feed/calendar address), at most
+/// once every `SELF_ROTATE_EVERY`.
+pub fn self_rotate(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<SelfRotate>> {
+    let t = c.transaction()?;
+    let last: Option<Option<String>> = t
+        .query_row(
+            &format!("SELECT strftime(token_rotated_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            [guest_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(last) = last else {
+        return Ok(None);
+    };
+    let now = crate::clock::now();
+    if let Some(last) = last.and_then(|l| l.parse::<DateTime>().ok()).and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()) {
+        let since = now.duration_since(last.timestamp());
+        if since < SELF_ROTATE_EVERY {
+            return Ok(Some(SelfRotate::TooSoon(SELF_ROTATE_EVERY - since)));
+        }
+    }
+    let guest = t.query_row(
+        &format!(
+            "UPDATE guests SET token = ?, feed_token = ?, token_rotated_at = CAST(? AS TIMESTAMP) \
+             WHERE id = ? RETURNING {GUEST_COLS}"
+        ),
+        params![new_token(), new_token(), utc_civil(now).to_string(), guest_id],
+        guest_from_row,
+    )?;
+    t.commit()?;
+    Ok(Some(SelfRotate::Done(guest)))
+}
+
+/// Host-added guests fixing their own name. False for admin-added guests.
+pub fn rename_self(c: &mut Connection, guest_id: i64, name: &str) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(
+            &format!("UPDATE guests SET name = ? WHERE id = ? AND added_by IS NOT NULL RETURNING {GUEST_COLS}"),
+            params![name, guest_id],
+            guest_from_row,
+        )
+        .optional()?)
+}
+
 pub fn rotate_token(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
     Ok(c
         .query_row(

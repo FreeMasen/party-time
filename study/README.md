@@ -21,7 +21,10 @@ It needs only Python 3.11+ and cargo. A run takes under a minute.
   build production with this feature.
 - **Real actions.** Maya, the admin, uses the CLI. She adds the group
   and each party's guest list with `guest import`, creates parties with
-  `event add`, mail-merges invite links and change notices from
+  `event add` (for friends who can't yet create their own), lets keen
+  hosts use the site's "Plan a party" form with `guest allow-events`,
+  adds co-hosts with `host add`, fixes a used-up link with `rotate-link`,
+  mail-merges invite links and change notices from
   `guest export`, moves and cancels parties with `event edit` and
   `event cancel`, and takes a monthly `snapshot`. Everyone else uses the
   website over HTTP, with one cookie jar per device. Hosts check their
@@ -31,6 +34,10 @@ It needs only Python 3.11+ and cargo. A run takes under a minute.
   (Apple) or once or twice a day (Google). Every fetch is checked for
   correct times, cancellations and the surprise party staying hidden. Blocked RSVPs (409), lost-cookie 404s, banners and
   privacy checks all come from the server's actual responses.
+- **Hosts invite their own guests** by email from the party page. Three
+  newcomers (`NEWCOMERS`) join that way mid-year and claim their one-time
+  link. `LINK_TESTER` is the host who opens a newcomer's link before sending
+  it, and `SELF_ROTATOR` is the guest who makes themselves a new link.
 - **Simulated people.** `PERSONAS` defines 12 friends and 6 partners or
   plus-ones. Each persona's traits decide behavior:
   - how they hear about invites: feed, a weekly look at the site, or only

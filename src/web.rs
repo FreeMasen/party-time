@@ -30,10 +30,15 @@ pub fn router(state: AppState) -> Router {
         .route("/i/{token}", get(accept_invite))
         .route("/events", get(events))
         .route("/events/past", get(past_events))
+        .route("/events/new", get(new_event_form).post(create_event))
+        .route("/me", get(me_page))
+        .route("/me/rotate", post(me_rotate))
+        .route("/me/name", post(me_rename))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
+        .route("/events/{id}/invite", post(host_invite))
         .route("/feed/{token}", get(feed))
         .route("/calendar/{file}", get(calendar))
         // Only stylesheets are served from disk, so nothing else in
@@ -75,7 +80,24 @@ async fn accept_invite(
     let Some(guest) = guest else {
         return Ok(unknown_guest(jar));
     };
-    let cookie = Cookie::build((GUEST_COOKIE, guest.token))
+    // A host saw this guest's first link, so it works once: the guest gets
+    // a token the host never saw, and is shown it to save.
+    if guest.needs_claim() {
+        let guest_id = guest.id;
+        let claimed = state.db(move |c| data::claim_link(c, guest_id)).await?;
+        let Some(claimed) = claimed else {
+            // Claimed a moment ago by another request: the old link is spent.
+            return Ok(unknown_guest(jar));
+        };
+        tracing::info!("guest {} claimed their link", claimed.id);
+        return Ok(signed_in(&state, jar, &claimed.token, "/me?welcome=1"));
+    }
+    Ok(signed_in(&state, jar, &guest.token, "/events"))
+}
+
+/// Stores the guest's token in the cookie and redirects to `to`.
+fn signed_in(state: &AppState, jar: CookieJar, token: &str, to: &str) -> Response {
+    let cookie = Cookie::build((GUEST_COOKIE, token.to_string()))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -84,12 +106,103 @@ async fn accept_invite(
         .build();
     // Redirecting drops the token from the address bar; no-referrer keeps it
     // out of Referer headers sent to the CSS CDN.
-    Ok((
-        jar.add(cookie),
-        [(header::REFERRER_POLICY, "no-referrer")],
-        Redirect::to("/events"),
-    )
-        .into_response())
+    (jar.add(cookie), [(header::REFERRER_POLICY, "no-referrer")], Redirect::to(to)).into_response()
+}
+
+// ---- the guest's own link and name -------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct MeQuery {
+    welcome: Option<String>,
+    rotated: Option<String>,
+    renamed: Option<String>,
+}
+
+async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let notice = if q.welcome.is_some() {
+        Some("welcome")
+    } else if q.rotated.is_some() {
+        Some("rotated")
+    } else if q.renamed.is_some() {
+        Some("renamed")
+    } else {
+        None
+    };
+    render_me(&state, &guest, notice, None)
+}
+
+fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+    let failed = error.is_some();
+    let mut resp = render(
+        state,
+        "me.html",
+        minijinja::context! {
+            guest => Serde(guest),
+            link => state.invite_link(&guest.token),
+            feed_url => state.feed_link(&guest.feed_token),
+            calendar_url => state.calendar_link(&guest.feed_token),
+            can_rename => guest.can_rename(),
+            notice => notice,
+            error => error,
+            rotate_minutes => data::SELF_ROTATE_EVERY.as_mins(),
+            max_name => MAX_NAME_CHARS,
+        },
+    )?;
+    if failed {
+        *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    // The page shows the guest's login link.
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(resp)
+}
+
+/// A new link for the guest: the old one, other devices' cookies and the
+/// old feed/calendar addresses stop working.
+async fn me_rotate(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    match state.db(move |c| data::self_rotate(c, guest_id)).await? {
+        None => Ok(unknown_guest(jar)),
+        Some(data::SelfRotate::Done(new)) => {
+            tracing::info!("guest {guest_id} made themselves a new link");
+            Ok(signed_in(&state, jar, &new.token, "/me?rotated=1"))
+        }
+        Some(data::SelfRotate::TooSoon(wait)) => {
+            let mins = (wait.as_secs() + 59) / 60;
+            let when = if mins <= 1 { "a minute".to_string() } else { format!("{mins} minutes") };
+            render_me(&state, &guest, None, Some(format!("You made a new link just now. You can make another in {when}.")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct NameForm {
+    #[serde(default)]
+    name: String,
+}
+
+/// Lets guests a host added fix the name the host typed.
+async fn me_rename(State(state): State<AppState>, jar: CookieJar, Form(form): Form<NameForm>) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    if !guest.can_rename() {
+        return render_me(&state, &guest, None, Some("Your name was set by the person who runs this site. Ask them to change it.".into()));
+    }
+    let name = form.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return render_me(&state, &guest, None, Some(format!("Your name needs 1 to {MAX_NAME_CHARS} characters.")));
+    }
+    let guest_id = guest.id;
+    match state.db(move |c| data::rename_self(c, guest_id, &name)).await? {
+        Some(_) => Ok(Redirect::to("/me?renamed=1").into_response()),
+        None => Ok(unknown_guest(jar)),
+    }
 }
 
 /// Events that have been over for longer than this are left off the first
@@ -785,6 +898,305 @@ fn back_to_list(event_id: i64) -> Response {
     Redirect::to(&format!("/events#event-{event_id}")).into_response()
 }
 
+// ---- hosts inviting people by email ---------------------------------------
+
+const MAX_INVITES_AT_ONCE: usize = 50;
+const MAX_NAME_CHARS: usize = 100;
+
+#[derive(Deserialize)]
+struct InviteForm {
+    #[serde(default)]
+    people: String,
+}
+
+/// One line of the result page.
+#[derive(Serialize)]
+struct InviteResultRow {
+    name: String,
+    email: String,
+    /// Only for guests created just now, whose link the host must send.
+    link: Option<String>,
+}
+
+/// A host invites people to their party by email. People already on the
+/// site are matched by email; new emails become new guests, and the host
+/// gets their link to send, since the site doesn't send email itself.
+/// Existing guests' links are never shown: they're logins to every party
+/// that guest is invited to.
+async fn host_invite(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Form(form): Form<InviteForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    let Some(invite) = invite.filter(|i| i.is_host) else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let title = invite.event.title.clone();
+    let rows = match parse_invite_lines(&form.people) {
+        Ok(rows) => rows,
+        Err(message) => return invite_result(&state, event_id, &title, &form.people, Some(message), Vec::new()),
+    };
+    let now = state.now().datetime();
+    let outcome = state.db(move |c| data::host_invite(c, event_id, guest_id, &rows, now)).await?;
+    let done = match outcome {
+        data::HostInviteOutcome::Done(done) => done,
+        data::HostInviteOutcome::NotHost => return Ok(ErrorPage::not_found().into_response()),
+        data::HostInviteOutcome::Closed => {
+            let msg = "This party is over or cancelled, so there's nothing to invite people to.";
+            return invite_result(&state, event_id, &title, &form.people, Some(msg.into()), Vec::new());
+        }
+        data::HostInviteOutcome::Rejected(msg) => {
+            return invite_result(&state, event_id, &title, &form.people, Some(msg), Vec::new());
+        }
+    };
+    tracing::info!("guest {guest_id} invited {} people to event {event_id}", done.len());
+    invite_result(&state, event_id, &title, "", None, done)
+}
+
+fn invite_result(
+    state: &AppState,
+    event_id: i64,
+    title: &str,
+    people: &str,
+    error: Option<String>,
+    done: Vec<data::HostInvited>,
+) -> Result<Response, WebError> {
+    let row = |d: &data::HostInvited, link: bool| InviteResultRow {
+        name: d.guest.name.clone(),
+        email: d.guest.email.clone().unwrap_or_default(),
+        link: link.then(|| state.invite_link(&d.guest.token)),
+    };
+    let created: Vec<_> = done.iter().filter(|d| d.created).map(|d| row(d, true)).collect();
+    let invited: Vec<_> = done.iter().filter(|d| !d.created && !d.already_invited).map(|d| row(d, false)).collect();
+    let already: Vec<_> = done.iter().filter(|d| d.already_invited).map(|d| row(d, false)).collect();
+    let failed = error.is_some();
+    let mut resp = render(
+        state,
+        "invite_result.html",
+        minijinja::context! {
+            event_id => event_id,
+            title => title,
+            people => people,
+            error => error,
+            created => Serde(created),
+            invited => Serde(invited),
+            already => Serde(already),
+            max_invites => MAX_INVITES_AT_ONCE,
+        },
+    )?;
+    if failed {
+        *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(resp)
+}
+
+/// Reads the "Invite people" box: one person per line, as
+/// `Name <email>`, `Name, email` (either order) or just `email`.
+fn parse_invite_lines(text: &str) -> Result<Vec<data::HostInviteRow>, String> {
+    let mut rows: Vec<data::HostInviteRow> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        let l = raw.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let (name, email) = if let Some((name, rest)) = l.rsplit_once('<')
+            && let Some(email) = rest.trim().strip_suffix('>')
+        {
+            (Some(name), email)
+        } else if let Some((a, b)) = l.split_once(',') {
+            if b.contains('@') { (Some(a), b) } else { (Some(b), a) }
+        } else {
+            (None, l)
+        };
+        let email = email.trim();
+        if !looks_like_email(email) {
+            return Err(format!("Line {line}: \"{l}\" doesn't have a valid email address."));
+        }
+        let name = name.map(|n| n.trim().trim_matches('"').trim().to_string()).filter(|n| !n.is_empty());
+        if name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME_CHARS) {
+            return Err(format!("Line {line}: keep names under {MAX_NAME_CHARS} characters."));
+        }
+        if rows.iter().any(|r| r.email.eq_ignore_ascii_case(email)) {
+            continue;
+        }
+        rows.push(data::HostInviteRow { line, name, email: email.to_string() });
+    }
+    if rows.is_empty() {
+        return Err("Add at least one person: a name and email on each line.".into());
+    }
+    if rows.len() > MAX_INVITES_AT_ONCE {
+        return Err(format!("Invite up to {MAX_INVITES_AT_ONCE} people at a time."));
+    }
+    Ok(rows)
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let Some((local, domain)) = s.rsplit_once('@') else {
+        return false;
+    };
+    s.len() <= 254
+        && !local.is_empty()
+        && !s.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | '"'))
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+// ---- guests planning their own parties ---------------------------------------
+
+const MAX_TITLE_CHARS: usize = 120;
+const MAX_LOCATION_CHARS: usize = 200;
+const MAX_DESCRIPTION_CHARS: usize = 5000;
+
+/// What the "Plan a party" form sends (and gets back to fix a mistake).
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct NewEventForm {
+    #[serde(default)]
+    title: String,
+    /// From `<input type="datetime-local">`: "2027-07-03T18:00".
+    #[serde(default)]
+    starts: String,
+    /// Optional, same format; empty for none.
+    #[serde(default)]
+    ends: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    if !guest.can_create_events {
+        return Ok(ErrorPage::cannot_create_events().into_response());
+    }
+    render_new_event(&state, &guest, &NewEventForm::default(), None)
+}
+
+fn render_new_event(
+    state: &AppState,
+    guest: &data::Guest,
+    form: &NewEventForm,
+    error: Option<String>,
+) -> Result<Response, WebError> {
+    let now = state.now().datetime();
+    let failed = error.is_some();
+    let mut resp = render(
+        state,
+        "new_event.html",
+        minijinja::context! {
+            guest => Serde(guest),
+            form => Serde(form),
+            error => error,
+            // The earliest start the date picker offers.
+            min_start => now.strftime("%Y-%m-%dT%H:%M").to_string(),
+            max_title => MAX_TITLE_CHARS,
+            max_location => MAX_LOCATION_CHARS,
+            max_description => MAX_DESCRIPTION_CHARS,
+        },
+    )?;
+    if failed {
+        *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(resp)
+}
+
+/// Creates a party for a guest the admin allowed to; they become its host.
+async fn create_event(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<NewEventForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    if !guest.can_create_events {
+        return Ok(ErrorPage::cannot_create_events().into_response());
+    }
+    let parsed = match validate_new_event(&form, state.now().datetime()) {
+        Ok(parsed) => parsed,
+        Err(message) => return render_new_event(&state, &guest, &form, Some(message)),
+    };
+    let guest_id = guest.id;
+    let outcome = state
+        .db(move |c| {
+            data::create_event(
+                c,
+                data::NewEventRow {
+                    title: &parsed.title,
+                    starts_at: parsed.starts_at,
+                    ends_at: parsed.ends_at,
+                    location: &parsed.location,
+                    description: &parsed.description,
+                    host_ids: &[guest_id],
+                    created_by: Some(guest_id),
+                },
+            )
+        })
+        .await?;
+    match outcome {
+        data::CreateEvent::Created(event) => {
+            tracing::info!("guest {guest_id} created event {} ({})", event.id, event.title);
+            Ok(back_to_event_page(event.id, ""))
+        }
+        // The host is the guest themselves, who exists.
+        data::CreateEvent::NoSuchHost(_) | data::CreateEvent::NoDefaultHost => {
+            Ok(ErrorPage::internal().into_response())
+        }
+    }
+}
+
+struct ValidEvent {
+    title: String,
+    starts_at: DateTime,
+    ends_at: Option<DateTime>,
+    location: String,
+    description: String,
+}
+
+/// Checks the form, with messages written for the guest filling it in.
+fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, String> {
+    let title = form.title.trim().to_string();
+    if title.is_empty() {
+        return Err("Give your party a name.".into());
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!("Keep the name under {MAX_TITLE_CHARS} characters."));
+    }
+    let parse = |s: &str| s.trim().parse::<DateTime>();
+    let starts_at = parse(&form.starts).map_err(|_| "Pick a date and start time.".to_string())?;
+    if starts_at <= now {
+        return Err("The start time has already passed. Pick a time in the future.".into());
+    }
+    let ends_at = if form.ends.trim().is_empty() {
+        None
+    } else {
+        let end = parse(&form.ends).map_err(|_| "The end time isn't a valid date and time.".to_string())?;
+        if end <= starts_at {
+            return Err("The party has to end after it starts.".into());
+        }
+        Some(end)
+    };
+    let location = form.location.trim().to_string();
+    if location.chars().count() > MAX_LOCATION_CHARS {
+        return Err(format!("Keep the location under {MAX_LOCATION_CHARS} characters."));
+    }
+    let description = form.description.trim().to_string();
+    if description.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(format!("Keep the description under {MAX_DESCRIPTION_CHARS} characters."));
+    }
+    Ok(ValidEvent { title, starts_at, ends_at, location, description })
+}
+
 /// Back to the event's own page, optionally at an anchor.
 fn back_to_event_page(event_id: i64, anchor: &str) -> Response {
     Redirect::to(&format!("/events/{event_id}{anchor}")).into_response()
@@ -919,6 +1331,16 @@ impl ErrorPage {
         }
     }
 
+    fn cannot_create_events() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            template: "error.html",
+            title: "You can't plan parties here yet".into(),
+            message: "Ask the person who runs this site to let you create parties.".into(),
+            back: Some(("/events".into(), "Back to your parties".into())),
+        }
+    }
+
     fn event_over(event_id: i64) -> Self {
         Self {
             status: StatusCode::CONFLICT,
@@ -1001,5 +1423,64 @@ impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         tracing::error!("request failed: {:#}", self.0);
         ErrorPage::internal().into_response()
+    }
+}
+
+#[cfg(test)]
+mod new_event_tests {
+    use super::*;
+
+    fn form(title: &str, starts: &str, ends: &str) -> NewEventForm {
+        NewEventForm { title: title.into(), starts: starts.into(), ends: ends.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn validates_the_form() {
+        let now: DateTime = "2027-01-01T12:00".parse().unwrap();
+        let ok = validate_new_event(&form(" Game night ", "2027-02-01T19:00", ""), now).unwrap();
+        assert_eq!(ok.title, "Game night");
+        assert_eq!(ok.ends_at, None);
+        let ok = validate_new_event(&form("Game night", "2027-02-01T19:00", "2027-02-01T23:30"), now).unwrap();
+        assert!(ok.ends_at.is_some());
+        assert!(validate_new_event(&form("", "2027-02-01T19:00", ""), now).is_err());
+        assert!(validate_new_event(&form("Game night", "", ""), now).is_err());
+        assert!(validate_new_event(&form("Game night", "2026-12-01T19:00", ""), now).is_err(), "in the past");
+        assert!(validate_new_event(&form("Game night", "2027-02-01T19:00", "2027-02-01T18:00"), now).is_err());
+        assert!(validate_new_event(&form(&"x".repeat(MAX_TITLE_CHARS + 1), "2027-02-01T19:00", ""), now).is_err());
+    }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_invite_box() {
+        let rows = parse_invite_lines(
+            "Sam Rivera <Sam@Example.test>\n\n  Lena Novak, lena@example.test\nmei@example.test, Mei Chen\nana@example.test\nsam@example.test\n",
+        )
+        .unwrap();
+        let got: Vec<_> = rows.iter().map(|r| (r.line, r.name.as_deref(), r.email.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, Some("Sam Rivera"), "Sam@Example.test"),
+                (3, Some("Lena Novak"), "lena@example.test"),
+                (4, Some("Mei Chen"), "mei@example.test"),
+                (5, None, "ana@example.test"),
+            ],
+            "the repeat of Sam's email (any case) is dropped"
+        );
+        assert_eq!(parse_invite_lines("\"Ben O.\" <ben@example.test>").unwrap()[0].name.as_deref(), Some("Ben O."));
+    }
+
+    #[test]
+    fn rejects_bad_lines() {
+        assert!(parse_invite_lines("").is_err());
+        assert!(parse_invite_lines("Sam Rivera").is_err());
+        assert!(parse_invite_lines("Sam <sam@localhost>").is_err());
+        assert!(parse_invite_lines("Sam <sam @example.test>").is_err());
+        let many: String = (0..=MAX_INVITES_AT_ONCE).map(|i| format!("g{i}@example.test\n")).collect();
+        assert!(parse_invite_lines(&many).is_err());
     }
 }

@@ -236,3 +236,56 @@ html[data-fw="nes"][data-effective="dark"] body {
     font-family: monospace;
     font-size: 0.85em;
 }
+
+/* "Plan a party" form. */
+.new-event label {
+    display: block;
+    margin-bottom: 0.9rem;
+}
+.new-event label > span {
+    display: block;
+    margin-bottom: 0.25rem;
+}
+.new-event input[type="text"],
+.new-event textarea {
+    width: 100%;
+    box-sizing: border-box;
+}
+.form-error {
+    border-left: 0.3rem solid #c0392b;
+    background: color-mix(in srgb, #c0392b 12%, transparent);
+    padding: 0.6rem 0.9rem;
+    border-radius: 0.25rem;
+}
+
+/* Hosts' "Invite people" box and its results. */
+.invite-form label > span {
+    display: block;
+    margin-bottom: 0.25rem;
+}
+.invite-form textarea,
+.invite-link-row input {
+    width: 100%;
+    box-sizing: border-box;
+}
+.invite-link-row input {
+    font-family: monospace;
+    font-size: 0.85em;
+}
+
+/* The guest's "Your link" page. */
+.me-link input,
+.me-subscriptions input,
+.me-name input[type="text"] {
+    width: 100%;
+    box-sizing: border-box;
+}
+.me-link input,
+.me-subscriptions input {
+    font-family: monospace;
+    font-size: 0.85em;
+}
+.me-name label > span {
+    display: block;
+    margin-bottom: 0.25rem;
+}

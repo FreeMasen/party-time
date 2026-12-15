@@ -1,0 +1,62 @@
+{#- After a host uses "Invite people": who was invited, and the links to
+    send to people who are new to the site. On a mistake, the box again
+    with what they typed. -#}
+{% extends "base.html" %}
+
+{% block title %}Invite people · {{ title }} · {{ super() }}{% endblock %}
+
+{% block header %}
+<nav class="{{ cls.nav }}">
+    {% if cls.nav_left %}<div class="{{ cls.nav_left }}">{% endif %}
+    <a href="/events/{{ event_id }}">← Back to {{ title }}</a>
+    {% if cls.nav_left %}</div>{% endif %}
+</nav>
+<h1>Invite people to {{ title }}</h1>
+{% endblock %}
+
+{% block content %}
+{% if error %}
+<p class="form-error" role="alert"><strong>{{ error }}</strong></p>
+<form method="post" action="/events/{{ event_id }}/invite" class="invite-form">
+    <label>
+        <span>One person per line: <code>Name &lt;email&gt;</code> or <code>Name, email</code></span>
+        <textarea name="people" class="{{ cls.textarea }}" rows="8" required>{{ people }}</textarea>
+    </label>
+    <button type="submit" class="{{ cls.button }}">Invite</button>
+</form>
+{% else %}
+{% if created %}
+<section class="invite-new {{ cls.card }}">
+    <h2>New to the site: send them their link</h2>
+    <p>The site doesn't email anyone, so text or email each person their own link. Each link works once:
+        when they open it they get a fresh private link of their own, and this one stops working. Don't open
+        them yourself, or the person you send it to will be locked out.</p>
+    {% for row in created %}
+    <p class="invite-link-row">
+        <strong>{{ row.name }}</strong> <span class="{{ cls.muted }}">{{ row.email }}</span><br />
+        <input type="text" readonly value="{{ row.link }}" aria-label="Invite link for {{ row.name }}"
+            onfocus="this.select()" />
+    </p>
+    {% endfor %}
+</section>
+{% endif %}
+{% if invited %}
+<section class="invite-existing">
+    <h2>Invited</h2>
+    <p>These people are already on the site. The party is on their list the next time they look.</p>
+    <ul>
+        {% for row in invited %}<li>{{ row.name }} <span class="{{ cls.muted }}">{{ row.email }}</span></li>{% endfor %}
+    </ul>
+</section>
+{% endif %}
+{% if already %}
+<section class="invite-already">
+    <h2>Already invited</h2>
+    <ul>
+        {% for row in already %}<li>{{ row.name }} <span class="{{ cls.muted }}">{{ row.email }}</span></li>{% endfor %}
+    </ul>
+</section>
+{% endif %}
+<p><a class="{{ cls.button }}" href="/events/{{ event_id }}#guest-list">Back to the guest list</a></p>
+{% endif %}
+{% endblock %}

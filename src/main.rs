@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -227,6 +227,16 @@ enum GuestCommand {
     },
     /// List all guests with their IDs and links.
     List,
+    /// Let a guest plan their own parties on the site. They host whatever
+    /// they create.
+    AllowEvents {
+        /// The guest's ID (see `guest list`).
+        id: i64,
+    },
+    /// Stop a guest creating parties. Ones they already made stay.
+    DisallowEvents {
+        id: i64,
+    },
     /// Write guests as CSV for a mail merge: name, email and invite link
     /// for everyone, or one event's guest list with their answers too.
     ///
@@ -576,11 +586,27 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             for GuestSummary { guest: g, invitations } in guests {
                 let email = g.email.as_deref().unwrap_or("-");
                 let events = if invitations == 1 { "event" } else { "events" };
-                println!("{:>4}  {}  <{email}>  ({invitations} {events})", g.guest_id, g.name);
+                let creates = if g.can_create_events { "  [can create events]" } else { "" };
+                let added = match (g.added_by, g.link_unclaimed) {
+                    (Some(host), true) => format!("  [added by guest {host}; hasn't opened their link yet]"),
+                    (Some(host), false) => format!("  [added by guest {host}]"),
+                    (None, _) => String::new(),
+                };
+                println!("{:>4}  {}  <{email}>  ({invitations} {events}){creates}{added}", g.guest_id, g.name);
                 println!("      link: {}", g.link);
                 println!("      feed: {}", g.feed);
                 println!("      calendar: {}", g.calendar);
             }
+        }
+        Command::Guest(GuestCommand::AllowEvents { id }) => {
+            let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: true })?;
+            let site = g.link.rsplit_once("/i/").map_or(g.link.as_str(), |(base, _)| base);
+            println!("{} (guest {}) can now create parties at {site}/events/new.", g.name, g.guest_id);
+            println!("They host whatever they create, and can invite people by email from its page.");
+        }
+        Command::Guest(GuestCommand::DisallowEvents { id }) => {
+            let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: false })?;
+            println!("{} (guest {}) can no longer create parties. Parties they already made are unchanged.", g.name, g.guest_id);
         }
         Command::Guest(GuestCommand::Export { event, output }) => {
             let path = match event {

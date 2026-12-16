@@ -108,6 +108,17 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS added_by BIGINT;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP;
 -- When the guest last made themselves a new link (UTC), for the rate limit.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_rotated_at TIMESTAMP;
+
+-- With outgoing email on, a guest's new email address only takes effect
+-- once they open the link sent to it. One pending change per guest;
+-- `created_at` (UTC) expires it. The guest column rate-limits requests.
+CREATE TABLE IF NOT EXISTS email_changes (
+    token      VARCHAR PRIMARY KEY,
+    guest_id   BIGINT NOT NULL,
+    email      VARCHAR NOT NULL,
+    created_at TIMESTAMP NOT NULL
+);
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_change_requested_at TIMESTAMP;
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -1321,10 +1332,113 @@ pub fn update_guest(
     }
     if let Some(email) = email {
         t.execute("UPDATE guests SET email = ? WHERE id = ?", params![email, guest_id])?;
+        // An older confirmation link mustn't overwrite this later.
+        t.execute("DELETE FROM email_changes WHERE guest_id = ?", [guest_id])?;
     }
     let guest = get_guest(&t, guest_id)?.expect("checked above");
     t.commit()?;
     Ok(UpdateGuest::Updated(guest))
+}
+
+/// How long a confirmation link for a new email address works.
+pub const EMAIL_CHANGE_VALID: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+/// How often a guest can ask for one (each sends an email).
+pub const EMAIL_CHANGE_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(2);
+
+pub enum RequestEmailChange {
+    /// Send this token to the new address.
+    Pending { token: String },
+    /// Another guest has this address. (Callers answer exactly as for
+    /// `Pending`, so the form doesn't reveal who's on the site.)
+    Taken,
+    TooSoon(jiff::SignedDuration),
+    NotFound,
+}
+
+/// Records that a guest wants a new email address, replacing any earlier
+/// request of theirs. Rate-limited whether or not the address is taken.
+pub fn request_email_change(c: &mut Connection, guest_id: i64, email: &str) -> anyhow::Result<RequestEmailChange> {
+    let t = c.transaction()?;
+    let last: Option<Option<String>> = t
+        .query_row(
+            &format!("SELECT strftime(email_change_requested_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            [guest_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(last) = last else { return Ok(RequestEmailChange::NotFound) };
+    let now = crate::clock::now();
+    if let Some(last) = last.and_then(|l| l.parse::<DateTime>().ok()).and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()) {
+        let since = now.duration_since(last.timestamp());
+        if since < EMAIL_CHANGE_EVERY {
+            return Ok(RequestEmailChange::TooSoon(EMAIL_CHANGE_EVERY - since));
+        }
+    }
+    let now_utc = utc_civil(now).to_string();
+    t.execute(
+        "UPDATE guests SET email_change_requested_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+        params![now_utc, guest_id],
+    )?;
+    let taken = t
+        .query_row("SELECT 1 FROM guests WHERE lower(email) = lower(?) AND id <> ?", params![email, guest_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    let outcome = if taken {
+        RequestEmailChange::Taken
+    } else {
+        let token = new_token();
+        t.execute("DELETE FROM email_changes WHERE guest_id = ?", [guest_id])?;
+        t.execute(
+            "INSERT INTO email_changes (token, guest_id, email, created_at) VALUES (?, ?, ?, CAST(? AS TIMESTAMP))",
+            params![token, guest_id, email, now_utc],
+        )?;
+        RequestEmailChange::Pending { token }
+    };
+    t.commit()?;
+    Ok(outcome)
+}
+
+/// The guest and new address behind a confirmation link that still works.
+pub fn pending_email_change(c: &Connection, token: &str) -> anyhow::Result<Option<(Guest, String)>> {
+    let cutoff = utc_civil(crate::clock::now().checked_sub(EMAIL_CHANGE_VALID)?).to_string();
+    let row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT guest_id, email FROM email_changes WHERE token = ? AND created_at > CAST(? AS TIMESTAMP)",
+            params![token, cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((guest_id, email)) = row else { return Ok(None) };
+    Ok(get_guest(c, guest_id)?.map(|g| (g, email)))
+}
+
+pub enum ConfirmEmailChange {
+    Done(Guest),
+    /// Expired, already used, or never existed.
+    Invalid,
+    /// Someone else took the address since the link was sent.
+    Taken,
+}
+
+/// Opens a confirmation link: the address becomes the guest's. Single use.
+pub fn confirm_email_change(c: &mut Connection, token: &str) -> anyhow::Result<ConfirmEmailChange> {
+    let t = c.transaction()?;
+    let Some((guest, email)) = pending_email_change(&t, token)? else {
+        return Ok(ConfirmEmailChange::Invalid);
+    };
+    t.execute("DELETE FROM email_changes WHERE guest_id = ?", [guest.id])?;
+    let taken = t
+        .query_row("SELECT 1 FROM guests WHERE lower(email) = lower(?) AND id <> ?", params![email, guest.id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    let outcome = if taken {
+        ConfirmEmailChange::Taken
+    } else {
+        t.execute("UPDATE guests SET email = ? WHERE id = ?", params![email, guest.id])?;
+        ConfirmEmailChange::Done(get_guest(&t, guest.id)?.expect("just updated"))
+    };
+    t.commit()?;
+    Ok(outcome)
 }
 
 /// What `merge_guests` did (or, for a dry run, would do).
@@ -1396,6 +1510,7 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
     if removed.can_create_events {
         t.execute("UPDATE guests SET can_create_events = true WHERE id = ?", [keep])?;
     }
+    t.execute("DELETE FROM email_changes WHERE guest_id = ?", [other])?;
     t.execute("DELETE FROM guests WHERE id = ?", [other])?;
     let email_moved = kept.email.is_none() && removed.email.is_some();
     if email_moved {
@@ -1933,6 +2048,67 @@ mod guest_edit_tests {
         assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 10 AND guest_id = 1 AND response = 'maybe'"), 1);
         // The removed guest's address is free for someone else now.
         add_guest(&c, 4, "New", Some("maya@example.test"));
+    }
+
+    #[test]
+    fn email_change_waits_for_confirmation() {
+        let mut c = db();
+        add_guest(&c, 1, "Maya", Some("old@example.test"));
+        add_guest(&c, 2, "Theo", Some("theo@example.test"));
+        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "new@example.test").unwrap() else {
+            panic!()
+        };
+        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email.as_deref(), Some("old@example.test"));
+        let (g, email) = pending_email_change(&c, &token).unwrap().unwrap();
+        assert_eq!((g.id, email.as_str()), (1, "new@example.test"));
+        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Done(g) if g.email.as_deref() == Some("new@example.test")));
+        // Single use.
+        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Invalid));
+        assert!(matches!(confirm_email_change(&mut c, "nope").unwrap(), ConfirmEmailChange::Invalid));
+    }
+
+    #[test]
+    fn email_change_requests_are_rate_limited_even_when_taken() {
+        let mut c = db();
+        add_guest(&c, 1, "Maya", None);
+        add_guest(&c, 2, "Theo", Some("theo@example.test"));
+        assert!(matches!(request_email_change(&mut c, 1, "THEO@example.test").unwrap(), RequestEmailChange::Taken));
+        assert!(matches!(request_email_change(&mut c, 1, "free@example.test").unwrap(), RequestEmailChange::TooSoon(_)));
+        assert!(matches!(request_email_change(&mut c, 99, "x@example.test").unwrap(), RequestEmailChange::NotFound));
+    }
+
+    #[test]
+    fn email_change_links_expire_and_lose_races() {
+        let mut c = db();
+        add_guest(&c, 1, "Maya", None);
+        add_guest(&c, 2, "Theo", None);
+        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "shared@example.test").unwrap() else {
+            panic!()
+        };
+        // Someone else gets the address (the admin, say) before Maya clicks.
+        update_guest(&mut c, 2, None, Some(Some("shared@example.test"))).unwrap();
+        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Taken));
+        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email, None);
+
+        c.execute("UPDATE guests SET email_change_requested_at = NULL", []).unwrap();
+        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "maya@example.test").unwrap() else {
+            panic!()
+        };
+        c.execute("UPDATE email_changes SET created_at = created_at - INTERVAL 25 HOUR", []).unwrap();
+        assert!(pending_email_change(&c, &token).unwrap().is_none());
+        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Invalid));
+    }
+
+    #[test]
+    fn setting_an_email_directly_cancels_a_pending_change() {
+        let mut c = db();
+        add_guest(&c, 1, "Maya", None);
+        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "a@example.test").unwrap() else {
+            panic!()
+        };
+        update_guest(&mut c, 1, None, Some(Some("b@example.test"))).unwrap();
+        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Invalid));
+        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email.as_deref(), Some("b@example.test"));
     }
 
     #[test]

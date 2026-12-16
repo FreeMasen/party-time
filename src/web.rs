@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me/rotate", post(me_rotate))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
+        .route("/email/confirm/{token}", get(email_confirm_page).post(email_confirm))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
@@ -118,6 +119,8 @@ struct MeQuery {
     rotated: Option<String>,
     renamed: Option<String>,
     email: Option<String>,
+    #[serde(rename = "email-sent")]
+    email_sent: Option<String>,
 }
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
@@ -132,6 +135,8 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("renamed")
     } else if q.email.is_some() {
         Some("email")
+    } else if q.email_sent.is_some() {
+        Some("email-sent")
     } else {
         None
     };
@@ -152,6 +157,7 @@ fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error:
             error => error,
             rotate_minutes => data::SELF_ROTATE_EVERY.as_mins(),
             max_name => MAX_NAME_CHARS,
+            email_confirms => state.mailer.is_some(),
         },
     )?;
     if failed {
@@ -214,7 +220,13 @@ struct EmailForm {
 
 /// Hosts invite people already on the site by email, and the admin uses
 /// emails for mail merges; neither page shows them to others. Each address
-/// belongs to one guest, so a taken one is refused.
+/// belongs to one guest.
+///
+/// With outgoing email off, a change takes effect at once and a taken
+/// address is refused. With it on, the new address must confirm by email
+/// first, and the reply is the same whether or not the address is taken
+/// (its owner gets a heads-up instead), so the form can't be used to find
+/// out who's on the site.
 async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): Form<EmailForm>) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
@@ -224,23 +236,91 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
         Err(msg) => return render_me(&state, &guest, None, Some(msg.into())),
     };
     let guest_id = guest.id;
-    let set = email.clone();
-    match state.db(move |c| data::update_guest(c, guest_id, None, Some(set.as_deref()))).await? {
-        data::UpdateGuest::Updated(_) => Ok(Redirect::to("/me?email=1").into_response()),
-        data::UpdateGuest::NotFound => Ok(unknown_guest(jar)),
-        data::UpdateGuest::EmailTaken(_) => render_me(
-            &state,
-            &guest,
-            None,
-            Some(
-                "That email address belongs to another guest. If they're you too, ask whoever runs this site to \
-                 combine them."
-                    .into(),
+    let (Some(mailer), Some(new_email)) = (state.mailer.clone(), email.clone()) else {
+        // Email off, or removing the address: no confirmation needed.
+        return match state.db(move |c| data::update_guest(c, guest_id, None, Some(email.as_deref()))).await? {
+            data::UpdateGuest::Updated(_) => Ok(Redirect::to("/me?email=1").into_response()),
+            data::UpdateGuest::NotFound => Ok(unknown_guest(jar)),
+            data::UpdateGuest::EmailTaken(_) => render_me(
+                &state,
+                &guest,
+                None,
+                Some("That email address belongs to another guest. If they're you too, ask whoever runs this site to combine them.".into()),
+            ),
+        };
+    };
+    if guest.email.as_deref() == Some(new_email.as_str()) {
+        return Ok(Redirect::to("/me?email=1").into_response());
+    }
+    let addr = new_email.clone();
+    let site = state.site_name();
+    let (subject, body) = match state.db(move |c| data::request_email_change(c, guest_id, &addr)).await? {
+        data::RequestEmailChange::NotFound => return Ok(unknown_guest(jar)),
+        data::RequestEmailChange::TooSoon(wait) => {
+            let secs = wait.as_secs().max(1);
+            let when = if secs <= 60 { "a minute".to_string() } else { format!("{} minutes", (secs + 59) / 60) };
+            return render_me(&state, &guest, None, Some(format!("You asked for a change a moment ago. Try again in {when}.")));
+        }
+        data::RequestEmailChange::Pending { token } => (
+            format!("Confirm your email for {site}"),
+            format!(
+                "Hi {name},\n\n\
+                 To make this your email address on {site}, open this link within {hours} hours and press Confirm:\n\n\
+                 {url}/email/confirm/{token}\n\n\
+                 If you didn't ask for this, ignore this email; nothing changes.\n",
+                name = guest.name,
+                hours = data::EMAIL_CHANGE_VALID.as_hours(),
+                url = state.public_url,
             ),
         ),
+        data::RequestEmailChange::Taken => (
+            format!("Someone tried to use your email on {site}"),
+            format!(
+                "Hi,\n\n\
+                 Someone signed in to {site} tried to add this email address to their guest profile, but it \
+                 already belongs to you there. Nothing has changed.\n\n\
+                 If that was you, on another device or under another name, ask whoever runs {site} to combine \
+                 your guests. Otherwise you can ignore this email.\n"
+            ),
+        ),
+    };
+    if let Err(e) = mailer.send(&new_email, &subject, body).await {
+        tracing::error!("couldn't send email for guest {guest_id}: {e:#}");
+        return render_me(&state, &guest, None, Some("We couldn't send email just now. Try again later.".into()));
     }
+    Ok(Redirect::to("/me?email-sent=1").into_response())
 }
 
+/// The page behind a confirmation link. Opening the link only shows a
+/// button: mail scanners follow links, and mustn't confirm on someone's
+/// behalf.
+async fn email_confirm_page(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+    let pending = state.db(move |c| data::pending_email_change(c, &token)).await?;
+    let ctx = match pending {
+        Some((guest, email)) => minijinja::context! { state => "confirm", name => guest.name, email => email },
+        None => minijinja::context! { state => "invalid" },
+    };
+    Ok(private_page(render(&state, "email_confirm.html", ctx)?))
+}
+
+async fn email_confirm(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+    let ctx = match state.db(move |c| data::confirm_email_change(c, &token)).await? {
+        data::ConfirmEmailChange::Done(guest) => {
+            tracing::info!("guest {} confirmed a new email address", guest.id);
+            minijinja::context! { state => "done", name => guest.name, email => guest.email }
+        }
+        data::ConfirmEmailChange::Invalid => minijinja::context! { state => "invalid" },
+        data::ConfirmEmailChange::Taken => minijinja::context! { state => "taken" },
+    };
+    Ok(private_page(render(&state, "email_confirm.html", ctx)?))
+}
+
+/// Pages whose address is a secret: not cached, not sent on as a referrer.
+fn private_page(mut resp: Response) -> Response {
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
+}
 
 /// Events that have been over for longer than this are left off the first
 /// page load and fetched lazily as the guest scrolls.

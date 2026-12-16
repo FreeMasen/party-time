@@ -31,6 +31,8 @@ pub struct AppState {
     pub rsvp_grace: SignedDuration,
     /// The CSS framework pages load. Changed live by `party-time css set`.
     css: Arc<RwLock<CssChoice>>,
+    /// Outgoing email; None when it's off.
+    pub mailer: Option<Arc<crate::email::Mailer>>,
 }
 
 impl AppState {
@@ -55,6 +57,7 @@ impl AppState {
             tz,
             rsvp_grace,
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
+            mailer: None,
         };
         state.db(data::init).await?;
         if let Some(reason) = state.db(|c| data::not_ready_reason(c)).await? {
@@ -68,6 +71,18 @@ impl AppState {
             }
         }
         Ok(state)
+    }
+
+    /// The site's host name, e.g. "mashton.party", for emails.
+    pub fn site_name(&self) -> String {
+        let rest = self.public_url.split_once("://").map_or(&*self.public_url, |(_, r)| r);
+        rest.split(['/', ':']).next().unwrap_or(rest).to_string()
+    }
+
+    /// Turns on outgoing email.
+    pub fn with_mailer(mut self, mailer: Option<crate::email::Mailer>) -> Self {
+        self.mailer = mailer.map(Arc::new);
+        self
     }
 
     pub fn css(&self) -> CssChoice {

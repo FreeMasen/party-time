@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{SignedDuration, civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, EmailTest, EmailTestResult, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -97,6 +97,8 @@ enum Command {
         /// right away. Lets people say they went, or fix a missed answer.
         #[arg(long, env = "PARTY_RSVP_GRACE", default_value = "24h", value_parser = parse_grace)]
         rsvp_grace: SignedDuration,
+        #[command(flatten)]
+        email: party::email::EmailConfig,
     },
     /// Show or change the site's CSS framework. Takes effect immediately.
     #[command(subcommand)]
@@ -110,6 +112,10 @@ enum Command {
     /// Manage guests.
     #[command(subcommand)]
     Guest(GuestCommand),
+    /// Outgoing email (set up with `party-time init`, or PARTY_EMAIL and
+    /// friends in party-time.env).
+    #[command(subcommand)]
+    Email(EmailCommand),
     /// Invite a guest to an event and print their link. Each guest has one
     /// link that shows all of their events.
     Invite {
@@ -212,6 +218,16 @@ enum EventCommand {
         id: i64,
         #[arg(long, default_value = "")]
         note: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum EmailCommand {
+    /// Send a test email through the running server's settings.
+    Test {
+        /// Where to send it.
+        #[arg(long)]
+        to: String,
     },
 }
 
@@ -355,7 +371,7 @@ fn main() -> anyhow::Result<()> {
             println!("Start the server with `party-time serve`.");
             Ok(())
         }
-        Command::Serve { listen, admin_listen, timezone, rsvp_grace } => {
+        Command::Serve { listen, admin_listen, timezone, rsvp_grace, email } => {
             let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
                 Some(name) => TimeZone::get(&name)
@@ -369,6 +385,7 @@ fn main() -> anyhow::Result<()> {
                 &public_url,
                 tz,
                 rsvp_grace,
+                &email,
                 &cli.admin_token_file,
             ))
         }
@@ -429,6 +446,7 @@ fn init(db: &Path, public_url: &str, spec: data::HostSpec) -> anyhow::Result<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // `serve`'s flags, passed through
 async fn serve(
     listen: SocketAddr,
     admin_listen: SocketAddr,
@@ -436,6 +454,7 @@ async fn serve(
     public_url: &str,
     tz: TimeZone,
     rsvp_grace: SignedDuration,
+    email: &party::email::EmailConfig,
     token_file: &Path,
 ) -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -462,9 +481,15 @@ async fn serve(
         tz.iana_name().unwrap_or("this machine's local time zone")
     );
     tracing::info!("RSVPs stay open for {rsvp_grace:#} after an event ends");
+    let mailer = email.mailer().context("outgoing email settings")?;
+    match &mailer {
+        Some(m) => tracing::info!("outgoing email: {} from {}", m.describe(), m.from()),
+        None => tracing::info!("outgoing email is off"),
+    }
     let state = AppState::new(db, templates, public_url, admin_token, tz, rsvp_grace)
         .await
-        .with_context(|| format!("opening database {}", db.display()))?;
+        .with_context(|| format!("opening database {}", db.display()))?
+        .with_mailer(mailer);
     tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);
 
     let public = party::web::router(state.clone())
@@ -729,6 +754,10 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             } else {
                 println!("{}'s link: {}", m.kept.name, m.kept.link);
             }
+        }
+        Command::Email(EmailCommand::Test { to }) => {
+            let r: EmailTestResult = client.post("/email/test", &EmailTest { to: to.clone() })?;
+            println!("Sent a test email to {to} via {}.", r.via);
         }
         Command::Guest(GuestCommand::DisallowEvents { id }) => {
             let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: false })?;

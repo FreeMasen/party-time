@@ -109,6 +109,18 @@ pub struct GuestEdit {
     pub clear_email: bool,
 }
 
+/// Body of `POST /email/test`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EmailTest {
+    pub to: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EmailTestResult {
+    /// How it was sent, e.g. "SMTP smtp.example.com:587 (starttls)".
+    pub via: String,
+}
+
 /// Body of `POST /guests/merge`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MergeRequest {
@@ -244,6 +256,7 @@ pub fn router(state: AppState) -> Router {
         .route("/guests/{id}/event-creation", post(set_event_creation))
         .route("/guests/{id}/edit", post(edit_guest))
         .route("/guests/merge", post(merge_guests))
+        .route("/email/test", post(email_test))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .with_state(state)
 }
@@ -736,6 +749,26 @@ async fn edit_guest(
             ),
         )),
     }
+}
+
+/// Sends a test email with the server's settings.
+async fn email_test(State(state): State<AppState>, Json(req): Json<EmailTest>) -> Result<Json<EmailTestResult>, ApiError> {
+    let Some(mailer) = state.mailer.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "outgoing email is off; turn it on with `sudo party-time init` (or PARTY_EMAIL in party-time.env) and restart",
+        ));
+    };
+    let site = state.site_name();
+    let body = format!(
+        "This is a test from {site}. If you're reading it, outgoing email works.\n\nSent via {}.\n",
+        mailer.describe()
+    );
+    mailer
+        .send(&req.to, &format!("Test email from {site}"), body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(EmailTestResult { via: mailer.describe().to_string() }))
 }
 
 /// Folds one guest into another.

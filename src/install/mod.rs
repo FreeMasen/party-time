@@ -25,6 +25,7 @@ mod files;
 mod proxy;
 
 pub use proxy::{Proxy, Tls};
+use party::email::{Security, Transport};
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/party-time";
 const ANSWERS_FILE: &str = "install.json";
@@ -44,6 +45,47 @@ pub struct Answers {
     pub data_dir: PathBuf,
     pub config_dir: PathBuf,
     pub service_user: String,
+    /// Outgoing email; off unless the admin turns it on (installs from
+    /// before email existed read as off).
+    #[serde(default)]
+    pub email: EmailAnswers,
+}
+
+/// Outgoing email settings. The SMTP password isn't here: it lives in
+/// `smtp.password` in the config directory.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct EmailAnswers {
+    pub transport: Transport,
+    pub from: Option<String>,
+    pub reply_to: Option<String>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<u16>,
+    pub smtp_security: Security,
+    pub smtp_username: Option<String>,
+    /// For the file transport; defaults to `outbox` in the data directory.
+    pub dir: Option<PathBuf>,
+}
+
+impl EmailAnswers {
+    fn describe(&self) -> String {
+        match self.transport {
+            Transport::Off => "off".into(),
+            Transport::File => format!("files in {}", self.dir.as_ref().map_or("the outbox".into(), |d| d.display().to_string())),
+            Transport::Smtp => format!(
+                "SMTP {}:{} ({}){}, from {}",
+                self.smtp_host.as_deref().unwrap_or("?"),
+                self.port(),
+                self.smtp_security.as_str(),
+                self.smtp_username.as_ref().map(|u| format!(" as {u}")).unwrap_or_default(),
+                self.from.as_deref().unwrap_or("?")
+            ),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.smtp_port.unwrap_or(self.smtp_security.default_port())
+    }
 }
 
 impl Answers {
@@ -62,6 +104,30 @@ impl Answers {
     fn db(&self) -> PathBuf {
         self.data_dir.join("data.duckdb")
     }
+
+    fn smtp_password_file(&self) -> PathBuf {
+        self.config_dir.join("smtp.password")
+    }
+
+    fn email_dir(&self) -> PathBuf {
+        self.email.dir.clone().unwrap_or_else(|| self.data_dir.join("outbox"))
+    }
+
+    /// The settings `serve` will read, for sending a test from here.
+    fn email_config(&self, root: &files::Target) -> party::email::EmailConfig {
+        let e = &self.email;
+        party::email::EmailConfig {
+            transport: e.transport,
+            email_from: e.from.clone(),
+            email_reply_to: e.reply_to.clone(),
+            smtp_host: e.smtp_host.clone(),
+            smtp_port: e.smtp_port,
+            smtp_security: e.smtp_security,
+            smtp_username: e.smtp_username.clone(),
+            smtp_password_file: Some(root.at(&self.smtp_password_file())),
+            email_dir: Some(root.at(&self.email_dir())),
+        }
+    }
 }
 
 /// What `init --apply` does: the answers plus this run's one-off choices.
@@ -78,6 +144,12 @@ pub struct Plan {
     pub binary: PathBuf,
     /// The directory holding `public/` (templates and stylesheets).
     pub source: PathBuf,
+    /// A new SMTP password to save (None keeps the current one).
+    #[serde(default)]
+    pub smtp_password: Option<String>,
+    /// Send a test email here once installed.
+    #[serde(default)]
+    pub test_email: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -118,7 +190,7 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     let source = find_source(&binary, installed_app.as_deref())?;
 
     let plan = if let Some(path) = &opts.answers {
-        let (answers, host, start) = answers_from_file(path, &defaults)?;
+        let (answers, host, start, smtp_password, test_email) = answers_from_file(path, &defaults)?;
         let host = match db_state(&answers.db()) {
             _ if staging => None,
             DbState::Exists => None,
@@ -127,7 +199,7 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
             }
             _ => host,
         };
-        let plan = Plan { answers, host, start, root: opts.root, binary, source };
+        let plan = Plan { answers, host, start, root: opts.root, binary, source, smtp_password, test_email };
         print_summary(&plan);
         plan
     } else if opts.defaults {
@@ -135,11 +207,12 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         if !staging && !installed && db != DbState::Exists {
             bail!("a first install needs a default host; run `party-time init` in a terminal to answer its questions");
         }
-        Plan { answers: defaults, host: None, start: true, root: opts.root, binary, source }
+        Plan { answers: defaults, host: None, start: true, root: opts.root, binary, source, smtp_password: None, test_email: None }
     } else {
         let theme = ColorfulTheme::default();
         let form = Form { theme: &theme, staging };
-        let answers = form.ask(&defaults, installed)?;
+        let password_saved = db_state(&files::Target::new(opts.root.clone()).at(&defaults.smtp_password_file())) != DbState::Missing;
+        let (answers, smtp_password, test_email) = form.ask(&defaults, installed, password_saved)?;
         let host = match db_state(&answers.db()) {
             _ if staging => None,
             DbState::Exists => {
@@ -152,7 +225,7 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         let start = installed
             || staging
             || Confirm::with_theme(&theme).with_prompt("Start party-time when the install finishes?").default(true).interact()?;
-        let plan = Plan { answers, host, start, root: opts.root, binary, source };
+        let plan = Plan { answers, host, start, root: opts.root, binary, source, smtp_password, test_email };
         eprintln!();
         print_summary(&plan);
         if !Confirm::with_theme(&theme).with_prompt("Install?").default(true).interact()? {
@@ -198,7 +271,8 @@ struct Form<'a> {
 }
 
 impl Form<'_> {
-    fn ask(&self, d: &Answers, installed: bool) -> anyhow::Result<Answers> {
+    /// The answers, plus a new SMTP password and a test address if given.
+    fn ask(&self, d: &Answers, installed: bool, password_saved: bool) -> anyhow::Result<(Answers, Option<String>, Option<String>)> {
         eprintln!(
             "\n{}\n",
             if installed {
@@ -263,6 +337,9 @@ impl Form<'_> {
             listen: listen.trim().to_string(),
             ..d.clone()
         };
+        let host = a.host();
+        let (email, smtp_password, test_email) = self.email(&d.email, &host, password_saved)?;
+        a.email = email;
         if Confirm::with_theme(self.theme)
             .with_prompt("Change the install locations, service user or admin port?")
             .default(false)
@@ -282,7 +359,100 @@ impl Form<'_> {
                 .default(d.admin_port)
                 .interact_text()?;
         }
-        Ok(a)
+        Ok((a, smtp_password, test_email))
+    }
+
+    /// Outgoing email. Off by default; rerunning init turns it on later.
+    fn email(&self, d: &EmailAnswers, host: &str, password_saved: bool) -> anyhow::Result<(EmailAnswers, Option<String>, Option<String>)> {
+        let local = d.transport == Transport::Smtp && d.smtp_host.as_deref() == Some("localhost") && d.smtp_username.is_none();
+        let mut items = vec![
+            "Off: guests use their link, feed and calendar (rerun init to turn it on later)",
+            "My mail provider's SMTP server",
+            "A mail server on this machine (localhost:25)",
+        ];
+        if d.transport == Transport::File {
+            items.push("Files in a directory (for testing)");
+        }
+        let default = match d.transport {
+            Transport::Off => 0,
+            Transport::Smtp if local => 2,
+            Transport::Smtp => 1,
+            Transport::File => 3,
+        };
+        let choice = Select::with_theme(self.theme)
+            .with_prompt("Outgoing email (lets guests confirm a new email address)")
+            .items(&items)
+            .default(default)
+            .interact()?;
+        let mut e = d.clone();
+        let mut password = None;
+        match choice {
+            0 => return Ok((EmailAnswers { transport: Transport::Off, ..d.clone() }, None, None)),
+            1 => {
+                e.transport = Transport::Smtp;
+                let host_default = d.smtp_host.clone().filter(|h| h != "localhost").unwrap_or_default();
+                let mut input = Input::<String>::with_theme(self.theme)
+                    .with_prompt("SMTP server")
+                    .validate_with(|s: &String| if s.trim().is_empty() || s.contains(char::is_whitespace) { Err("a host name like smtp.example.com") } else { Ok(()) });
+                if !host_default.is_empty() {
+                    input = input.default(host_default);
+                }
+                e.smtp_host = Some(input.interact_text()?.trim().to_string());
+                let securities = [Security::Starttls, Security::Tls, Security::None];
+                let i = Select::with_theme(self.theme)
+                    .with_prompt("Connection security")
+                    .items(["STARTTLS (usually port 587)", "TLS (usually port 465)", "None (only for a server on this machine)"])
+                    .default(securities.iter().position(|s| *s == d.smtp_security).unwrap_or(0))
+                    .interact()?;
+                e.smtp_security = securities[i];
+                let port_default = if e.smtp_security == d.smtp_security { d.port() } else { e.smtp_security.default_port() };
+                let port: u16 = Input::with_theme(self.theme).with_prompt("Port").default(port_default).interact_text()?;
+                e.smtp_port = (port != e.smtp_security.default_port()).then_some(port);
+                let mut user = Input::<String>::with_theme(self.theme).with_prompt("Username (optional)").allow_empty(true);
+                if let Some(u) = &d.smtp_username {
+                    user = user.default(u.clone());
+                }
+                e.smtp_username = Some(user.interact_text()?.trim().to_string()).filter(|u| !u.is_empty());
+                if e.smtp_username.is_some() {
+                    let keep = password_saved && d.smtp_username.is_some();
+                    let p = dialoguer::Password::with_theme(self.theme)
+                        .with_prompt(if keep { "Password (Enter keeps the saved one)" } else { "Password" })
+                        .allow_empty_password(keep)
+                        .interact()?;
+                    password = Some(p).filter(|p| !p.is_empty());
+                }
+            }
+            2 => {
+                e.transport = Transport::Smtp;
+                e.smtp_host = Some("localhost".into());
+                e.smtp_security = Security::None;
+                e.smtp_port = None;
+                e.smtp_username = None;
+            }
+            _ => e.transport = Transport::File,
+        }
+        let from_default = d.from.clone().unwrap_or_else(|| format!("Parties <parties@{host}>"));
+        let from: String = Input::with_theme(self.theme)
+            .with_prompt("Emails come from")
+            .default(from_default)
+            .validate_with(|s: &String| check_mailbox(s))
+            .interact_text()?;
+        e.from = Some(from.trim().to_string());
+        let mut reply = Input::<String>::with_theme(self.theme)
+            .with_prompt("Replies go to (optional)")
+            .allow_empty(true)
+            .validate_with(|s: &String| if s.trim().is_empty() { Ok(()) } else { check_mailbox(s) });
+        if let Some(r) = &d.reply_to {
+            reply = reply.default(r.clone());
+        }
+        e.reply_to = Some(reply.interact_text()?.trim().to_string()).filter(|r| !r.is_empty());
+        let test: String = Input::with_theme(self.theme)
+            .with_prompt("Send a test email to (optional)")
+            .allow_empty(true)
+            .validate_with(|s: &String| if s.trim().is_empty() { Ok(()) } else { check_mailbox(s) })
+            .interact_text()?;
+        let test = Some(test.trim().to_string()).filter(|t| !t.is_empty());
+        Ok((e, password, test))
     }
 
     fn proxy_and_tls(&self, d: &Answers) -> anyhow::Result<(Proxy, Tls)> {
@@ -431,7 +601,11 @@ impl Form<'_> {
 
 /// `--answers FILE`: the file's keys laid over the defaults, then checked
 /// the way the form checks them.
-fn answers_from_file(path: &Path, defaults: &Answers) -> anyhow::Result<(Answers, Option<NewHost>, bool)> {
+#[allow(clippy::type_complexity)]
+fn answers_from_file(
+    path: &Path,
+    defaults: &Answers,
+) -> anyhow::Result<(Answers, Option<NewHost>, bool, Option<String>, Option<String>)> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let serde_json::Value::Object(mut given) = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
     else {
@@ -439,6 +613,14 @@ fn answers_from_file(path: &Path, defaults: &Answers) -> anyhow::Result<(Answers
     };
     let host: Option<NewHost> = match given.remove("default_host") {
         Some(v) => Some(serde_json::from_value(v).context("default_host needs a \"name\" (and optionally \"email\")")?),
+        None => None,
+    };
+    let smtp_password = match given.remove("smtp_password") {
+        Some(v) => Some(v.as_str().context("smtp_password should be a string")?.to_string()),
+        None => None,
+    };
+    let test_email = match given.remove("test_email") {
+        Some(v) => Some(v.as_str().context("test_email should be a string")?.to_string()),
         None => None,
     };
     let start = match given.remove("start") {
@@ -471,7 +653,10 @@ fn answers_from_file(path: &Path, defaults: &Answers) -> anyhow::Result<(Answers
         jiff::tz::TimeZone::get(tz).with_context(|| format!("unknown time zone {tz:?}"))?;
     }
     check_user(&a.service_user).map_err(|e| anyhow::anyhow!("service_user: {e}"))?;
-    Ok((a, host, start))
+    if a.email.transport != Transport::Off {
+        check_mailbox(a.email.from.as_deref().unwrap_or("")).map_err(|e| anyhow::anyhow!("email.from: {e}"))?;
+    }
+    Ok((a, host, start, smtp_password, test_email))
 }
 
 fn print_summary(plan: &Plan) {
@@ -492,6 +677,7 @@ fn print_summary(plan: &Plan) {
         ("Database", a.db().display().to_string()),
         ("Settings", a.config_dir.join("party-time.env").display().to_string()),
         ("Service user", a.service_user.clone()),
+        ("Outgoing email", a.email.describe()),
     ]);
     if let Some(h) = &plan.host {
         let who = match &h.email {
@@ -552,6 +738,30 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
     }
 
     fs.mkdir(&a.config_dir, 0o755)?;
+    // The SMTP password: root's, readable by the service's group.
+    let password_file = a.smtp_password_file();
+    let smtp_auth = a.email.transport == Transport::Smtp && a.email.smtp_username.is_some();
+    match (&plan.smtp_password, smtp_auth) {
+        (Some(p), true) => {
+            say(&format!("Saving the SMTP password to {}", fs.show(&password_file)));
+            fs.write(&password_file, format!("{p}\n").as_bytes(), 0o640)?;
+            if let Some(o) = &owner {
+                o.chgrp(&password_file)?;
+            }
+        }
+        (_, false) => {
+            if fs.remove_if_exists(&password_file)? {
+                say("Removed the saved SMTP password (no longer used)");
+            }
+        }
+        (None, true) => {}
+    }
+    if a.email.transport == Transport::File {
+        fs.mkdir(&a.email_dir(), 0o750)?;
+        if let Some(o) = &owner {
+            o.chown(&a.email_dir())?;
+        }
+    }
     let env_path = a.config_dir.join("party-time.env");
     say(&format!("Writing settings to {}", fs.show(&env_path)));
     let base = match fs.read_to_string(&env_path)? {
@@ -605,6 +815,10 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
         eprintln!("warning: {} wasn't set up: {e:#}", a.proxy.label());
     }
 
+    if let Some(to) = plan.test_email.as_deref().filter(|_| live && a.email.transport != Transport::Off) {
+        send_test_email(a, &fs, to);
+    }
+
     let answers_path = a.config_dir.join(ANSWERS_FILE);
     fs.write(&answers_path, (serde_json::to_string_pretty(a)? + "\n").as_bytes(), 0o644)?;
 
@@ -626,9 +840,43 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sends a test with the settings just installed; a failure is a warning.
+fn send_test_email(a: &Answers, fs: &files::Target, to: &str) {
+    say(&format!("Sending a test email to {to}"));
+    let config = a.email_config(fs);
+    let site = a.host();
+    let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from).and_then(|rt| {
+        rt.block_on(async {
+            let mailer = config.mailer()?.context("outgoing email is off")?;
+            let body = format!("This is a test from party-time on {site}. If you're reading it, outgoing email works.\n");
+            mailer.send(to, &format!("Test email from {site}"), body).await
+        })
+    });
+    match result {
+        Ok(()) => say("Sent. Check that it arrived (and isn't in spam)."),
+        Err(e) => eprintln!(
+            "warning: the test email failed: {e:#}\n  Fix the settings by rerunning `sudo party-time init`, \
+             then try again with `party-admin email test --to {to}`."
+        ),
+    }
+}
+
 /// Checks that need root's view of the system, before changing anything.
 fn preflight(plan: &Plan) -> anyhow::Result<()> {
     let a = &plan.answers;
+    let e = &a.email;
+    if e.transport != Transport::Off {
+        check_mailbox(e.from.as_deref().unwrap_or("")).map_err(|m| anyhow::anyhow!("the From address: {m}"))?;
+    }
+    if e.transport == Transport::Smtp {
+        if e.smtp_host.as_deref().is_none_or(|h| h.trim().is_empty()) {
+            bail!("outgoing email needs an SMTP server");
+        }
+        let target = files::Target::new(plan.root.clone());
+        if e.smtp_username.is_some() && plan.smtp_password.is_none() && !target.at(&a.smtp_password_file()).exists() {
+            bail!("the SMTP username needs a password (there's no saved one in {})", a.smtp_password_file().display());
+        }
+    }
     if !plan.source.join("public/templates").is_dir() {
         bail!("no public/templates next to the binary in {}", plan.source.display());
     }
@@ -670,6 +918,42 @@ fn env_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
         ("PARTY_DB", Some(a.db().display().to_string())),
         ("PARTY_ADMIN_TOKEN_FILE", Some(a.data_dir.join("admin.token").display().to_string())),
     ]
+    .into_iter()
+    .chain(email_settings(a))
+    .collect()
+}
+
+/// The PARTY_EMAIL* and PARTY_SMTP_* lines; ones that don't apply are
+/// commented out.
+fn email_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
+    let e = &a.email;
+    let on = e.transport != Transport::Off;
+    let smtp = e.transport == Transport::Smtp;
+    vec![
+        ("PARTY_EMAIL", Some(e.transport.as_str().to_string())),
+        ("PARTY_EMAIL_FROM", e.from.as_deref().filter(|_| on).map(env_quote)),
+        ("PARTY_EMAIL_REPLY_TO", e.reply_to.as_deref().filter(|_| on).map(env_quote)),
+        ("PARTY_SMTP_HOST", e.smtp_host.clone().filter(|_| smtp)),
+        ("PARTY_SMTP_PORT", smtp.then(|| e.port().to_string())),
+        ("PARTY_SMTP_SECURITY", smtp.then(|| e.smtp_security.as_str().to_string())),
+        ("PARTY_SMTP_USERNAME", e.smtp_username.as_deref().filter(|_| smtp).map(env_quote)),
+        (
+            "PARTY_SMTP_PASSWORD_FILE",
+            (smtp && e.smtp_username.is_some()).then(|| a.smtp_password_file().display().to_string()),
+        ),
+        ("PARTY_EMAIL_DIR", (e.transport == Transport::File).then(|| a.email_dir().display().to_string())),
+    ]
+}
+
+/// Quotes a value for party-time.env, which both systemd and the shell (in
+/// party-admin) read: "Parties <parties@example.com>" would otherwise be a
+/// shell redirect.
+fn env_quote(v: &str) -> String {
+    if v.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-:/".contains(&b)) {
+        v.to_string()
+    } else {
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+    }
 }
 
 // ---- defaults ---------------------------------------------------------------
@@ -697,6 +981,7 @@ fn fresh_answers() -> Answers {
         data_dir: "/var/lib/party-time".into(),
         config_dir: DEFAULT_CONFIG_DIR.into(),
         service_user: "party".into(),
+        email: EmailAnswers::default(),
     }
 }
 
@@ -800,6 +1085,10 @@ fn check_url(s: &str, needs_https: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn check_mailbox(s: &str) -> Result<(), &'static str> {
+    s.trim().parse::<lettre::message::Mailbox>().map(|_| ()).map_err(|_| "an address like you@example.com or \"Name <you@example.com>\"")
+}
+
 fn check_user(s: &str) -> Result<(), &'static str> {
     let ok = s.len() <= 32
         && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
@@ -811,10 +1100,12 @@ fn check_user(s: &str) -> Result<(), &'static str> {
 enum DbState {
     Exists,
     Missing,
-    /// The data directory isn't readable by this user.
+    /// The directory isn't readable by this user.
     Unknown,
 }
 
+/// Whether a file exists, as far as this user can tell (the database, or
+/// the saved SMTP password, both of which only root can see into).
 fn db_state(db: &Path) -> DbState {
     match fs::metadata(db) {
         Ok(_) => DbState::Exists,
@@ -886,6 +1177,39 @@ mod tests {
         assert_eq!(a.upstream(), "127.0.0.1:7000");
         a.listen = "127.0.0.1:6565".into();
         assert_eq!(a.upstream(), "127.0.0.1:6565");
+    }
+
+    #[test]
+    fn env_values_are_quoted_for_the_shell() {
+        assert_eq!(env_quote("parties@example.com"), "parties@example.com");
+        assert_eq!(env_quote("Parties <parties@example.com>"), "\"Parties <parties@example.com>\"");
+        assert_eq!(env_quote("Pat \"P\" $HOME"), "\"Pat \\\"P\\\" \\$HOME\"");
+    }
+
+    #[test]
+    fn email_settings_comment_out_what_doesnt_apply() {
+        let mut a = fresh_answers();
+        let get = |a: &Answers, k: &str| email_settings(a).into_iter().find(|(key, _)| *key == k).unwrap().1;
+        assert_eq!(get(&a, "PARTY_EMAIL").as_deref(), Some("off"));
+        a.email.from = Some("Parties <p@example.com>".into());
+        assert_eq!(get(&a, "PARTY_EMAIL_FROM"), None, "off leaves the rest commented out");
+        a.email.transport = Transport::Smtp;
+        a.email.smtp_host = Some("smtp.example.com".into());
+        a.email.smtp_security = Security::Tls;
+        assert_eq!(get(&a, "PARTY_SMTP_PORT").as_deref(), Some("465"));
+        assert_eq!(get(&a, "PARTY_EMAIL_FROM").as_deref(), Some("\"Parties <p@example.com>\""));
+        assert_eq!(get(&a, "PARTY_SMTP_PASSWORD_FILE"), None, "no username, no password");
+        a.email.smtp_username = Some("p@example.com".into());
+        assert_eq!(get(&a, "PARTY_SMTP_PASSWORD_FILE").as_deref(), Some("/etc/party-time/smtp.password"));
+        assert_eq!(get(&a, "PARTY_EMAIL_DIR"), None);
+    }
+
+    #[test]
+    fn old_install_json_without_email_reads_as_off() {
+        let mut v = serde_json::to_value(fresh_answers()).unwrap();
+        v.as_object_mut().unwrap().remove("email");
+        let a: Answers = serde_json::from_value(v).unwrap();
+        assert_eq!(a.email.transport, Transport::Off);
     }
 
     #[test]

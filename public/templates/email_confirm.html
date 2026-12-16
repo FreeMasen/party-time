@@ -1,0 +1,29 @@
+{#- The page behind an email confirmation link (only with outgoing email
+    on). `state` is "confirm" (show the button; `name`, `email`), "done"
+    (`name`, `email`), "invalid" or "taken". Opening the link changes
+    nothing; the button does, so mail scanners can't confirm for anyone. -#}
+{% extends "base.html" %}
+
+{% block title %}Confirm your email · {{ super() }}{% endblock %}
+
+{% block header %}
+<h1>{% if state == "done" %}Email confirmed{% elif state == "confirm" %}Confirm your email{% else %}That link doesn't work{% endif %}</h1>
+{% endblock %}
+
+{% block content %}
+{% if state == "confirm" %}
+<p>Make <strong>{{ email }}</strong> the email address for <strong>{{ name }}</strong>?</p>
+<form method="post">
+    <button type="submit" class="{{ cls.button }}">Confirm</button>
+</form>
+<p class="{{ cls.muted }}">If you didn't ask for this, close this page. Nothing changes.</p>
+{% elif state == "done" %}
+<p><strong>{{ email }}</strong> is now the email address for {{ name }}.</p>
+<p><a href="/events">Go to your parties</a></p>
+{% elif state == "taken" %}
+<p>That address was added to another guest after this link was sent, so nothing changed. Ask whoever runs this
+    site to combine the two.</p>
+{% else %}
+<p>Confirmation links work once, for a day. Ask for a new one from the "Your link" page.</p>
+{% endif %}
+{% endblock %}

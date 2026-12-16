@@ -3,6 +3,7 @@ pub mod client;
 pub mod clock;
 pub mod css;
 pub mod data;
+pub mod email;
 pub mod guest_csv;
 pub mod ical;
 pub mod snapshot;

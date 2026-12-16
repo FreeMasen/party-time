@@ -9,6 +9,10 @@
 # guest with party-admin, then accepts the invitation over the web through
 # the proxy, and checks the upgrade path (`init --defaults`) keeps working.
 #
+# Outgoing email is on (written to files in the outbox) for every proxy, so
+# the guest's email change is confirmed from the emailed link; with no
+# proxy it stays off, as a fresh install leaves it.
+#
 # certbot and Caddy get real certificates from Pebble (Let's Encrypt's test
 # server, https://pebble:14000); "files" uses a self-signed certificate.
 set -euo pipefail
@@ -54,6 +58,12 @@ case "$TLS" in
     *) BASE="https://$HOST" ;;
 esac
 [[ "$PROXY" == none ]] && BASE="http://$HOST:6565"
+if [[ "$PROXY" == none ]]; then
+    EMAIL_JSON='{"transport": "off"}'
+else
+    EMAIL_JSON='{"transport": "file", "from": "Harness Parties <parties@party.test>"}'
+fi
+OUTBOX=/var/lib/party-time/outbox
 
 case "$TLS" in
     files) TLS_JSON='{"mode": "files", "cert": "/etc/ssl/party-test/cert.pem", "key": "/etc/ssl/party-test/key.pem"}' ;;
@@ -66,6 +76,7 @@ cat > /home/tester/answers.json << EOF
   "proxy": "$PROXY",
   "tls": $TLS_JSON,
   "timezone": "America/Chicago",
+  "email": $EMAIL_JSON,
   "default_host": {"name": "Harness Host", "email": "host@example.test"}
 }
 EOF
@@ -146,15 +157,43 @@ if [[ "$TLS" != none ]]; then
     [[ "$loc" == "301 https://$HOST/events" || "$loc" == "308 https://$HOST/events" ]] || fail "expected a redirect to https, got: $loc"
 fi
 
-step "Checking the invite token stayed out of the logs"
-if grep -rqs -- "$TOKEN" /var/log; then
-    grep -rls -- "$TOKEN" /var/log >&2
-    fail "the invite token is in a log file"
+SECRETS=("$TOKEN")
+if [[ "$PROXY" != none ]]; then
+    step "Sending a test email with party-admin"
+    party-admin email test --to admin@party.test || fail "party-admin email test failed"
+    grep -lqs "To: admin@party.test" "$OUTBOX"/*.eml || fail "no test email in $OUTBOX"
+
+    step "Changing the guest's email through a confirmation email"
+    rm -f "$OUTBOX"/*.eml
+    out=$("${CURL[@]}" -b /tmp/cookies -o /dev/null -w '%{http_code} %{redirect_url}' -d email=web.guest@party.test "$BASE/me/email")
+    [[ "$out" == "303 $BASE/me?email-sent=1" ]] || fail "expected a redirect to /me?email-sent=1, got: $out"
+    eml=$(ls -t "$OUTBOX"/*.eml 2> /dev/null | head -1)
+    [[ -n "$eml" ]] || fail "no confirmation email in $OUTBOX"
+    # Undo quoted-printable line wrapping, then find the link.
+    CONFIRM=$(tr -d '\r' < "$eml" | sed -e ':a' -e '/=$/{N;s/=\n//;ba}' | grep -o "$BASE/email/confirm/[0-9a-f]*" | head -1)
+    [[ -n "$CONFIRM" ]] || fail "no confirmation link in $eml"
+    echo "link: $CONFIRM"
+    party-admin guest list | grep -q "web.guest@party.test" && fail "the email changed before it was confirmed"
+    "${CURL[@]}" -o /dev/null --fail "$CONFIRM" || fail "the confirmation page didn't load"
+    party-admin guest list | grep -q "web.guest@party.test" && fail "opening the link (not the button) changed the email"
+    "${CURL[@]}" -X POST -o /tmp/confirmed.html --fail "$CONFIRM" || fail "confirming failed"
+    grep -q "is now the email address" /tmp/confirmed.html || fail "the confirmation page didn't say it worked"
+    party-admin guest list | grep -q "<web.guest@party.test>" || fail "party-admin doesn't show the new email"
+    echo "confirmed; party-admin shows <web.guest@party.test>"
+    SECRETS+=("${CONFIRM##*/}")
 fi
-if journalctl --no-pager 2> /dev/null | grep -q -- "$TOKEN"; then
-    journalctl --no-pager | grep -- "$TOKEN" | head -3 >&2
-    fail "the invite token is in the journal"
-fi
+
+step "Checking secret tokens stayed out of the logs"
+for TOKEN in "${SECRETS[@]}"; do
+    if grep -rqs -- "$TOKEN" /var/log; then
+        grep -rls -- "$TOKEN" /var/log >&2
+        fail "a secret token is in a log file"
+    fi
+    if journalctl --no-pager 2> /dev/null | grep -q -- "$TOKEN"; then
+        journalctl --no-pager | grep -- "$TOKEN" | head -3 >&2
+        fail "a secret token is in the journal"
+    fi
+done
 echo "not in /var/log or the journal"
 
 # ---- upgrade -------------------------------------------------------------------

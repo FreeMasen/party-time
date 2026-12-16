@@ -1,5 +1,5 @@
-# systemd unit for party-time. scripts/build_and_install.sh fills in the
-# @...@ paths and installs it as /etc/systemd/system/party-time.service.
+# systemd unit for party-time, written by `party-time init` as
+# /etc/systemd/system/party-time.service.
 
 [Unit]
 Description=party-time: invite-only events site
@@ -8,13 +8,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=@SERVICE_USER@
-Group=@SERVICE_USER@
+User={{ service_user }}
+Group={{ service_user }}
 # Templates and stylesheets are loaded relative to this (public/...).
-WorkingDirectory=@APP_DIR@
+WorkingDirectory={{ app_dir }}
 # PARTY_DB, PARTY_PUBLIC_URL, PARTY_TZ, ports and so on.
-EnvironmentFile=@CONFIG_DIR@/party-time.env
-ExecStart=@PREFIX@/bin/party-time serve
+EnvironmentFile={{ config_dir }}/party-time.env
+ExecStart={{ prefix }}/bin/party-time serve
 Restart=on-failure
 RestartSec=5
 
@@ -24,7 +24,7 @@ UMask=0077
 # Hardening: the service can only write to its data directory.
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=@DATA_DIR@
+ReadWritePaths={{ data_dir }}
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true

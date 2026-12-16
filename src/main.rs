@@ -16,6 +16,8 @@ use party::{
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod install;
+
 /// Invite-only party planning.
 #[derive(Parser)]
 #[command(name = "party-time")]
@@ -43,17 +45,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up the database and its default host. Run once, with the server
-    /// stopped, before the first `serve`.
+    /// Install party-time as a service: asks where and how (reverse proxy,
+    /// TLS, ...) with sensible defaults, then installs with sudo. Rerun it
+    /// to upgrade or change the answers.
+    ///
+    /// With --name or --guest it only sets up the database and its default
+    /// host (with the server stopped), as before.
     Init {
-        /// Create a new guest with this name as the default host.
-        #[arg(long, required_unless_present = "guest", conflicts_with = "guest")]
+        /// Only set up the database, with a new guest of this name as the
+        /// default host.
+        #[arg(long, conflicts_with = "guest")]
         name: Option<String>,
         #[arg(long, requires = "name")]
         email: Option<String>,
-        /// Make an existing guest the default host instead.
+        /// Only set up the database, with an existing guest as the default
+        /// host.
         #[arg(long)]
         guest: Option<i64>,
+        /// Don't ask anything: take every default (the last run's answers).
+        /// For upgrades.
+        #[arg(long, conflicts_with_all = ["name", "guest"])]
+        defaults: bool,
+        /// Stage the install under DIR instead: no sudo, users, systemctl,
+        /// proxy checks or certbot.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["name", "guest"])]
+        root: Option<PathBuf>,
+        /// Internal: carry out a plan the questions produced, as root.
+        #[arg(long, hide = true, value_name = "PLAN", conflicts_with_all = ["name", "guest"])]
+        apply: Option<PathBuf>,
     },
     /// Run the web server and the local admin API.
     Serve {
@@ -287,13 +306,20 @@ fn parse_datetime(s: &str) -> Result<DateTime, String> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init { name, email, guest } => {
+        Command::Init { name, email, guest, defaults, root, apply } => {
             let spec = match (guest, name) {
                 (Some(id), _) => data::HostSpec::Existing(id),
                 (None, Some(name)) => data::HostSpec::New { name, email },
-                (None, None) => unreachable!("clap requires --name or --guest"),
+                (None, None) => {
+                    return match apply {
+                        Some(plan) => install::apply_file(&plan),
+                        None => install::run(install::Options { defaults, root }),
+                    };
+                }
             };
-            init(&cli.db, &cli.public_url, spec)
+            init(&cli.db, &cli.public_url, spec)?;
+            println!("Start the server with `party-time serve`.");
+            Ok(())
         }
         Command::Serve { listen, admin_listen, timezone, rsvp_grace } => {
             let (db, public_url) = (cli.db, cli.public_url);
@@ -353,7 +379,6 @@ fn init(db: &Path, public_url: &str, spec: data::HostSpec) -> anyhow::Result<()>
                 println!("They now host the {events_assigned} existing events, RSVP'd yes.");
             }
             println!("Their link: {}", link(&host));
-            println!("Start the server with `party-time serve`.");
         }
         data::InitOutcome::AlreadyInitialized(host) => {
             bail!("{} is already initialized; the default host is {} (guest {})", db.display(), host.name, host.id)

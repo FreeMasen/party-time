@@ -46,6 +46,7 @@ tower-http = { version = "0.7", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", default-features = false, features = ["json"] }
+dialoguer = { version = "0.12", default-features = false }
 
 # The profile that 'dist' will build with
 [profile.dist]

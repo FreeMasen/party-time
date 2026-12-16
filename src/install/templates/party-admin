@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs party-time commands (init, guest add, invite, snapshot, ...) as the
+# service user with the service's settings, so they find the same database
+# and admin token. Written by `party-time init`.
+#
+#   party-admin guest list
+#   party-admin snapshot -o {{ data_dir }}/backups/today.tar.xz
+set -eu
+
+if [ "$(id -un)" != "{{ service_user }}" ]; then
+    exec sudo -u "{{ service_user }}" -- "$0" "$@"
+fi
+
+set -a
+. "{{ config_dir }}/party-time.env"
+set +a
+exec "{{ prefix }}/bin/party-time" "$@"

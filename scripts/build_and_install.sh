@@ -20,10 +20,11 @@
 #   CONFIG_DIR=/etc/party-time     party-time.env settings
 #   SERVICE_USER=party             system user the service runs as
 #
-# It also writes $CONFIG_DIR/haproxy.cfg, a TLS-terminating HAProxy config
-# for the host in PARTY_PUBLIC_URL (read from party-time.env, or set
-# PARTY_PUBLIC_URL to override). It never touches /etc/haproxy; the file's
-# comments say how to put it to use.
+# If HAProxy is installed and has a certificate for the host in
+# PARTY_PUBLIC_URL (read from party-time.env, or set PARTY_PUBLIC_URL to
+# override), it also installs scripts/haproxy-party-time.cfg as
+# /etc/haproxy/conf.d/party-time.cfg, makes HAProxy load conf.d, checks the
+# result and reloads HAProxy. That file's comments cover the certificate.
 #
 # DESTDIR=/some/dir stages everything under that directory instead, for
 # packaging or a trial run: no sudo, no user creation, no ldconfig, no
@@ -126,20 +127,94 @@ else
     [[ -z "$DESTDIR" ]] && as_root chgrp "$SERVICE_USER" "$ENV_FILE"
 fi
 
-# The host part of PARTY_PUBLIC_URL, for haproxy.cfg.
+# ---- HAProxy ---------------------------------------------------------------
+# The host part of PARTY_PUBLIC_URL.
 PUBLIC_URL="${PARTY_PUBLIC_URL:-$(as_root sed -n 's/^PARTY_PUBLIC_URL=//p' "$ENV_FILE" | tail -n 1)}"
 PUBLIC_URL="${PUBLIC_URL//[\"\']/}"
 PUBLIC_HOST="${PUBLIC_URL#*://}"
 PUBLIC_HOST="${PUBLIC_HOST%%/*}"
 PUBLIC_HOST="${PUBLIC_HOST%%:*}"
 PUBLIC_HOST="$(printf '%s' "$PUBLIC_HOST" | tr '[:upper:]' '[:lower:]')"
-if [[ "$PUBLIC_URL" != https://* || ! "$PUBLIC_HOST" =~ ^[a-z0-9.-]+$ || "$PUBLIC_HOST" == party.example.com ]]; then
-    say "Skipping haproxy.cfg: set PARTY_PUBLIC_URL in $ENV_FILE to your https:// address and rerun"
-else
-    say "Writing an HAProxy config for $PUBLIC_HOST to $DESTDIR$CONFIG_DIR/haproxy.cfg"
-    render "$SCRIPTS/haproxy.cfg" > "$TMP/haproxy.cfg"
-    as_root install -m 0644 "$TMP/haproxy.cfg" "$DESTDIR$CONFIG_DIR/haproxy.cfg"
-fi
+
+HAPROXY_DIR=/etc/haproxy
+HAPROXY_DROPIN="$HAPROXY_DIR/conf.d/party-time.cfg"
+HAPROXY_CERT="$HAPROXY_DIR/certs/$PUBLIC_HOST.pem"
+HAPROXY_DEFAULTS=/etc/default/haproxy
+warn() { printf 'warning: %s\n' "$*" >&2; }
+
+# Installs the drop-in, or explains why not. Never fails the install.
+install_haproxy() {
+    if [[ "$PUBLIC_URL" != https://* || ! "$PUBLIC_HOST" =~ ^[a-z0-9.-]+$ || "$PUBLIC_HOST" == party.example.com ]]; then
+        say "Skipping HAProxy: set PARTY_PUBLIC_URL in $ENV_FILE to your https:// address and rerun"
+        return
+    fi
+    render "$SCRIPTS/haproxy-party-time.cfg" > "$TMP/party-time.cfg"
+    if [[ -n "$DESTDIR" ]]; then
+        say "Staging the HAProxy drop-in for $PUBLIC_HOST"
+        as_root install -d -m 0755 "$DESTDIR$HAPROXY_DIR/conf.d"
+        as_root install -m 0644 "$TMP/party-time.cfg" "$DESTDIR$HAPROXY_DROPIN"
+        return
+    fi
+    if ! command -v haproxy > /dev/null; then
+        say "HAProxy isn't installed; skipping its config"
+        return
+    fi
+    if ! as_root test -e "$HAPROXY_CERT"; then
+        say "Skipping HAProxy: no certificate at $HAPROXY_CERT yet (see scripts/haproxy-party-time.cfg)"
+        return
+    fi
+
+    # Everything HAProxy would load, with the new drop-in in place.
+    local d="$TMP/haproxy.d" f
+    mkdir "$d"
+    for f in "$HAPROXY_DIR"/conf.d/*.cfg; do
+        if [[ -e "$f" && "$f" != "$HAPROXY_DROPIN" ]]; then
+            as_root cat "$f" > "$d/${f##*/}"
+        fi
+    done
+    cp "$TMP/party-time.cfg" "$d/party-time.cfg"
+    # The drop-in owns 80 and 443; a second bind there would split traffic.
+    if as_root grep -lE '^[[:space:]]*bind[[:space:]]+[^[:space:]]*:(80|443)([[:space:]]|$)' \
+        "$HAPROXY_DIR/haproxy.cfg" "$d"/*.cfg | grep -v "^$d/party-time.cfg\$"; then
+        warn "the file(s) above already bind port 80 or 443, so the HAProxy drop-in wasn't installed."
+        warn "Move those frontends out of the way (the stock $HAPROXY_DIR/haproxy.cfg has none) and rerun."
+        return
+    fi
+    if ! as_root haproxy -c -f "$HAPROXY_DIR/haproxy.cfg" -f "$d"; then
+        warn "HAProxy rejected the configuration above, so the drop-in wasn't installed."
+        return
+    fi
+    say "Installing the HAProxy drop-in for $PUBLIC_HOST as $HAPROXY_DROPIN"
+    as_root install -d -m 0755 "$HAPROXY_DIR/conf.d"
+    as_root install -m 0644 "$TMP/party-time.cfg" "$HAPROXY_DROPIN"
+
+    # Debian's unit runs `haproxy -f $CONFIG ... $EXTRAOPTS` and reads
+    # $HAPROXY_DEFAULTS, so conf.d gets loaded by adding it to EXTRAOPTS.
+    local restart=no
+    if ! as_root grep -qsE "^[[:space:]]*EXTRAOPTS=.*-f $HAPROXY_DIR/conf.d" "$HAPROXY_DEFAULTS"; then
+        if as_root grep -qsE '^[[:space:]]*EXTRAOPTS=' "$HAPROXY_DEFAULTS" \
+            || ! systemctl cat haproxy 2> /dev/null | grep -q 'EXTRAOPTS=-S /run/haproxy-master.sock'; then
+            warn "HAProxy doesn't load $HAPROXY_DIR/conf.d yet. Add \`-f $HAPROXY_DIR/conf.d\` to its command line"
+            warn "(EXTRAOPTS in $HAPROXY_DEFAULTS on Debian/Ubuntu), then restart HAProxy."
+            return
+        fi
+        say "Making HAProxy load $HAPROXY_DIR/conf.d ($HAPROXY_DEFAULTS)"
+        printf '\n# Added by party-time: also load %s/conf.d/*.cfg.\nEXTRAOPTS="-S /run/haproxy-master.sock -f %s/conf.d"\n' \
+            "$HAPROXY_DIR" "$HAPROXY_DIR" | as_root tee -a "$HAPROXY_DEFAULTS" > /dev/null
+        restart=yes
+    fi
+    # A reload keeps the old command line, so a new -f needs a restart.
+    if ! systemctl is-active --quiet haproxy; then
+        say "Start HAProxy with: sudo systemctl enable --now haproxy"
+    elif [[ "$restart" == yes ]]; then
+        say "Restarting HAProxy"
+        as_root systemctl restart haproxy
+    else
+        say "Reloading HAProxy"
+        as_root systemctl reload haproxy
+    fi
+}
+install_haproxy
 
 say "Installing systemd unit"
 UNIT_DIR="$DESTDIR/etc/systemd/system"

@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Runs inside a test server (see run.sh), as root:
+#
+#   check.sh PROXY TLS
+#
+# PROXY is none, haproxy, nginx, caddy or apache; TLS is none, certbot,
+# auto (Caddy) or files. It installs party-time from /release the way a
+# person would (as a normal user, through sudo), creates an event and a
+# guest with party-admin, then accepts the invitation over the web through
+# the proxy, and checks the upgrade path (`init --defaults`) keeps working.
+#
+# certbot and Caddy get real certificates from Pebble (Let's Encrypt's test
+# server, https://pebble:14000); "files" uses a self-signed certificate.
+set -euo pipefail
+
+PROXY=$1
+TLS=$2
+HOST=party.test
+PEBBLE=https://pebble:14000/dir
+
+step() { printf '\n--- %s\n' "$*"; }
+fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
+
+# ---- the scenario's surroundings ---------------------------------------------
+case "$TLS" in
+    certbot | auto)
+        step "Trusting Pebble's CA"
+        cp /pebble/minica.pem /usr/local/share/ca-certificates/pebble-minica.crt
+        update-ca-certificates > /dev/null
+        ;;
+esac
+case "$TLS" in
+    certbot)
+        # certbot reads this for every run, including renewals.
+        mkdir -p /etc/letsencrypt
+        echo "server = $PEBBLE" > /etc/letsencrypt/cli.ini
+        ;;
+    auto)
+        # Point Caddy's automatic HTTPS at Pebble; keep the stock site.
+        { printf '{\n\tacme_ca %s\n}\n\n' "$PEBBLE"; cat /etc/caddy/Caddyfile; } > /tmp/Caddyfile
+        mv /tmp/Caddyfile /etc/caddy/Caddyfile
+        ;;
+    files)
+        step "Making a self-signed certificate"
+        mkdir -p /etc/ssl/party-test
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$HOST" \
+            -addext "subjectAltName=DNS:$HOST" \
+            -keyout /etc/ssl/party-test/key.pem -out /etc/ssl/party-test/cert.pem 2> /dev/null
+        ;;
+esac
+
+case "$TLS" in
+    none) BASE="http://$HOST" ;;
+    *) BASE="https://$HOST" ;;
+esac
+[[ "$PROXY" == none ]] && BASE="http://$HOST:6565"
+
+case "$TLS" in
+    files) TLS_JSON='{"mode": "files", "cert": "/etc/ssl/party-test/cert.pem", "key": "/etc/ssl/party-test/key.pem"}' ;;
+    certbot) TLS_JSON='{"mode": "certbot", "email": "harness@example.test"}' ;;
+    *) TLS_JSON="{\"mode\": \"$TLS\"}" ;;
+esac
+cat > /home/tester/answers.json << EOF
+{
+  "public_url": "$BASE",
+  "proxy": "$PROXY",
+  "tls": $TLS_JSON,
+  "timezone": "America/Chicago",
+  "default_host": {"name": "Harness Host", "email": "host@example.test"}
+}
+EOF
+chown tester: /home/tester/answers.json
+
+# ---- install -------------------------------------------------------------------
+step "Installing ($PROXY, TLS $TLS) as tester, through sudo"
+su - tester -c '/release/party-time init --answers ~/answers.json' || fail "the installer failed"
+
+systemctl is-active --quiet party-time || fail "party-time isn't running"
+case "$PROXY" in
+    none) ;;
+    apache) systemctl is-active --quiet apache2 || fail "apache2 isn't running" ;;
+    *) systemctl is-active --quiet "$PROXY" || fail "$PROXY isn't running" ;;
+esac
+
+# ---- the admin CLI -------------------------------------------------------------
+for _ in $(seq 30); do
+    party-admin guest list > /dev/null 2>&1 && break
+    sleep 1
+done
+step "Creating an event and a guest with party-admin"
+TITLE="Harness Party $RANDOM"
+out=$(party-admin event add --title "$TITLE" --when "2030-01-02 19:00" --location "The test rig")
+echo "$out"
+EVENT=$(sed -n 's/^Created event \([0-9]*\):.*/\1/p' <<< "$out")
+[[ -n "$EVENT" ]] || fail "no event id in: $out"
+
+out=$(party-admin guest add --name "Web Guest")
+echo "$out"
+GUEST=$(sed -n 's/^Created guest \([0-9]*\):.*/\1/p' <<< "$out")
+[[ -n "$GUEST" ]] || fail "no guest id in: $out"
+
+out=$(party-admin invite --event "$EVENT" --guest "$GUEST")
+echo "$out"
+LINK=$(grep -o "$BASE/i/[0-9a-f]*" <<< "$out" || true)
+[[ -n "$LINK" ]] || fail "no invite link starting with $BASE in: $out"
+TOKEN=${LINK##*/}
+
+# ---- the web -------------------------------------------------------------------
+CURL=(curl -sS --max-time 20 --resolve "$HOST:80:127.0.0.1" --resolve "$HOST:443:127.0.0.1" --resolve "$HOST:6565:127.0.0.1")
+case "$TLS" in
+    certbot | auto)
+        # Pebble signs with a root it makes at startup.
+        curl -sS --cacert /pebble/minica.pem https://pebble:15000/roots/0 > /tmp/pebble-root.pem
+        curl -sS --cacert /pebble/minica.pem https://pebble:15000/intermediates/0 >> /tmp/pebble-root.pem
+        CURL+=(--cacert /tmp/pebble-root.pem)
+        ;;
+    files) CURL+=(--cacert /etc/ssl/party-test/cert.pem) ;;
+esac
+
+accept_invite() {
+    local jar=$1
+    step "Accepting the invitation at $LINK"
+    # Caddy gets its certificate in the background after it starts, and a
+    # proxy reload takes a moment, so give the first request some time.
+    local final="" try
+    for try in $(seq 30); do
+        final=$("${CURL[@]}" -c "$jar" -b "$jar" -L -o /tmp/landing.html -w '%{http_code} %{url_effective}' "$LINK" 2> /tmp/curl.err) && break
+        final=""
+        sleep 1
+    done
+    [[ -n "$final" ]] || { cat /tmp/curl.err >&2; fail "couldn't fetch the invite link (TLS or proxy trouble?)"; }
+    [[ $try -gt 1 ]] && echo "(answered after $try tries)"
+    echo "landed on: $final"
+    [[ "$final" == "200 $BASE/"* ]] || fail "expected a 200 page on $BASE, got: $final"
+    grep -q "party_guest" "$jar" || fail "no party_guest cookie after accepting the invite"
+    "${CURL[@]}" -b "$jar" -o /tmp/events.html --fail "$BASE/events" || fail "GET /events failed"
+    grep -q "$TITLE" /tmp/events.html || fail "/events doesn't list \"$TITLE\""
+    echo "/events lists \"$TITLE\""
+}
+accept_invite /tmp/cookies
+
+if [[ "$TLS" != none ]]; then
+    step "Checking plain HTTP redirects to HTTPS"
+    loc=$("${CURL[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "http://$HOST/events")
+    echo "$loc"
+    [[ "$loc" == "301 https://$HOST/events" || "$loc" == "308 https://$HOST/events" ]] || fail "expected a redirect to https, got: $loc"
+fi
+
+step "Checking the invite token stayed out of the logs"
+if grep -rqs -- "$TOKEN" /var/log; then
+    grep -rls -- "$TOKEN" /var/log >&2
+    fail "the invite token is in a log file"
+fi
+if journalctl --no-pager 2> /dev/null | grep -q -- "$TOKEN"; then
+    journalctl --no-pager | grep -- "$TOKEN" | head -3 >&2
+    fail "the invite token is in the journal"
+fi
+echo "not in /var/log or the journal"
+
+# ---- upgrade -------------------------------------------------------------------
+step "Rerunning the installer with --defaults (an upgrade)"
+su - tester -c '/release/party-time init --defaults' || fail "the rerun failed"
+sleep 2
+"${CURL[@]}" -b /tmp/cookies -o /tmp/events.html --fail "$BASE/events" || fail "GET /events failed after the rerun"
+grep -q "$TITLE" /tmp/events.html || fail "/events lost \"$TITLE\" after the rerun"
+echo "still serving \"$TITLE\" with the old cookie"
+
+printf '\nPASS: %s with TLS %s\n' "$PROXY" "$TLS"

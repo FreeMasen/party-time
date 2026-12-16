@@ -1,0 +1,50 @@
+# Unit tests, then tests/install/run.sh: fresh installs in Docker for every
+# proxy and TLS combination, each checked with party-admin and a web
+# client (certbot gets real certificates from Pebble, Let's Encrypt's test
+# server).
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit and install tests
+    # The install tests run Ubuntu 24.04 servers, so build on 24.04 too
+    # (the binary needs the same glibc or older).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # DuckDB is compiled in, which dominates a cold build; cache it.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      # The dev build shares DuckDB with the tests above (Cargo.toml builds
+      # it optimized even in dev), so this costs little.
+      - name: Build party-time
+        run: cargo build --locked --bin party-time
+
+      - name: Install tests
+        run: PARTY_BIN=target/debug/party-time tests/install/run.sh
+
+      - name: Upload install test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: install-test-logs
+          path: target/install-test/*.log
+          if-no-files-found: ignore

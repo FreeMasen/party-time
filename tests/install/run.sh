@@ -9,7 +9,8 @@
 #
 # Needs Docker. The first run builds party-time for Linux in a container
 # (DuckDB is compiled in, so that takes a while; later runs reuse the
-# build cache in the party-install-target volume).
+# build cache in the party-install-target volume). On a Linux machine that
+# already built it (as CI does), PARTY_BIN=path/to/party-time skips that.
 #
 # certbot and Caddy's automatic HTTPS get real certificates from Pebble,
 # Let's Encrypt's test ACME server, running next to the servers. Each
@@ -46,16 +47,21 @@ fi
 say() { printf '==> %s\n' "$*"; }
 
 # ---- build party-time for Linux --------------------------------------------------
-say "Building party-time for Linux ($RUST_IMAGE)"
 mkdir -p "$WORK/release"
-docker run --rm \
-    -v "$REPO:/src:ro" \
-    -v party-install-target:/target \
-    -v party-install-cargo:/usr/local/cargo/registry \
-    -v "$WORK/release:/out" \
-    -e CARGO_TARGET_DIR=/target \
-    -w /src "$RUST_IMAGE" \
-    sh -c 'cargo build --release --locked --bin party-time && cp /target/release/party-time /out/'
+if [[ -n "${PARTY_BIN:-}" ]]; then
+    say "Using $PARTY_BIN"
+    cp "$PARTY_BIN" "$WORK/release/party-time"
+else
+    say "Building party-time for Linux ($RUST_IMAGE)"
+    docker run --rm \
+        -v "$REPO:/src:ro" \
+        -v party-install-target:/target \
+        -v party-install-cargo:/usr/local/cargo/registry \
+        -v "$WORK/release:/out" \
+        -e CARGO_TARGET_DIR=/target \
+        -w /src "$RUST_IMAGE" \
+        sh -c 'cargo build --release --locked --bin party-time && cp /target/release/party-time /out/'
+fi
 rm -rf "$WORK/release/public"
 cp -R "$REPO/public" "$WORK/release/public"
 

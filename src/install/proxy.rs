@@ -215,9 +215,6 @@ impl Site {
     /// Writes the config, switches it on and runs the proxy's check. If the
     /// check fails, everything is put back as it was.
     fn install(&self, fs: &Target, text: &str) -> anyhow::Result<()> {
-        if self.proxy == Proxy::Haproxy {
-            haproxy_port_conflicts()?;
-        }
         let old = fs.read(&self.config)?;
         fs.write(&self.config, text.as_bytes(), 0o644)?;
         let mut undo: Vec<Box<dyn Fn()>> = Vec::new();
@@ -332,6 +329,10 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
         }
     }
 
+    // Refuse before changing anything (enable() edits /etc/default/haproxy).
+    if a.proxy == Proxy::Haproxy {
+        haproxy_port_conflicts()?;
+    }
     // A new -f on HAProxy's command line takes a restart, not a reload.
     let mut restart = site.enable()?;
     if certbot {

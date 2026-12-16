@@ -100,6 +100,44 @@ pub struct GuestLink {
     pub link_unclaimed: bool,
 }
 
+/// Body of `POST /guests/{id}/edit`. Fields left out stay as they are.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct GuestEdit {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub clear_email: bool,
+}
+
+/// Body of `POST /guests/merge`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MergeRequest {
+    /// The guest who remains.
+    pub keep: i64,
+    /// The guest folded into `keep` and then deleted.
+    pub other: i64,
+    /// Only report what would happen.
+    pub dry_run: bool,
+}
+
+/// What a merge did, or would do.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MergeResult {
+    pub kept: GuestLink,
+    pub removed_id: i64,
+    pub removed_name: String,
+    pub removed_email: Option<String>,
+    pub dry_run: bool,
+    pub invitations_moved: usize,
+    pub invitations_combined: usize,
+    pub comments_moved: usize,
+    pub events_moved: usize,
+    pub guests_added_moved: usize,
+    pub invites_sent_moved: usize,
+    pub default_host_moved: bool,
+    pub email_moved: bool,
+}
+
 /// Body of `POST /guests/{id}/event-creation`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EventCreation {
@@ -204,6 +242,8 @@ pub fn router(state: AppState) -> Router {
         .route("/invites", post(invite))
         .route("/guests/{id}/rotate-link", post(rotate_link))
         .route("/guests/{id}/event-creation", post(set_event_creation))
+        .route("/guests/{id}/edit", post(edit_guest))
+        .route("/guests/merge", post(merge_guests))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .with_state(state)
 }
@@ -653,6 +693,81 @@ async fn set_event_creation(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no guest with id {guest_id}")))?;
     Ok(Json(guest_link(&state, guest)))
+}
+
+/// Changes a guest's name or email.
+async fn edit_guest(
+    State(state): State<AppState>,
+    Path(guest_id): Path<i64>,
+    Json(edit): Json<GuestEdit>,
+) -> Result<Json<GuestLink>, ApiError> {
+    let name = match edit.name.map(|n| n.trim().to_string()) {
+        Some(n) if n.is_empty() => return Err(ApiError::bad_request("name can't be empty")),
+        other => other,
+    };
+    let email = match (edit.email, edit.clear_email) {
+        (Some(_), true) => return Err(ApiError::bad_request("give an email or clear it, not both")),
+        (None, true) => Some(None),
+        (Some(e), false) => match data::normalize_email(&e) {
+            Ok(Some(e)) => Some(Some(e)),
+            Ok(None) => return Err(ApiError::bad_request("the email is empty; to remove it, clear it instead")),
+            Err(msg) => return Err(ApiError::bad_request(msg)),
+        },
+        (None, false) => None,
+    };
+    if name.is_none() && email.is_none() {
+        return Err(ApiError::bad_request("nothing to change: give a name or an email"));
+    }
+    let outcome = state
+        .db(move |c| data::update_guest(c, guest_id, name.as_deref(), email.as_ref().map(|e| e.as_deref())))
+        .await?;
+    match outcome {
+        data::UpdateGuest::Updated(g) => Ok(Json(guest_link(&state, g))),
+        data::UpdateGuest::NotFound => Err(ApiError::not_found(format!("no guest with id {guest_id}"))),
+        data::UpdateGuest::EmailTaken(other) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} already belongs to guest {} ({}). If they're the same person, combine them with \
+                 `party-time guest merge {guest_id} {}`",
+                other.email.as_deref().unwrap_or_default(),
+                other.id,
+                other.name,
+                other.id
+            ),
+        )),
+    }
+}
+
+/// Folds one guest into another.
+async fn merge_guests(
+    State(state): State<AppState>,
+    Json(req): Json<MergeRequest>,
+) -> Result<Json<MergeResult>, ApiError> {
+    let (keep, other, dry_run) = (req.keep, req.other, req.dry_run);
+    match state.db(move |c| data::merge_guests(c, keep, other, dry_run)).await? {
+        data::MergeGuests::SameGuest => Err(ApiError::bad_request("those are the same guest")),
+        data::MergeGuests::NotFound(id) => Err(ApiError::not_found(format!("no guest with id {id}"))),
+        data::MergeGuests::Merged(m) => {
+            if !dry_run {
+                tracing::info!("merged guest {} ({}) into guest {}", m.removed.id, m.removed.name, m.kept.id);
+            }
+            Ok(Json(MergeResult {
+                removed_id: m.removed.id,
+                removed_name: m.removed.name,
+                removed_email: m.removed.email,
+                kept: guest_link(&state, m.kept),
+                dry_run,
+                invitations_moved: m.invitations_moved,
+                invitations_combined: m.invitations_combined,
+                comments_moved: m.comments_moved,
+                events_moved: m.events_moved,
+                guests_added_moved: m.guests_added_moved,
+                invites_sent_moved: m.invites_sent_moved,
+                default_host_moved: m.default_host_moved,
+                email_moved: m.email_moved,
+            }))
+        }
+    }
 }
 
 // ---- errors ----

@@ -1,6 +1,6 @@
 {#- The guest's own link, feed and calendar addresses; making a new link;
-    and, for guests a host added, fixing their name. Sent no-store, since
-    it shows the guest's login link. -#}
+    changing their name and email. Sent no-store, since it shows the
+    guest's login link. -#}
 {% extends "base.html" %}
 
 {% block title %}Your link · {{ super() }}{% endblock %}
@@ -27,6 +27,9 @@
 </div>
 {% elif notice == "renamed" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong> Hosts now see you as {{ guest.name }}.</p></div>
+{% elif notice == "email" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong>
+    {% if guest.email %}Hosts who invite {{ guest.email }} will reach you.{% else %}You have no email address on file now.{% endif %}</p></div>
 {% endif %}
 {% if error %}
 <p class="form-error" role="alert"><strong>{{ error }}</strong></p>
@@ -44,7 +47,6 @@
     </form>
 </section>
 
-{% if can_rename %}
 <section class="me-name">
     <h2>Your name</h2>
     <form method="post" action="/me/name">
@@ -55,7 +57,18 @@
         <button type="submit" class="{{ cls.button }}">Save name</button>
     </form>
 </section>
-{% endif %}
+
+<section class="me-email">
+    <h2>Your email</h2>
+    <form method="post" action="/me/email">
+        <label>
+            <span>Hosts who know it can invite you with it, and whoever runs this site may use it to send you
+                your link. It isn't shown to anyone. Leave it empty to remove it.</span>
+            <input type="email" name="email" value="{{ guest.email or "" }}" maxlength="254" autocomplete="email" />
+        </label>
+        <button type="submit" class="{{ cls.button }}">Save email</button>
+    </form>
+</section>
 
 <section class="me-subscriptions">
     <h2>Calendar and feed</h2>

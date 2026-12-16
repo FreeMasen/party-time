@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
         .route("/me/name", post(me_rename))
+        .route("/me/email", post(me_email))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
@@ -116,6 +117,7 @@ struct MeQuery {
     welcome: Option<String>,
     rotated: Option<String>,
     renamed: Option<String>,
+    email: Option<String>,
 }
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
@@ -128,6 +130,8 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("rotated")
     } else if q.renamed.is_some() {
         Some("renamed")
+    } else if q.email.is_some() {
+        Some("email")
     } else {
         None
     };
@@ -144,7 +148,6 @@ fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error:
             link => state.invite_link(&guest.token),
             feed_url => state.feed_link(&guest.feed_token),
             calendar_url => state.calendar_link(&guest.feed_token),
-            can_rename => guest.can_rename(),
             notice => notice,
             error => error,
             rotate_minutes => data::SELF_ROTATE_EVERY.as_mins(),
@@ -186,24 +189,58 @@ struct NameForm {
     name: String,
 }
 
-/// Lets guests a host added fix the name the host typed.
+/// Guests choosing what hosts and other guests call them.
 async fn me_rename(State(state): State<AppState>, jar: CookieJar, Form(form): Form<NameForm>) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
-    if !guest.can_rename() {
-        return render_me(&state, &guest, None, Some("Your name was set by the person who runs this site. Ask them to change it.".into()));
-    }
     let name = form.name.trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return render_me(&state, &guest, None, Some(format!("Your name needs 1 to {MAX_NAME_CHARS} characters.")));
     }
     let guest_id = guest.id;
-    match state.db(move |c| data::rename_self(c, guest_id, &name)).await? {
-        Some(_) => Ok(Redirect::to("/me?renamed=1").into_response()),
-        None => Ok(unknown_guest(jar)),
+    match state.db(move |c| data::update_guest(c, guest_id, Some(&name), None)).await? {
+        data::UpdateGuest::Updated(_) => Ok(Redirect::to("/me?renamed=1").into_response()),
+        data::UpdateGuest::NotFound => Ok(unknown_guest(jar)),
+        data::UpdateGuest::EmailTaken(_) => unreachable!("the email didn't change"),
     }
 }
+
+#[derive(Deserialize)]
+struct EmailForm {
+    #[serde(default)]
+    email: String,
+}
+
+/// Hosts invite people already on the site by email, and the admin uses
+/// emails for mail merges; neither page shows them to others. Each address
+/// belongs to one guest, so a taken one is refused.
+async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): Form<EmailForm>) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let email = match data::normalize_email(&form.email) {
+        Ok(e) => e,
+        Err(msg) => return render_me(&state, &guest, None, Some(msg.into())),
+    };
+    let guest_id = guest.id;
+    let set = email.clone();
+    match state.db(move |c| data::update_guest(c, guest_id, None, Some(set.as_deref()))).await? {
+        data::UpdateGuest::Updated(_) => Ok(Redirect::to("/me?email=1").into_response()),
+        data::UpdateGuest::NotFound => Ok(unknown_guest(jar)),
+        data::UpdateGuest::EmailTaken(_) => render_me(
+            &state,
+            &guest,
+            None,
+            Some(
+                "That email address belongs to another guest. If they're you too, ask whoever runs this site to \
+                 combine them."
+                    .into(),
+            ),
+        ),
+    }
+}
+
 
 /// Events that have been over for longer than this are left off the first
 /// page load and fetched lazily as the guest scrolls.

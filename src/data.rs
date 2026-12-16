@@ -103,8 +103,7 @@ ALTER TABLE invitations ADD COLUMN IF NOT EXISTS invited_by BIGINT;
 
 -- Guests a host added on the site (NULL: added by the admin). A host saw
 -- their first link, so it works once: opening it swaps in a fresh token
--- (`claimed_at`, UTC) that only the guest's browser has. They may also fix
--- the name the host typed.
+-- (`claimed_at`, UTC) that only the guest's browser has.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS added_by BIGINT;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP;
 -- When the guest last made themselves a new link (UTC), for the rate limit.
@@ -456,11 +455,6 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// Host-added guests haven't been named by the admin, so they may fix it.
-    pub fn can_rename(&self) -> bool {
-        self.added_by.is_some()
-    }
-
     /// Their current link was seen by the host who added them.
     pub fn needs_claim(&self) -> bool {
         self.added_by.is_some() && !self.claimed
@@ -1278,15 +1272,153 @@ pub fn self_rotate(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<S
     Ok(Some(SelfRotate::Done(guest)))
 }
 
-/// Host-added guests fixing their own name. False for admin-added guests.
-pub fn rename_self(c: &mut Connection, guest_id: i64, name: &str) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(
-            &format!("UPDATE guests SET name = ? WHERE id = ? AND added_by IS NOT NULL RETURNING {GUEST_COLS}"),
-            params![name, guest_id],
-            guest_from_row,
-        )
-        .optional()?)
+/// Trims and lowercases an email; empty means "no email".
+pub fn normalize_email(raw: &str) -> Result<Option<String>, &'static str> {
+    let email = raw.trim().to_lowercase();
+    if email.is_empty() {
+        return Ok(None);
+    }
+    let ok = email.len() <= 254
+        && !email.contains(char::is_whitespace)
+        && email.split_once('@').is_some_and(|(user, domain)| !user.is_empty() && domain.contains('.') && !domain.contains('@'));
+    if ok { Ok(Some(email)) } else { Err("That doesn't look like an email address.") }
+}
+
+pub enum UpdateGuest {
+    Updated(Guest),
+    NotFound,
+    /// Emails are unique; this is the guest who already has it.
+    EmailTaken(Guest),
+}
+
+/// Changes a guest's name and/or email (`Some(None)` removes the email).
+/// Callers trim and check them; emails are compared case-insensitively, so
+/// `Pat@Example.com` can't sit next to `pat@example.com`.
+pub fn update_guest(
+    c: &mut Connection,
+    guest_id: i64,
+    name: Option<&str>,
+    email: Option<Option<&str>>,
+) -> anyhow::Result<UpdateGuest> {
+    let t = c.transaction()?;
+    if get_guest(&t, guest_id)?.is_none() {
+        return Ok(UpdateGuest::NotFound);
+    }
+    if let Some(Some(email)) = email {
+        let taken = t
+            .query_row(
+                &format!("SELECT {GUEST_COLS} FROM guests WHERE lower(email) = lower(?) AND id <> ?"),
+                params![email, guest_id],
+                guest_from_row,
+            )
+            .optional()?;
+        if let Some(other) = taken {
+            return Ok(UpdateGuest::EmailTaken(other));
+        }
+    }
+    if let Some(name) = name {
+        t.execute("UPDATE guests SET name = ? WHERE id = ?", params![name, guest_id])?;
+    }
+    if let Some(email) = email {
+        t.execute("UPDATE guests SET email = ? WHERE id = ?", params![email, guest_id])?;
+    }
+    let guest = get_guest(&t, guest_id)?.expect("checked above");
+    t.commit()?;
+    Ok(UpdateGuest::Updated(guest))
+}
+
+/// What `merge_guests` did (or, for a dry run, would do).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeSummary {
+    /// The guest who remains, as they are after the merge.
+    pub kept: Guest,
+    /// The guest who's gone; their link stops working.
+    pub removed: Guest,
+    /// Invitations moved over to the kept guest.
+    pub invitations_moved: usize,
+    /// Events both were invited to, now one invitation (host if either
+    /// was, the kept guest's RSVP, or the other's if the kept one had none).
+    pub invitations_combined: usize,
+    pub comments_moved: usize,
+    /// Events the removed guest created on the site.
+    pub events_moved: usize,
+    /// Guests the removed guest added on the site, and invitations they sent.
+    pub guests_added_moved: usize,
+    pub invites_sent_moved: usize,
+    pub default_host_moved: bool,
+    /// The kept guest had no email, so they took the removed guest's.
+    pub email_moved: bool,
+}
+
+pub enum MergeGuests {
+    Merged(Box<MergeSummary>),
+    NotFound(i64),
+    SameGuest,
+}
+
+/// Folds `other` into `keep`: everything `other` was invited to, said,
+/// created or added becomes `keep`'s, then `other` is deleted (so their link
+/// stops working). `keep` keeps their own name, link and, if they have one,
+/// email. With `dry_run` nothing changes; the summary says what would.
+pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) -> anyhow::Result<MergeGuests> {
+    if keep == other {
+        return Ok(MergeGuests::SameGuest);
+    }
+    let t = c.transaction()?;
+    let Some(kept) = get_guest(&t, keep)? else { return Ok(MergeGuests::NotFound(keep)) };
+    let Some(removed) = get_guest(&t, other)? else { return Ok(MergeGuests::NotFound(other)) };
+
+    // Events both are invited to: fold the other's invitation into keep's.
+    let invitations_combined = t.execute(
+        "UPDATE invitations AS k SET
+             host = coalesce(k.host, false) OR coalesce(o.host, false),
+             response = coalesce(k.response, o.response),
+             responded_at = CASE WHEN k.response IS NULL THEN o.responded_at ELSE k.responded_at END,
+             invited_at = least(coalesce(k.invited_at, o.invited_at), coalesce(o.invited_at, k.invited_at)),
+             invited_by = coalesce(k.invited_by, o.invited_by)
+         FROM invitations AS o
+         WHERE k.guest_id = ? AND o.guest_id = ? AND k.event_id = o.event_id",
+        params![keep, other],
+    )?;
+    t.execute(
+        "DELETE FROM invitations WHERE guest_id = ? AND event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?)",
+        params![other, keep],
+    )?;
+    let invitations_moved = t.execute("UPDATE invitations SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
+    let invites_sent_moved = t.execute("UPDATE invitations SET invited_by = ? WHERE invited_by = ?", params![keep, other])?;
+    let comments_moved = t.execute("UPDATE comments SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
+    let events_moved = t.execute("UPDATE events SET created_by = ? WHERE created_by = ?", params![keep, other])?;
+    let guests_added_moved = t.execute("UPDATE guests SET added_by = ? WHERE added_by = ?", params![keep, other])?;
+    let default_host_moved = t.execute(
+        "UPDATE settings SET value = ? WHERE key = ? AND value = ?",
+        params![keep.to_string(), DEFAULT_HOST_KEY, other.to_string()],
+    )? > 0;
+    if removed.can_create_events {
+        t.execute("UPDATE guests SET can_create_events = true WHERE id = ?", [keep])?;
+    }
+    t.execute("DELETE FROM guests WHERE id = ?", [other])?;
+    let email_moved = kept.email.is_none() && removed.email.is_some();
+    if email_moved {
+        t.execute("UPDATE guests SET email = ? WHERE id = ?", params![removed.email, keep])?;
+    }
+    let kept = get_guest(&t, keep)?.expect("not deleted");
+    if dry_run {
+        t.rollback()?;
+    } else {
+        t.commit()?;
+    }
+    Ok(MergeGuests::Merged(Box::new(MergeSummary {
+        kept,
+        removed,
+        invitations_moved,
+        invitations_combined,
+        comments_moved,
+        events_moved,
+        guests_added_moved,
+        invites_sent_moved,
+        default_host_moved,
+        email_moved,
+    })))
 }
 
 pub fn rotate_token(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
@@ -1665,4 +1797,149 @@ pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::R
         Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(7)? })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod guest_edit_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c
+    }
+
+    fn add_guest(c: &Connection, id: i64, name: &str, email: Option<&str>) {
+        c.execute(
+            "INSERT INTO guests (id, name, email, token, feed_token) VALUES (?, ?, ?, ?, ?)",
+            params![id, name, email, new_token(), new_token()],
+        )
+        .unwrap();
+    }
+
+    fn count(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn update_guest_checks_emails_case_insensitively() {
+        let mut c = db();
+        add_guest(&c, 1, "Maya", Some("maya@example.test"));
+        add_guest(&c, 2, "Theo", None);
+        assert!(matches!(
+            update_guest(&mut c, 2, None, Some(Some("Maya@Example.test"))).unwrap(),
+            UpdateGuest::EmailTaken(g) if g.id == 1
+        ));
+        // Their own address (in any case) is fine.
+        assert!(matches!(update_guest(&mut c, 1, None, Some(Some("maya@example.test"))).unwrap(), UpdateGuest::Updated(_)));
+        let UpdateGuest::Updated(g) = update_guest(&mut c, 2, Some("Theodore"), Some(Some("theo@example.test"))).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((g.name.as_str(), g.email.as_deref()), ("Theodore", Some("theo@example.test")));
+        let UpdateGuest::Updated(g) = update_guest(&mut c, 2, None, Some(None)).unwrap() else { panic!() };
+        assert_eq!(g.email, None);
+        assert!(matches!(update_guest(&mut c, 99, Some("x"), None).unwrap(), UpdateGuest::NotFound));
+    }
+
+    #[test]
+    fn normalizing_emails() {
+        assert_eq!(normalize_email("  Pat@Example.COM ").unwrap().as_deref(), Some("pat@example.com"));
+        assert_eq!(normalize_email("   ").unwrap(), None);
+        assert!(normalize_email("pat").is_err());
+        assert!(normalize_email("pat@localhost").is_err());
+        assert!(normalize_email("p at@example.com").is_err());
+    }
+
+    /// Guest 2 is a duplicate of guest 1, with history everywhere a guest
+    /// can appear.
+    fn merge_fixture() -> Connection {
+        let c = db();
+        add_guest(&c, 1, "Maya", None);
+        add_guest(&c, 2, "Maya R", Some("maya@example.test"));
+        add_guest(&c, 3, "Added by 2", None);
+        c.execute_batch(
+            "UPDATE guests SET can_create_events = true WHERE id = 2;
+             UPDATE guests SET added_by = 2 WHERE id = 3;
+             INSERT INTO events (id, title, starts_at, created_by) VALUES
+                 (10, 'Both invited', TIMESTAMP '2030-01-01 19:00', NULL),
+                 (11, 'Only 2', TIMESTAMP '2030-02-01 19:00', NULL),
+                 (12, 'Made by 2', TIMESTAMP '2030-03-01 19:00', 2);
+             INSERT INTO invitations (event_id, guest_id, response, host, invited_by, invited_at) VALUES
+                 (10, 1, NULL, false, NULL, TIMESTAMP '2029-12-02 00:00'),
+                 (10, 2, 'yes', true, NULL, TIMESTAMP '2029-12-01 00:00'),
+                 (11, 2, 'no', false, NULL, TIMESTAMP '2029-12-01 00:00'),
+                 (12, 2, 'yes', true, NULL, TIMESTAMP '2029-12-01 00:00'),
+                 (12, 3, NULL, false, 2, TIMESTAMP '2029-12-01 00:00');
+             INSERT INTO comments (event_id, guest_id, created_at, content) VALUES
+                 (10, 2, TIMESTAMP '2029-12-03 00:00', 'see you there');
+             INSERT INTO settings (key, value) VALUES ('default_host_id', '2');",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn merge_dry_run_reports_and_changes_nothing() {
+        let mut c = merge_fixture();
+        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, true).unwrap() else { panic!() };
+        assert_eq!((m.invitations_combined, m.invitations_moved, m.comments_moved), (1, 2, 1));
+        assert_eq!((m.events_moved, m.guests_added_moved, m.invites_sent_moved), (1, 1, 1));
+        assert!(m.default_host_moved && m.email_moved);
+        assert_eq!(m.kept.email.as_deref(), Some("maya@example.test"));
+        assert_eq!(count(&c, "SELECT count(*) FROM guests WHERE id = 2"), 1, "dry run deleted the guest");
+        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 2"), 3);
+    }
+
+    #[test]
+    fn merge_moves_everything_and_deletes_the_duplicate() {
+        let mut c = merge_fixture();
+        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, false).unwrap() else { panic!() };
+        assert_eq!(m.kept.name, "Maya", "the kept guest keeps their name");
+        assert!(m.kept.can_create_events);
+        assert!(get_guest(&c, 2).unwrap().is_none());
+        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email.as_deref(), Some("maya@example.test"));
+
+        // Event 10: one invitation, host (from 2), RSVP from 2 since 1 had none, earliest invite.
+        let (resp, host, invited): (Option<String>, bool, String) = c
+            .query_row(
+                "SELECT response, host, CAST(invited_at AS VARCHAR) FROM invitations WHERE event_id = 10 AND guest_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((resp.as_deref(), host, invited.as_str()), (Some("yes"), true, "2029-12-01 00:00:00"));
+        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 10"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 1"), 3);
+        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 2 OR invited_by = 2"), 0);
+        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 12 AND guest_id = 3 AND invited_by = 1"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM comments WHERE guest_id = 1"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM events WHERE created_by = 1"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM guests WHERE added_by = 1"), 1);
+        assert_eq!(default_host(&c).unwrap().unwrap().id, 1);
+    }
+
+    #[test]
+    fn merge_keeps_the_kept_guests_own_email_and_rsvp() {
+        let mut c = merge_fixture();
+        c.execute_batch(
+            "UPDATE guests SET email = 'maya.r@example.test' WHERE id = 1;
+             UPDATE invitations SET response = 'maybe' WHERE event_id = 10 AND guest_id = 1;",
+        )
+        .unwrap();
+        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, false).unwrap() else { panic!() };
+        assert!(!m.email_moved);
+        assert_eq!(m.kept.email.as_deref(), Some("maya.r@example.test"));
+        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 10 AND guest_id = 1 AND response = 'maybe'"), 1);
+        // The removed guest's address is free for someone else now.
+        add_guest(&c, 4, "New", Some("maya@example.test"));
+    }
+
+    #[test]
+    fn merge_refuses_nonsense() {
+        let mut c = merge_fixture();
+        assert!(matches!(merge_guests(&mut c, 1, 1, false).unwrap(), MergeGuests::SameGuest));
+        assert!(matches!(merge_guests(&mut c, 1, 99, false).unwrap(), MergeGuests::NotFound(99)));
+        assert!(matches!(merge_guests(&mut c, 99, 1, false).unwrap(), MergeGuests::NotFound(99)));
+    }
 }

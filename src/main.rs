@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{SignedDuration, civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, GuestLink, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -266,6 +266,34 @@ enum GuestCommand {
     /// Stop a guest creating parties. Ones they already made stay.
     DisallowEvents {
         id: i64,
+    },
+    /// Change a guest's name or email. (Guests can also change both
+    /// themselves, on their "Your link" page.)
+    Edit {
+        /// The guest's ID (see `guest list`).
+        id: i64,
+        #[arg(long)]
+        name: Option<String>,
+        /// No two guests can share one; see `guest merge` for duplicates.
+        #[arg(long, conflicts_with = "no_email")]
+        email: Option<String>,
+        /// Remove their email.
+        #[arg(long)]
+        no_email: bool,
+    },
+    /// Combine two guests who are the same person. KEEP gets everything
+    /// OTHER was invited to, said, created and added, and their email if
+    /// KEEP has none; then OTHER is deleted and their link stops working.
+    ///
+    /// Without --yes it only shows what would happen.
+    Merge {
+        /// The guest who remains, keeping their name and link.
+        keep: i64,
+        /// The guest folded into KEEP and deleted.
+        other: i64,
+        /// Do it.
+        #[arg(long)]
+        yes: bool,
     },
     /// Write guests as CSV for a mail merge: name, email and invite link
     /// for everyone, or one event's guest list with their answers too.
@@ -651,6 +679,56 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let site = g.link.rsplit_once("/i/").map_or(g.link.as_str(), |(base, _)| base);
             println!("{} (guest {}) can now create parties at {site}/events/new.", g.name, g.guest_id);
             println!("They host whatever they create, and can invite people by email from its page.");
+        }
+        Command::Guest(GuestCommand::Edit { id, name, email, no_email }) => {
+            let g: GuestLink =
+                client.post(&format!("/guests/{id}/edit"), &GuestEdit { name, email, clear_email: no_email })?;
+            println!(
+                "Guest {}: {} <{}>",
+                g.guest_id,
+                g.name,
+                g.email.as_deref().unwrap_or("no email")
+            );
+        }
+        Command::Guest(GuestCommand::Merge { keep, other, yes }) => {
+            let m: MergeResult = client.post("/guests/merge", &MergeRequest { keep, other, dry_run: !yes })?;
+            let removed = match &m.removed_email {
+                Some(e) => format!("{} <{e}> (guest {})", m.removed_name, m.removed_id),
+                None => format!("{} (guest {})", m.removed_name, m.removed_id),
+            };
+            let kept = format!("{} (guest {})", m.kept.name, m.kept.guest_id);
+            if m.dry_run {
+                println!("Merging {removed} into {kept} would make these changes:");
+            } else {
+                println!("Merged {removed} into {kept}:");
+            }
+            let mut lines = Vec::new();
+            let mut count = |n: usize, what: &str| {
+                if n > 0 {
+                    lines.push(format!("{n} {what}"));
+                }
+            };
+            count(m.invitations_moved, "invitation(s) moved over");
+            count(m.invitations_combined, "invitation(s) to events both were invited to combined");
+            count(m.comments_moved, "comment(s) moved over");
+            count(m.events_moved, "event(s) they created moved over");
+            count(m.guests_added_moved, "guest(s) they added moved over");
+            count(m.invites_sent_moved, "invitation(s) they sent moved over");
+            if m.default_host_moved {
+                lines.push(format!("{} becomes the default host", m.kept.name));
+            }
+            if m.email_moved {
+                lines.push(format!("{} gets the email {}", m.kept.name, m.kept.email.as_deref().unwrap_or_default()));
+            }
+            lines.push(format!("guest {} deleted, so their link stops working", m.removed_id));
+            for l in lines {
+                println!("  - {l}");
+            }
+            if m.dry_run {
+                println!("Nothing has changed yet. Run it again with --yes to merge.");
+            } else {
+                println!("{}'s link: {}", m.kept.name, m.kept.link);
+            }
         }
         Command::Guest(GuestCommand::DisallowEvents { id }) => {
             let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: false })?;

@@ -20,6 +20,11 @@
 #   CONFIG_DIR=/etc/party-time     party-time.env settings
 #   SERVICE_USER=party             system user the service runs as
 #
+# It also writes $CONFIG_DIR/haproxy.cfg, a TLS-terminating HAProxy config
+# for the host in PARTY_PUBLIC_URL (read from party-time.env, or set
+# PARTY_PUBLIC_URL to override). It never touches /etc/haproxy; the file's
+# comments say how to put it to use.
+#
 # DESTDIR=/some/dir stages everything under that directory instead, for
 # packaging or a trial run: no sudo, no user creation, no ldconfig, no
 # systemctl.
@@ -53,6 +58,7 @@ render() {
         -e "s|@DATA_DIR@|$DATA_DIR|g" \
         -e "s|@CONFIG_DIR@|$CONFIG_DIR|g" \
         -e "s|@SERVICE_USER@|$SERVICE_USER|g" \
+        -e "s|@PUBLIC_HOST@|${PUBLIC_HOST:-}|g" \
         "$1"
 }
 
@@ -118,6 +124,21 @@ else
     render "$SCRIPTS/party-time.env" > "$TMP/party-time.env"
     as_root install -m 0640 "$TMP/party-time.env" "$ENV_FILE"
     [[ -z "$DESTDIR" ]] && as_root chgrp "$SERVICE_USER" "$ENV_FILE"
+fi
+
+# The host part of PARTY_PUBLIC_URL, for haproxy.cfg.
+PUBLIC_URL="${PARTY_PUBLIC_URL:-$(as_root sed -n 's/^PARTY_PUBLIC_URL=//p' "$ENV_FILE" | tail -n 1)}"
+PUBLIC_URL="${PUBLIC_URL//[\"\']/}"
+PUBLIC_HOST="${PUBLIC_URL#*://}"
+PUBLIC_HOST="${PUBLIC_HOST%%/*}"
+PUBLIC_HOST="${PUBLIC_HOST%%:*}"
+PUBLIC_HOST="$(printf '%s' "$PUBLIC_HOST" | tr '[:upper:]' '[:lower:]')"
+if [[ "$PUBLIC_URL" != https://* || ! "$PUBLIC_HOST" =~ ^[a-z0-9.-]+$ || "$PUBLIC_HOST" == party.example.com ]]; then
+    say "Skipping haproxy.cfg: set PARTY_PUBLIC_URL in $ENV_FILE to your https:// address and rerun"
+else
+    say "Writing an HAProxy config for $PUBLIC_HOST to $DESTDIR$CONFIG_DIR/haproxy.cfg"
+    render "$SCRIPTS/haproxy.cfg" > "$TMP/haproxy.cfg"
+    as_root install -m 0644 "$TMP/haproxy.cfg" "$DESTDIR$CONFIG_DIR/haproxy.cfg"
 fi
 
 say "Installing systemd unit"

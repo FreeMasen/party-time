@@ -7,6 +7,14 @@
 # access log records those paths with the token (and any query string)
 # blanked out.
 
+{% if https %}
+# Caddy redirects plain HTTP itself, unless another site claims port 80
+# (Ubuntu's stock Caddyfile has a catch-all `:80`), so say it explicitly.
+http://{{ host }} {
+    redir https://{host}{uri} permanent
+}
+
+{% endif %}
 {% if tls == "none" %}http://{% endif %}{{ host }} {
 {% if tls == "files" %}
     tls {{ cert }} {{ key }}

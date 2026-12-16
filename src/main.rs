@@ -66,6 +66,12 @@ enum Command {
         /// For upgrades.
         #[arg(long, conflicts_with_all = ["name", "guest"])]
         defaults: bool,
+        /// Don't ask anything: take the answers from this JSON file (the
+        /// keys of install.json, any left out keep their defaults, plus an
+        /// optional "default_host": {"name": ..., "email": ...}). For
+        /// unattended installs.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["name", "guest", "defaults"])]
+        answers: Option<PathBuf>,
         /// Stage the install under DIR instead: no sudo, users, systemctl,
         /// proxy checks or certbot.
         #[arg(long, value_name = "DIR", conflicts_with_all = ["name", "guest"])]
@@ -306,14 +312,14 @@ fn parse_datetime(s: &str) -> Result<DateTime, String> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init { name, email, guest, defaults, root, apply } => {
+        Command::Init { name, email, guest, defaults, answers, root, apply } => {
             let spec = match (guest, name) {
                 (Some(id), _) => data::HostSpec::Existing(id),
                 (None, Some(name)) => data::HostSpec::New { name, email },
                 (None, None) => {
                     return match apply {
                         Some(plan) => install::apply_file(&plan),
-                        None => install::run(install::Options { defaults, root }),
+                        None => install::run(install::Options { defaults, answers, root }),
                     };
                 }
             };

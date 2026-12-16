@@ -88,6 +88,7 @@ pub struct NewHost {
 
 pub struct Options {
     pub defaults: bool,
+    pub answers: Option<PathBuf>,
     pub root: Option<PathBuf>,
 }
 
@@ -97,7 +98,7 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     if !staging && !cfg!(target_os = "linux") {
         bail!("this installs a systemd service, so it needs Linux (use --root DIR for a trial run elsewhere)");
     }
-    if !opts.defaults && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    if !opts.defaults && opts.answers.is_none() && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
         bail!(
             "init asks questions, so it needs a terminal. Use `init --defaults` to rerun with the last answers, \
              or `init --name ...` to only set up a database"
@@ -116,7 +117,20 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     let installed_app = previous.as_ref().map(|a| files::Target::new(opts.root.clone()).at(&a.app_dir));
     let source = find_source(&binary, installed_app.as_deref())?;
 
-    let plan = if opts.defaults {
+    let plan = if let Some(path) = &opts.answers {
+        let (answers, host, start) = answers_from_file(path, &defaults)?;
+        let host = match db_state(&answers.db()) {
+            _ if staging => None,
+            DbState::Exists => None,
+            _ if host.is_none() && !installed => {
+                bail!("{} needs a \"default_host\" for a first install", path.display())
+            }
+            _ => host,
+        };
+        let plan = Plan { answers, host, start, root: opts.root, binary, source };
+        print_summary(&plan);
+        plan
+    } else if opts.defaults {
         let db = db_state(&defaults.db());
         if !staging && !installed && db != DbState::Exists {
             bail!("a first install needs a default host; run `party-time init` in a terminal to answer its questions");
@@ -357,8 +371,10 @@ impl Form<'_> {
                     };
                     let cert = self.existing_file("Certificate (full chain, PEM)", cert_d)?;
                     let key = self.existing_file("Private key (PEM)", key_d)?;
-                    if proxy == Proxy::Haproxy {
-                        say("HAProxy needs these in one file, so init combines them. Rerun init after you replace them.");
+                    match proxy {
+                        Proxy::Haproxy => say("HAProxy needs these in one file, so init combines them. Rerun init after you replace them."),
+                        Proxy::Caddy => say("Caddy can't read root's files, so init gives it copies. Rerun init after you replace them."),
+                        _ => {}
                     }
                     return Ok(Some(Tls::Files { cert, key }));
                 }
@@ -411,6 +427,51 @@ impl Form<'_> {
             .interact_text()?;
         Ok(NewHost { name: name.trim().into(), email: Some(email.trim().to_lowercase()).filter(|e| !e.is_empty()) })
     }
+}
+
+/// `--answers FILE`: the file's keys laid over the defaults, then checked
+/// the way the form checks them.
+fn answers_from_file(path: &Path, defaults: &Answers) -> anyhow::Result<(Answers, Option<NewHost>, bool)> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let serde_json::Value::Object(mut given) = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+    else {
+        bail!("{} should hold a JSON object", path.display());
+    };
+    let host: Option<NewHost> = match given.remove("default_host") {
+        Some(v) => Some(serde_json::from_value(v).context("default_host needs a \"name\" (and optionally \"email\")")?),
+        None => None,
+    };
+    let start = match given.remove("start") {
+        Some(v) => v.as_bool().context("start should be true or false")?,
+        None => true,
+    };
+    let listen_given = given.contains_key("listen");
+    let serde_json::Value::Object(mut merged) = serde_json::to_value(defaults)? else { unreachable!() };
+    merged.extend(given);
+    let mut a: Answers = serde_json::from_value(serde_json::Value::Object(merged))
+        .with_context(|| format!("reading the answers in {}", path.display()))?;
+    a.public_url = a.public_url.trim().trim_end_matches('/').to_string();
+    // A proxy reaches party-time on loopback; without one, guests do.
+    if !listen_given {
+        a.listen = if a.proxy == Proxy::None { "0.0.0.0:6565" } else { "127.0.0.1:6565" }.into();
+    }
+    check_url(&a.public_url, a.tls.https()).map_err(|e| anyhow::anyhow!("public_url {}", e))?;
+    if a.proxy == Proxy::None && a.tls != Tls::None {
+        bail!("tls needs a proxy");
+    }
+    if a.tls == Tls::Auto && a.proxy != Proxy::Caddy {
+        bail!("tls mode \"auto\" is only for Caddy");
+    }
+    if matches!(a.tls, Tls::Certbot { .. }) && a.proxy == Proxy::Caddy {
+        bail!("Caddy gets its own certificates; use tls mode \"auto\"");
+    }
+    crate::parse_grace(&a.rsvp_grace).map_err(|e| anyhow::anyhow!("rsvp_grace: {e}"))?;
+    a.listen.parse::<SocketAddr>().map_err(|_| anyhow::anyhow!("listen should be an address like 127.0.0.1:6565"))?;
+    if let Some(tz) = &a.timezone {
+        jiff::tz::TimeZone::get(tz).with_context(|| format!("unknown time zone {tz:?}"))?;
+    }
+    check_user(&a.service_user).map_err(|e| anyhow::anyhow!("service_user: {e}"))?;
+    Ok((a, host, start))
 }
 
 fn print_summary(plan: &Plan) {
@@ -734,7 +795,7 @@ fn check_url(s: &str, needs_https: bool) -> Result<(), String> {
         return Err("needs to look like https://party.example.com".into());
     }
     if needs_https && !s.starts_with("https://") {
-        return Err("starts with https:// when the proxy handles TLS".into());
+        return Err("must start with https:// when the proxy handles TLS".into());
     }
     Ok(())
 }

@@ -129,6 +129,12 @@ fn live_dir(host: &str) -> PathBuf {
     PathBuf::from(format!("/etc/letsencrypt/live/{host}"))
 }
 
+/// Caddy runs as its own user, which usually can't read a private key, so
+/// it gets copies it owns.
+fn caddy_copies(host: &str) -> (PathBuf, PathBuf) {
+    (PathBuf::from(format!("/etc/caddy/certs/{host}.crt")), PathBuf::from(format!("/etc/caddy/certs/{host}.key")))
+}
+
 fn haproxy_pem(host: &str) -> PathBuf {
     PathBuf::from(format!("/etc/haproxy/certs/{host}.pem"))
 }
@@ -137,8 +143,9 @@ fn haproxy_pem(host: &str) -> PathBuf {
 /// certbot certificate (port 80 only, answering the challenge).
 pub fn render(a: &Answers, https: bool) -> anyhow::Result<String> {
     let host = a.host();
-    let (cert, key) = match &a.tls {
-        Tls::Files { cert, key } => (cert.clone(), key.clone()),
+    let (cert, key) = match (&a.tls, a.proxy) {
+        (Tls::Files { .. }, Proxy::Caddy) => caddy_copies(&host),
+        (Tls::Files { cert, key }, _) => (cert.clone(), key.clone()),
         _ => (live_dir(&host).join("fullchain.pem"), live_dir(&host).join("privkey.pem")),
     };
     let ctx = minijinja::context! {
@@ -335,7 +342,11 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
             site.activate(restart)?;
             restart = false;
             obtain_certificate(a)?;
-            run_hook(&host)?;
+            // The final config below reloads the proxy anyway; HAProxy
+            // also needs the hook's combined file first.
+            if a.proxy == Proxy::Haproxy {
+                run_hook(&host)?;
+            }
         } else {
             if a.proxy == Proxy::Haproxy && !haproxy_pem(&host).exists() {
                 run_hook(&host)?;
@@ -352,6 +363,17 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
         let path = haproxy_pem(&host);
         std::fs::create_dir_all(path.parent().unwrap())?;
         files::write(&path, &pem, 0o600)?;
+    }
+
+    if let (Tls::Files { cert, key }, Proxy::Caddy) = (&a.tls, a.proxy) {
+        let (cert_copy, key_copy) = caddy_copies(&host);
+        std::fs::create_dir_all(cert_copy.parent().unwrap())?;
+        let caddy = files::Owner::lookup("caddy")?;
+        for (from, to, mode) in [(cert, &cert_copy, 0o644), (key, &key_copy, 0o600)] {
+            let bytes = std::fs::read(from).with_context(|| format!("reading {}", from.display()))?;
+            files::write(to, &bytes, mode)?;
+            caddy.chown(to)?;
+        }
     }
 
     say(&format!("Installing the {} config as {}", a.proxy.label(), site.config.display()));
@@ -566,7 +588,7 @@ mod tests {
         let plain = render(&answers(Proxy::Caddy, Tls::None), false).unwrap();
         assert!(plain.contains("\nhttp://party.example.com {"));
         let files = render(&answers(Proxy::Caddy, Tls::Files { cert: "/c".into(), key: "/k".into() }), true).unwrap();
-        assert!(files.contains("tls /c /k"));
+        assert!(files.contains("tls /etc/caddy/certs/party.example.com.crt /etc/caddy/certs/party.example.com.key"));
     }
 
     #[test]

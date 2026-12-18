@@ -95,6 +95,11 @@ CREATE INDEX IF NOT EXISTS event_changes_event_idx ON event_changes (event_id);
 -- (`party-time guest allow-events`).
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS can_create_events BOOLEAN DEFAULT false;
 
+-- When a guest asked to host parties, until the admin answers
+-- (`guest allow-events` or `guest deny-host`). Only used when the
+-- `host_requests` setting is on.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS host_requested_at TIMESTAMP;
+
 -- Who made the event on the site; NULL when the admin made it with the CLI.
 ALTER TABLE events ADD COLUMN IF NOT EXISTS created_by BIGINT;
 
@@ -182,6 +187,8 @@ fn migrate_notes_to_comments(c: &mut Connection) -> anyhow::Result<()> {
 const DEFAULT_HOST_KEY: &str = "default_host_id";
 /// The CSS framework, as given to `party-time css set` (see `css.rs`).
 pub const CSS_KEY: &str = "css";
+/// "on" when guests may ask to host from their page (`guest ask-to-host`).
+pub const HOST_REQUESTS_KEY: &str = "host_requests";
 
 pub fn get_setting(c: &Connection, key: &str) -> anyhow::Result<Option<String>> {
     Ok(c
@@ -1214,11 +1221,108 @@ pub fn comments_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<V
 /// Gives a guest a new token, which kills their old link.
 /// Lets a guest create parties on the site, or stops them. Parties they
 /// already made are unaffected.
+/// Allowing a guest also answers any request they made to host.
 pub fn set_can_create_events(c: &mut Connection, guest_id: i64, allowed: bool) -> anyhow::Result<Option<Guest>> {
     Ok(c
         .query_row(
-            &format!("UPDATE guests SET can_create_events = ? WHERE id = ? RETURNING {GUEST_COLS}"),
-            params![allowed, guest_id],
+            &format!(
+                "UPDATE guests SET can_create_events = ?, \
+                 host_requested_at = CASE WHEN ? THEN NULL ELSE host_requested_at END \
+                 WHERE id = ? RETURNING {GUEST_COLS}"
+            ),
+            params![allowed, allowed, guest_id],
+            guest_from_row,
+        )
+        .optional()?)
+}
+
+pub fn host_requests_enabled(c: &Connection) -> anyhow::Result<bool> {
+    Ok(get_setting(c, HOST_REQUESTS_KEY)?.as_deref() == Some("on"))
+}
+
+pub fn set_host_requests_enabled(c: &Connection, on: bool) -> anyhow::Result<()> {
+    set_setting(c, HOST_REQUESTS_KEY, if on { "on" } else { "off" })
+}
+
+/// When the guest asked to host (UTC), if they're waiting on an answer.
+pub fn host_request(c: &Connection, guest_id: i64) -> anyhow::Result<Option<DateTime>> {
+    let when: Option<Option<String>> = c
+        .query_row(
+            &format!("SELECT strftime(host_requested_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            [guest_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(when.flatten().and_then(|w| w.parse().ok()))
+}
+
+pub enum AskToHost {
+    Asked(Guest),
+    /// Already waiting on an answer since then (UTC); they can't ask twice.
+    AlreadyAsked(DateTime),
+    AlreadyHost,
+}
+
+/// Records a guest's request to host parties. One at a time: they can ask
+/// again only after the admin has answered (`deny_host`).
+pub fn ask_to_host(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<AskToHost>> {
+    let t = c.transaction()?;
+    let row: Option<(bool, Option<String>)> = t
+        .query_row(
+            &format!(
+                "SELECT coalesce(can_create_events, false), strftime(host_requested_at, {SQL_ISO}) \
+                 FROM guests WHERE id = ?"
+            ),
+            [guest_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((can_create, asked)) = row else {
+        return Ok(None);
+    };
+    if can_create {
+        return Ok(Some(AskToHost::AlreadyHost));
+    }
+    if let Some(when) = asked.and_then(|w| w.parse().ok()) {
+        return Ok(Some(AskToHost::AlreadyAsked(when)));
+    }
+    let guest = t.query_row(
+        &format!(
+            "UPDATE guests SET host_requested_at = CAST(? AS TIMESTAMP) WHERE id = ? RETURNING {GUEST_COLS}"
+        ),
+        params![utc_civil(crate::clock::now()).to_string(), guest_id],
+        guest_from_row,
+    )?;
+    t.commit()?;
+    Ok(Some(AskToHost::Asked(guest)))
+}
+
+/// Guests waiting on an answer to host, oldest request first, with when
+/// they asked (UTC).
+pub fn host_requests(c: &Connection) -> anyhow::Result<Vec<(Guest, DateTime)>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {GUEST_COLS}, strftime(host_requested_at, {SQL_ISO}) FROM guests \
+         WHERE host_requested_at IS NOT NULL ORDER BY host_requested_at, id"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        let when: String = r.get(8)?;
+        Ok((guest_from_row(r)?, when))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (guest, when) = row?;
+        out.push((guest, when.parse()?));
+    }
+    Ok(out)
+}
+
+/// Answers a guest's request to host with no, which lets them ask again.
+/// None if there's no such guest.
+pub fn deny_host(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(
+            &format!("UPDATE guests SET host_requested_at = NULL WHERE id = ? RETURNING {GUEST_COLS}"),
+            [guest_id],
             guest_from_row,
         )
         .optional()?)
@@ -2117,5 +2221,55 @@ mod guest_edit_tests {
         assert!(matches!(merge_guests(&mut c, 1, 1, false).unwrap(), MergeGuests::SameGuest));
         assert!(matches!(merge_guests(&mut c, 1, 99, false).unwrap(), MergeGuests::NotFound(99)));
         assert!(matches!(merge_guests(&mut c, 99, 1, false).unwrap(), MergeGuests::NotFound(99)));
+    }
+}
+
+#[cfg(test)]
+mod host_request_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute(
+            "INSERT INTO guests (id, name, token, feed_token) VALUES (1, 'Ben', ?, ?)",
+            params![new_token(), new_token()],
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn off_unless_turned_on() {
+        let c = db();
+        assert!(!host_requests_enabled(&c).unwrap());
+        set_host_requests_enabled(&c, true).unwrap();
+        assert!(host_requests_enabled(&c).unwrap());
+        set_host_requests_enabled(&c, false).unwrap();
+        assert!(!host_requests_enabled(&c).unwrap());
+    }
+
+    #[test]
+    fn one_request_until_the_admin_answers() {
+        let mut c = db();
+        assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::Asked(_))));
+        let first = host_request(&c, 1).unwrap().expect("waiting");
+        assert!(
+            matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::AlreadyAsked(w)) if w == first),
+            "asking again changes nothing"
+        );
+        assert_eq!(host_requests(&c).unwrap().len(), 1);
+
+        // No: they may ask again.
+        deny_host(&mut c, 1).unwrap();
+        assert!(host_request(&c, 1).unwrap().is_none());
+        assert!(host_requests(&c).unwrap().is_empty());
+        assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::Asked(_))));
+
+        // Yes: the request is answered, and they host from now on.
+        set_can_create_events(&mut c, 1, true).unwrap();
+        assert!(host_request(&c, 1).unwrap().is_none());
+        assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::AlreadyHost)));
+        assert!(ask_to_host(&mut c, 99).unwrap().is_none(), "no such guest");
     }
 }

@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
+        .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
         .route("/email/confirm/{token}", get(email_confirm_page).post(email_confirm))
@@ -138,6 +139,7 @@ struct MeQuery {
     email: Option<String>,
     #[serde(rename = "email-sent")]
     email_sent: Option<String>,
+    asked: Option<String>,
 }
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
@@ -154,14 +156,26 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("email")
     } else if q.email_sent.is_some() {
         Some("email-sent")
+    } else if q.asked.is_some() {
+        Some("asked")
     } else {
         None
     };
-    render_me(&state, &guest, notice, None)
+    render_me(&state, &guest, notice, None).await
 }
 
-fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
     let failed = error.is_some();
+    // "Ask to host parties": only when the admin has turned it on, for guests
+    // who can't host yet. `asked` is the day they asked, if they're waiting.
+    let guest_id = guest.id;
+    let (ask_enabled, asked) = state
+        .db(move |c| Ok((data::host_requests_enabled(c)?, data::host_request(c, guest_id)?)))
+        .await?;
+    let tz = state.tz.clone();
+    let asked = asked
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+        .map(|z| z.timestamp().to_zoned_datetime(tz).strftime("%B %-d").to_string());
     let mut resp = render(
         state,
         "me.html",
@@ -175,6 +189,8 @@ fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error:
             rotate_minutes => data::SELF_ROTATE_EVERY.as_mins(),
             max_name => MAX_NAME_CHARS,
             email_confirms => state.mailer.is_some(),
+            ask_to_host => ask_enabled && !guest.can_create_events,
+            asked_to_host => asked,
         },
     )?;
     if failed {
@@ -201,7 +217,7 @@ async fn me_rotate(State(state): State<AppState>, jar: CookieJar) -> Result<Resp
         Some(data::SelfRotate::TooSoon(wait)) => {
             let mins = (wait.as_secs() + 59) / 60;
             let when = if mins <= 1 { "a minute".to_string() } else { format!("{mins} minutes") };
-            render_me(&state, &guest, None, Some(format!("You made a new link just now. You can make another in {when}.")))
+            render_me(&state, &guest, None, Some(format!("You made a new link just now. You can make another in {when}."))).await
         }
     }
 }
@@ -210,6 +226,51 @@ async fn me_rotate(State(state): State<AppState>, jar: CookieJar) -> Result<Resp
 /// a new link (`/me/rotate`) is how to sign out everywhere.
 async fn me_signout(jar: CookieJar) -> Response {
     (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), Redirect::to("/?signed-out=1")).into_response()
+}
+
+/// A guest asking the admin to let them plan parties. Only when the admin
+/// has turned requests on, and one at a time: asking again before an answer
+/// changes nothing.
+async fn me_ask_to_host(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let outcome = state
+        .db(move |c| {
+            if !data::host_requests_enabled(c)? {
+                return Ok(None);
+            }
+            let outcome = data::ask_to_host(c, guest_id)?;
+            let admin = data::default_host(c)?;
+            Ok(outcome.map(|o| (o, admin)))
+        })
+        .await?;
+    match outcome {
+        None => Ok(ErrorPage::not_found().into_response()),
+        Some((data::AskToHost::AlreadyHost, _)) => Ok(Redirect::to("/events/new").into_response()),
+        Some((data::AskToHost::AlreadyAsked(_), _)) => Ok(Redirect::to("/me#host").into_response()),
+        Some((data::AskToHost::Asked(guest), admin)) => {
+            tracing::info!("guest {guest_id} asked to host parties");
+            if let (Some(mailer), Some(admin)) = (state.mailer.clone(), admin)
+                && let Some(to) = admin.email.as_deref().filter(|_| admin.id != guest.id)
+            {
+                let site = state.site_name();
+                let body = format!(
+                    "{name} asked to plan their own parties on {site}.\n\n\
+                     To say yes:  party-time guest allow-events {id}\n\
+                     To say no:   party-time guest deny-host {id}\n\n\
+                     Everyone waiting: party-time guest requests\n",
+                    name = guest.name,
+                    id = guest.id,
+                );
+                if let Err(e) = mailer.send(to, &format!("{} asked to host on {site}", guest.name), body).await {
+                    tracing::error!("couldn't email the admin about guest {guest_id}'s request: {e:#}");
+                }
+            }
+            Ok(Redirect::to("/me?asked=1#host").into_response())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -225,7 +286,7 @@ async fn me_rename(State(state): State<AppState>, jar: CookieJar, Form(form): Fo
     };
     let name = form.name.trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return render_me(&state, &guest, None, Some(format!("Your name needs 1 to {MAX_NAME_CHARS} characters.")));
+        return render_me(&state, &guest, None, Some(format!("Your name needs 1 to {MAX_NAME_CHARS} characters."))).await;
     }
     let guest_id = guest.id;
     match state.db(move |c| data::update_guest(c, guest_id, Some(&name), None)).await? {
@@ -256,7 +317,7 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
     };
     let email = match data::normalize_email(&form.email) {
         Ok(e) => e,
-        Err(msg) => return render_me(&state, &guest, None, Some(msg.into())),
+        Err(msg) => return render_me(&state, &guest, None, Some(msg.into())).await,
     };
     let guest_id = guest.id;
     let (Some(mailer), Some(new_email)) = (state.mailer.clone(), email.clone()) else {
@@ -269,7 +330,8 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
                 &guest,
                 None,
                 Some("That email address belongs to another guest. If they're you too, ask whoever runs this site to combine them.".into()),
-            ),
+            )
+            .await,
         };
     };
     if guest.email.as_deref() == Some(new_email.as_str()) {
@@ -282,7 +344,7 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
         data::RequestEmailChange::TooSoon(wait) => {
             let secs = wait.as_secs().max(1);
             let when = if secs <= 60 { "a minute".to_string() } else { format!("{} minutes", (secs + 59) / 60) };
-            return render_me(&state, &guest, None, Some(format!("You asked for a change a moment ago. Try again in {when}.")));
+            return render_me(&state, &guest, None, Some(format!("You asked for a change a moment ago. Try again in {when}."))).await;
         }
         data::RequestEmailChange::Pending { token } => (
             format!("Confirm your email for {site}"),
@@ -309,7 +371,7 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
     };
     if let Err(e) = mailer.send(&new_email, &subject, body).await {
         tracing::error!("couldn't send email for guest {guest_id}: {e:#}");
-        return render_me(&state, &guest, None, Some("We couldn't send email just now. Try again later.".into()));
+        return render_me(&state, &guest, None, Some("We couldn't send email just now. Try again later.".into())).await;
     }
     Ok(Redirect::to("/me?email-sent=1").into_response())
 }
@@ -1221,7 +1283,8 @@ async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result
         return Ok(unknown_guest(jar));
     };
     if !guest.can_create_events {
-        return Ok(ErrorPage::cannot_create_events().into_response());
+        let can_ask = state.db(|c| data::host_requests_enabled(c)).await?;
+        return Ok(ErrorPage::cannot_create_events(can_ask).into_response());
     }
     render_new_event(&state, &guest, &NewEventForm::default(), None)
 }
@@ -1264,7 +1327,8 @@ async fn create_event(
         return Ok(unknown_guest(jar));
     };
     if !guest.can_create_events {
-        return Ok(ErrorPage::cannot_create_events().into_response());
+        let can_ask = state.db(|c| data::host_requests_enabled(c)).await?;
+        return Ok(ErrorPage::cannot_create_events(can_ask).into_response());
     }
     let parsed = match validate_new_event(&form, state.now().datetime()) {
         Ok(parsed) => parsed,
@@ -1489,13 +1553,21 @@ impl ErrorPage {
         }
     }
 
-    fn cannot_create_events() -> Self {
+    fn cannot_create_events(can_ask: bool) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             template: "error.html",
             title: "You can't plan parties here yet".into(),
-            message: "Ask the person who runs this site to let you create parties.".into(),
-            back: Some(("/events".into(), "Back to your parties".into())),
+            message: if can_ask {
+                "You can ask the person who runs this site to let you, on Your link and settings.".into()
+            } else {
+                "Ask the person who runs this site to let you create parties.".into()
+            },
+            back: Some(if can_ask {
+                ("/me#host".into(), "Ask to host parties".into())
+            } else {
+                ("/events".into(), "Back to your parties".into())
+            }),
         }
     }
 

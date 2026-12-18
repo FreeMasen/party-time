@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{SignedDuration, civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, EmailTest, EmailTestResult, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, HostRequestRow, HostRequests, EmailTest, EmailTestResult, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -281,6 +281,20 @@ enum GuestCommand {
     },
     /// Stop a guest creating parties. Ones they already made stay.
     DisallowEvents {
+        id: i64,
+    },
+    /// Whether guests can ask to host from their "Your link" page (off
+    /// unless turned on). With no argument, says which it is.
+    AskToHost {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
+    /// List guests waiting on an answer to host. Say yes with
+    /// `guest allow-events ID`, no with `guest deny-host ID`.
+    Requests,
+    /// Say no to a guest's request to host. They can ask again later.
+    DenyHost {
+        /// The guest's ID (see `guest requests`).
         id: i64,
     },
     /// Change a guest's name or email. (Guests can also change both
@@ -758,6 +772,31 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
         Command::Email(EmailCommand::Test { to }) => {
             let r: EmailTestResult = client.post("/email/test", &EmailTest { to: to.clone() })?;
             println!("Sent a test email to {to} via {}.", r.via);
+        }
+        Command::Guest(GuestCommand::AskToHost { state }) => {
+            let now: HostRequests = match state.as_deref() {
+                Some(s) => client.post("/settings/host-requests", &HostRequests { enabled: s == "on" })?,
+                None => client.get("/settings/host-requests")?,
+            };
+            if now.enabled {
+                println!("Guests can ask to host from their \"Your link\" page. `guest requests` lists who's waiting.");
+            } else {
+                println!("Guests can't ask to host from the site. (`guest ask-to-host on` lets them.)");
+            }
+        }
+        Command::Guest(GuestCommand::Requests) => {
+            let rows: Vec<HostRequestRow> = client.get("/guests/host-requests")?;
+            if rows.is_empty() {
+                println!("Nobody is waiting to host.");
+            }
+            for r in rows {
+                let email = r.email.as_deref().unwrap_or("no email");
+                println!("{:>4}  {}  <{email}>  asked {} UTC", r.guest_id, r.name, r.asked_at.replace('T', " "));
+            }
+        }
+        Command::Guest(GuestCommand::DenyHost { id }) => {
+            let g: GuestLink = client.post(&format!("/guests/{id}/deny-host"), &serde_json::json!({}))?;
+            println!("Said no to {} (guest {}) hosting. They can ask again later.", g.name, g.guest_id);
         }
         Command::Guest(GuestCommand::DisallowEvents { id }) => {
             let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: false })?;

@@ -30,6 +30,9 @@
 {% elif notice == "email" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong>
     {% if guest.email %}Hosts who invite {{ guest.email }} will reach you.{% else %}You have no email address on file now.{% endif %}</p></div>
+{% elif notice == "asked" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Asked.</strong> Whoever runs this site
+    will let you know. Until they answer, you can't ask again.</p></div>
 {% elif notice == "email-sent" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>Check your inbox.</strong> We sent a link to the new address. Open it within a day to finish;
@@ -53,7 +56,22 @@
     </form>
 </section>
 
-<section class="me-name">
+{% if ask_to_host %}
+<section class="me-host" id="host">
+    <h2>Host parties</h2>
+    {% if asked_to_host %}
+    <p>You asked to plan your own parties on {{ asked_to_host }}. You're waiting on whoever runs this site; once
+        they answer, you'll see "Plan a party" on your events page, or be able to ask again.</p>
+    {% else %}
+    <form method="post" action="/me/ask-to-host">
+        <p class="{{ cls.muted }}">Want to plan your own parties here? Ask whoever runs this site to let you. You
+            can ask once; they'll get back to you.</p>
+        <button type="submit" class="{{ cls.button }}">Ask to host parties</button>
+    </form>
+    {% endif %}
+</section>
+
+{% endif %}<section class="me-name">
     <h2>Your name</h2>
     <form method="post" action="/me/name">
         <label>

@@ -36,6 +36,10 @@
 {% elif notice == "email" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong>
     {% if guest.email %}Hosts who invite {{ guest.email }} will reach you.{% else %}You have no email address on file now.{% endif %}</p></div>
+{% elif notice == "notifications" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong>
+    {% if notifications %}We'll email you about your parties.{% else %}No more emails about your parties; your
+    calendar and feed still keep up.{% endif %}</p></div>
 {% elif notice == "asked" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Asked.</strong> Whoever runs this site
     will let you know. Until they answer, you can't ask again.</p></div>
@@ -101,6 +105,21 @@
     </form>
 </section>
 
+{% if email_confirms %}
+<section class="me-notifications" id="notifications">
+    <h2>Email about your parties</h2>
+    <form method="post" action="/me/notifications">
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="on" {% if notifications %}checked{% endif %} />
+            <span>Email me about my parties: new invitations, a change of time or place, cancellations, and a
+                reminder the day before ones I'm going to.</span>
+        </label>
+        {% if not guest.email %}<p class="{{ cls.muted }}">Add your email above to get these.</p>{% endif %}
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Save</button>
+    </form>
+</section>
+
+{% endif %}
 <section class="me-subscriptions" id="subscriptions">
     <h2>Calendar and feed</h2>
     <p>Calendar app: <a href="{{ calendar_url | replace("https://", "webcal://") | replace("http://", "webcal://") }}">subscribe</a>,

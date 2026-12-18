@@ -5,6 +5,7 @@ pub mod css;
 pub mod data;
 pub mod email;
 pub mod guest_csv;
+pub mod notify;
 pub mod ical;
 pub mod snapshot;
 pub mod state;

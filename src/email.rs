@@ -1,6 +1,8 @@
 //! Outgoing email, which is optional. With it off, guests get their links
 //! from whoever runs the site and follow parties with their feed and
-//! calendar, as always. With it on, guests confirm email changes by email.
+//! calendar, as always. With it on, guests confirm email changes by email,
+//! can ask for a sign-in link, and get email about their parties (see
+//! `notify.rs`) unless they turn that off.
 //!
 //! `serve` reads the settings from the environment (PARTY_EMAIL and
 //! friends in party-time.env); `party-time init` writes them.

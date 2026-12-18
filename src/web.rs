@@ -37,6 +37,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
         .route("/me/rotate-feed", post(me_rotate_feed))
+        .route("/me/notifications", post(me_notifications))
         .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
@@ -267,6 +268,7 @@ struct MeQuery {
     #[serde(rename = "email-sent")]
     email_sent: Option<String>,
     asked: Option<String>,
+    notifications: Option<String>,
 }
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
@@ -287,6 +289,8 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("email-sent")
     } else if q.asked.is_some() {
         Some("asked")
+    } else if q.notifications.is_some() {
+        Some("notifications")
     } else {
         None
     };
@@ -299,7 +303,9 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     // who can't host yet. `asked` is the day they asked, if they're waiting.
     let guest_id = guest.id;
     let ask_enabled = state.host_requests;
-    let asked = state.db(move |c| data::host_request(c, guest_id)).await?;
+    let (asked, notifications) = state
+        .db(move |c| Ok((data::host_request(c, guest_id)?, data::email_notifications(c, guest_id)?)))
+        .await?;
     let tz = state.tz.clone();
     let asked = asked
         .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
@@ -318,6 +324,7 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             max_name => MAX_NAME_CHARS,
             email_confirms => state.mailer.is_some(),
             ask_to_host => ask_enabled && !guest.can_create_events,
+            notifications => notifications,
             asked_to_host => asked,
         },
     )?;
@@ -368,6 +375,27 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
             render_me(&state, &guest, None, Some(format!("You made {what} just now. You can do it again in {when}."))).await
         }
     }
+}
+
+#[derive(Deserialize)]
+struct NotificationsForm {
+    /// The checkbox: present when ticked.
+    #[serde(default)]
+    on: Option<String>,
+}
+
+/// "Email me about my parties" on /me.
+async fn me_notifications(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<NotificationsForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let (guest_id, on) = (guest.id, form.on.is_some());
+    state.db(move |c| data::set_email_notifications(c, guest_id, on)).await?;
+    Ok(Redirect::to("/me?notifications=1#notifications").into_response())
 }
 
 /// Forgets the guest in this browser only. Other devices stay signed in;
@@ -754,7 +782,7 @@ fn changes_for(c: &duckdb::Connection, invites: &[data::GuestInvite]) -> anyhow:
 
 /// Lists hosts in plain English, with the viewer (if hosting) as "you" at
 /// the end: "Alice", "Alice and Bob", "Alice, Bob and you".
-fn describe_hosts(hosts: &[String], viewer_name: &str, viewer_is_host: bool) -> String {
+pub(crate) fn describe_hosts(hosts: &[String], viewer_name: &str, viewer_is_host: bool) -> String {
     let mut names: Vec<&str> = hosts.iter().map(String::as_str).collect();
     if viewer_is_host {
         // Drop one copy of the viewer's name; another guest may share it.
@@ -803,7 +831,7 @@ fn render_markdown(source: &str) -> String {
 
 /// "Thursday, December 31, 2026 at 8:00 PM", plus the end time when there is
 /// one. The end only repeats the date when it's on a different day.
-fn describe_when(start: DateTime, end: Option<DateTime>) -> String {
+pub(crate) fn describe_when(start: DateTime, end: Option<DateTime>) -> String {
     const DATE: &str = "%A, %B %-d, %Y";
     const TIME: &str = "%-I:%M %p";
     let mut s = format!("{} at {}", start.strftime(DATE), start.strftime(TIME));
@@ -1020,7 +1048,7 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
 /// A feed entry's title and summary for one change to an event. Unlike the
 /// banner this describes the change itself, so it reads right even after
 /// later edits.
-fn describe_change(change: &data::EventChange, event: &data::Event) -> (String, String) {
+pub(crate) fn describe_change(change: &data::EventChange, event: &data::Event) -> (String, String) {
     let note = if change.note.is_empty() { String::new() } else { format!(" \u{201c}{}\u{201d}", change.note) };
     match change.kind {
         data::ChangeKind::Cancelled => (format!("Cancelled: {}", event.title), format!("This party is off.{note}")),
@@ -1368,15 +1396,22 @@ async fn invite_requested(
     let outcome = state
         .db(move |c| {
             let outcome = data::host_invite(c, event_id, guest_id, &rows, now)?;
-            if let data::HostInviteOutcome::Done(_) = &outcome {
-                data::resolve_invite_request(c, event_id, request_id, "invited")?;
-            }
-            Ok(outcome)
+            let request = match &outcome {
+                data::HostInviteOutcome::Done(_) => data::resolve_invite_request(c, event_id, request_id, "invited")?,
+                _ => None,
+            };
+            Ok((outcome, request))
         })
         .await?;
+    let (outcome, request) = outcome;
     match outcome {
         data::HostInviteOutcome::Done(done) => {
             tracing::info!("guest {guest_id} invited someone a guest asked for, to event {event_id}");
+            let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
+            crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
+            if let Some(request) = request {
+                crate::notify::request_invited(&state, request, guest.name.clone());
+            }
             invite_result(&state, event_id, &title, "", None, done)
         }
         data::HostInviteOutcome::NotHost => Ok(ErrorPage::not_found().into_response()),
@@ -1581,6 +1616,8 @@ async fn host_invite(
         }
     };
     tracing::info!("guest {guest_id} invited {} people to event {event_id}", done.len());
+    let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
+    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
     invite_result(&state, event_id, &title, "", None, done)
 }
 

@@ -135,6 +135,12 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS plus_one_limit INTEGER DEFAULT 0;
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_ones INTEGER DEFAULT 0;
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_one_names VARCHAR DEFAULT '';
 
+-- Email about their parties (invitations, changes, reminders), when the
+-- site has outgoing email. On unless the guest turns it off on /me.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_notifications BOOLEAN DEFAULT true;
+-- When the day-before reminder went out (UTC). Cleared when the time moves.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP;
+
 -- A guest asking an event's hosts to invite someone (who'd get their own
 -- invitation, unlike a plus-one). `outcome` is NULL while pending, then
 -- 'invited' or 'declined' (at `resolved_at`). Times are UTC.
@@ -1818,6 +1824,104 @@ pub fn feed_invite_requests(c: &Connection, host_id: i64, limit: usize) -> anyho
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Whether the guest gets email about their parties (when email is on).
+pub fn email_notifications(c: &Connection, guest_id: i64) -> anyhow::Result<bool> {
+    Ok(c
+        .query_row("SELECT coalesce(email_notifications, true) FROM guests WHERE id = ?", [guest_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub fn set_email_notifications(c: &Connection, guest_id: i64, on: bool) -> anyhow::Result<()> {
+    c.execute("UPDATE guests SET email_notifications = ? WHERE id = ?", params![on, guest_id])?;
+    Ok(())
+}
+
+/// Someone to email about an event: they have an address and haven't
+/// turned email off.
+#[derive(Debug, Clone)]
+pub struct Recipient {
+    pub guest: Guest,
+    pub response: Option<String>,
+    pub is_host: bool,
+}
+
+/// Everyone invited to the event who wants email, or just `only` of them.
+pub fn recipients(c: &Connection, event_id: i64, only: Option<&[i64]>) -> anyhow::Result<Vec<Recipient>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false) \
+         FROM invitations i JOIN guests g ON g.id = i.guest_id \
+         WHERE i.event_id = ? AND g.email IS NOT NULL AND coalesce(g.email_notifications, true) \
+         ORDER BY g.id"
+    ))?;
+    let rows = stmt.query_map([event_id], |r| {
+        Ok(Recipient {
+            guest: guest_from_row(r)?,
+            response: r.get(GUEST_COL_COUNT)?,
+            is_host: r.get(GUEST_COL_COUNT + 1)?,
+        })
+    })?;
+    let all: Vec<Recipient> = rows.collect::<Result<_, _>>()?;
+    Ok(match only {
+        Some(ids) => all.into_iter().filter(|r| ids.contains(&r.guest.id)).collect(),
+        None => all,
+    })
+}
+
+/// How far ahead the day-before reminder goes out.
+pub const REMINDER_AHEAD: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+/// No reminder for an invitation newer than this: its invitation email
+/// only just went out.
+pub const REMINDER_QUIET: jiff::SignedDuration = jiff::SignedDuration::from_hours(12);
+
+/// Reminders due at `now` (event time, in the site's zone; `now_utc` for
+/// invitation times): guests who said yes or maybe to a party starting
+/// within `REMINDER_AHEAD` that's still on. Marks them sent, so each goes
+/// out once.
+pub fn take_due_reminders(
+    c: &mut Connection,
+    now: DateTime,
+    now_utc: Timestamp,
+) -> anyhow::Result<Vec<(Recipient, Event)>> {
+    let t = c.transaction()?;
+    let until = now.checked_add(REMINDER_AHEAD)?;
+    let quiet = utc_civil(now_utc.checked_sub(REMINDER_QUIET)?);
+    let mut stmt = t.prepare(&format!(
+        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), e.id \
+         FROM invitations i JOIN guests g ON g.id = i.guest_id JOIN events e ON e.id = i.event_id \
+         WHERE i.response IN ('yes', 'maybe') AND i.reminded_at IS NULL AND e.cancelled_at IS NULL \
+           AND e.starts_at > CAST(? AS TIMESTAMP) AND e.starts_at <= CAST(? AS TIMESTAMP) \
+           AND (i.invited_at IS NULL OR i.invited_at <= CAST(? AS TIMESTAMP)) \
+           AND g.email IS NOT NULL AND coalesce(g.email_notifications, true) \
+         ORDER BY e.starts_at, g.id"
+    ))?;
+    let rows = stmt.query_map(params![now.to_string(), until.to_string(), quiet.to_string()], |r| {
+        Ok((
+            Recipient {
+                guest: guest_from_row(r)?,
+                response: r.get(GUEST_COL_COUNT)?,
+                is_host: r.get(GUEST_COL_COUNT + 1)?,
+            },
+            r.get::<_, i64>(GUEST_COL_COUNT + 2)?,
+        ))
+    })?;
+    let due: Vec<(Recipient, i64)> = rows.collect::<Result<_, _>>()?;
+    drop(stmt);
+    let sent = utc_civil(now_utc).to_string();
+    let mut out = Vec::with_capacity(due.len());
+    for (recipient, event_id) in due {
+        t.execute(
+            "UPDATE invitations SET reminded_at = CAST(? AS TIMESTAMP) WHERE event_id = ? AND guest_id = ?",
+            params![sent, event_id, recipient.guest.id],
+        )?;
+        if let Some(event) = get_event(&t, event_id)? {
+            out.push((recipient, event));
+        }
+    }
+    t.commit()?;
+    Ok(out)
+}
+
 /// How long an emailed sign-in link works.
 pub const SIGN_IN_VALID: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 /// How often one guest can be sent one.
@@ -2172,6 +2276,10 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
          location = ?, description = ? WHERE id = ?",
         params![title, starts_at.to_string(), ends_at.map(|e| e.to_string()), location, description, event_id],
     )?;
+    if before.starts_at.is_some() {
+        // A new day deserves a new reminder.
+        t.execute("UPDATE invitations SET reminded_at = NULL WHERE event_id = ?", [event_id])?;
+    }
     let change = record_change(&t, event_id, ChangeKind::Edited, &before, edit.note.trim())?;
     let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
     t.commit()?;
@@ -2839,5 +2947,87 @@ mod plus_one_tests {
         assert_eq!(my_invite_requests(&c, ev, 2).unwrap().iter().find(|m| m.id == r.id).unwrap().outcome.as_deref(), Some("declined"));
         assert_eq!(feed_invite_requests(&c, 1, 50).unwrap().len() as i64, MAX_PENDING_INVITE_REQUESTS);
         assert!(feed_invite_requests(&c, 2, 50).unwrap().is_empty(), "only hosts get them in their feed");
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    /// Ben said yes to a party at `starts`, invited `invited_hours_ago`.
+    fn db(starts: &str, invited_hours_ago: i64) -> (Connection, i64) {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        for (id, name) in [(1, "Ines"), (2, "Ben")] {
+            c.execute(
+                "INSERT INTO guests (id, name, email, token, feed_token) VALUES (?, ?, ?, ?, ?)",
+                params![id, name, format!("{name}@example.test"), new_token(), new_token()],
+            )
+            .unwrap();
+        }
+        let new = NewEventRow {
+            title: "Dinner",
+            starts_at: starts.parse().unwrap(),
+            ends_at: None,
+            location: "Ines's",
+            description: "",
+            plus_one_limit: 1,
+            host_ids: &[1],
+            created_by: None,
+        };
+        let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else { panic!() };
+        invite_in(&c, e.id, 2).unwrap();
+        c.execute(
+            &format!(
+                "UPDATE invitations SET response = 'yes', invited_at = invited_at - INTERVAL {invited_hours_ago} HOUR \
+                 WHERE guest_id = 2"
+            ),
+            [],
+        )
+        .unwrap();
+        (c, e.id)
+    }
+
+    fn due(c: &mut Connection, now: &str) -> Vec<String> {
+        take_due_reminders(c, now.parse().unwrap(), crate::clock::now())
+            .unwrap()
+            .into_iter()
+            .map(|(r, _)| r.guest.name)
+            .collect()
+    }
+
+    #[test]
+    fn reminds_once_the_day_before() {
+        let (mut c, _) = db("2099-05-15T18:00", 48);
+        c.execute("UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1", []).unwrap();
+        assert!(due(&mut c, "2099-05-14T17:00").is_empty(), "more than a day ahead");
+        // The host said yes too (hosts are RSVP'd yes).
+        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ines", "Ben"]);
+        assert!(due(&mut c, "2099-05-14T20:00").is_empty(), "only once");
+    }
+
+    #[test]
+    fn no_reminder_for_a_fresh_invite_no_or_cancelled() {
+        let (mut c, ev) = db("2099-05-15T18:00", 1);
+        c.execute("UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1", []).unwrap();
+        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ines"], "Ben was only just invited");
+
+        let (mut c, ev2) = db("2099-05-15T18:00", 48);
+        c.execute("UPDATE invitations SET response = 'no' WHERE guest_id = 2", []).unwrap();
+        set_cancelled(&mut c, ev2, true, "").unwrap();
+        assert!(due(&mut c, "2099-05-14T19:00").is_empty());
+        let _ = ev;
+    }
+
+    #[test]
+    fn a_new_day_gets_a_new_reminder_and_email_can_be_turned_off() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        set_email_notifications(&c, 1, false).unwrap();
+        assert!(!email_notifications(&c, 1).unwrap());
+        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ben"]);
+        let edit = EventEdit { starts_at: Some("2099-05-22T18:00".parse().unwrap()), ..Default::default() };
+        edit_event(&mut c, ev, &edit).unwrap();
+        assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
+        assert_eq!(recipients(&c, ev, None).unwrap().len(), 1, "Ines turned email off");
     }
 }

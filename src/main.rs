@@ -520,6 +520,7 @@ async fn serve(
         .with_context(|| format!("opening database {}", db.display()))?
         .with_mailer(mailer)
         .with_host_requests(host_requests);
+    party::notify::spawn_reminders(state.clone());
     tracing::info!("guests {} ask to host parties", if host_requests { "can" } else { "can't" });
     tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);
 

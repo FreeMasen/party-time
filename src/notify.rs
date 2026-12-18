@@ -1,0 +1,250 @@
+//! Email about parties, when the site has outgoing email: invitations,
+//! changes of time or place, cancellations, the day-before reminder, and a
+//! note when a host invites someone you asked for. Guests turn it off on
+//! "Your link and settings"; with email off nothing here does anything, and
+//! the feed and calendar stay the email-free way to keep up.
+//!
+//! Everything is fire-and-forget: the request that caused an email doesn't
+//! wait for it, and a failure is logged, not shown.
+
+use std::time::Duration;
+
+use crate::{data, state::AppState, web};
+
+/// How often the reminder loop looks for parties starting within a day.
+/// Short, so a simulated clock that jumps ahead still gets its reminders.
+const REMINDER_CHECK: Duration = Duration::from_secs(60);
+
+struct Mail {
+    to: String,
+    subject: String,
+    body: String,
+}
+
+fn send_later(state: &AppState, mails: Vec<Mail>) {
+    let Some(mailer) = state.mailer.clone() else { return };
+    if mails.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for m in mails {
+            if let Err(e) = mailer.send(&m.to, &m.subject, m.body).await {
+                tracing::error!("couldn't send \"{}\": {e:#}", m.subject);
+            }
+        }
+    });
+}
+
+/// The block under every notification: why they got it and how to stop.
+fn footer(state: &AppState) -> String {
+    format!(
+        "\n--\nYou get these because you're invited to parties on {site}. To stop them, untick \
+         \"Email me about my parties\" at {url}/me\n",
+        site = state.site_name(),
+        url = state.public_url,
+    )
+}
+
+/// When, where and how many each guest can bring.
+fn details(event: &data::Event) -> String {
+    let mut s = format!("When:  {}\n", web::describe_when(event.starts_at, event.ends_at));
+    if !event.location.is_empty() {
+        s += &format!("Where: {}\n", event.location);
+    }
+    match event.plus_one_limit {
+        0 => {}
+        1 => s += "You can bring one person.\n",
+        n => s += &format!("You can bring up to {n} people.\n"),
+    }
+    s
+}
+
+/// Where to go from the email. A guest a host just added hasn't opened their
+/// first link yet, so they get that (it works once, then they're signed in);
+/// everyone else gets the event's page.
+fn link(state: &AppState, guest: &data::Guest, event_id: i64) -> String {
+    if guest.needs_claim() {
+        format!(
+            "Open your invitation (this link signs you in, so keep it to yourself):\n{}",
+            state.invite_link(&guest.token)
+        )
+    } else {
+        format!("RSVP and details: {}/events/{event_id}", state.public_url)
+    }
+}
+
+/// Emails the guests just invited to an event. `by` is the host who did it,
+/// or None for the admin (then the event's hosts are named).
+pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<String>) {
+    if state.mailer.is_none() || guest_ids.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let found = state
+            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&guest_ids))?)))
+            .await;
+        let (Some(event), recipients) = (match found {
+            Ok(f) => f,
+            Err(e) => return tracing::error!("couldn't look up invitation emails for event {event_id}: {e:#}"),
+        }) else {
+            return;
+        };
+        let who = by.unwrap_or_else(|| web::describe_hosts(&event.hosts, "", false));
+        let mails = recipients
+            .into_iter()
+            .filter(|r| !r.is_host)
+            .map(|r| Mail {
+                to: r.guest.email.clone().unwrap_or_default(),
+                subject: format!("You're invited: {}", event.title),
+                body: format!(
+                    "Hi {name},\n\n{who} invited you to {title}.\n\n{details}\n{link}\n{footer}",
+                    name = r.guest.name,
+                    title = event.title,
+                    details = details(&event),
+                    link = link(&state, &r.guest, event.id),
+                    footer = footer(&state),
+                ),
+            })
+            .collect();
+        send_later(&state, mails);
+    });
+}
+
+/// Emails the people a change affects: a new time or place, a cancellation
+/// or a restore. Not plain edits (a new description or title), and not
+/// `actor`, who made the change (None: the admin, who is the default host).
+pub fn changed(state: &AppState, event: data::Event, change: data::EventChange, actor: Option<i64>) {
+    if state.mailer.is_none() {
+        return;
+    }
+    if change.kind == data::ChangeKind::Edited && !change.before.moved() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let event_id = event.id;
+        let found = state
+            .db(move |c| {
+                let admin = data::default_host(c)?.map(|h| h.id);
+                Ok((data::recipients(c, event_id, None)?, admin))
+            })
+            .await;
+        let (recipients, actor) = match found {
+            Ok((r, admin)) => (r, actor.or(admin)),
+            Err(e) => return tracing::error!("couldn't look up change emails for event {event_id}: {e:#}"),
+        };
+        let (headline, summary) = web::describe_change(&change, &event);
+        let ask_again = match change.kind {
+            data::ChangeKind::Cancelled => "",
+            _ => "\nIf that changes your plans, update your RSVP.\n",
+        };
+        let mails = recipients
+            .into_iter()
+            .filter(|r| Some(r.guest.id) != actor)
+            // Someone who said no doesn't need to hear it's off.
+            .filter(|r| !(change.kind == data::ChangeKind::Cancelled && r.response.as_deref() == Some("no")))
+            .map(|r| Mail {
+                to: r.guest.email.clone().unwrap_or_default(),
+                subject: headline.clone(),
+                body: format!(
+                    "Hi {name},\n\n{summary}\n{ask_again}\n{link}\n{footer}",
+                    name = r.guest.name,
+                    link = link(&state, &r.guest, event_id),
+                    footer = footer(&state),
+                ),
+            })
+            .collect();
+        send_later(&state, mails);
+    });
+}
+
+/// Tells the guest who asked that the host invited the person they asked
+/// for. (A "no" isn't emailed; they see it on the party's page.)
+pub fn request_invited(state: &AppState, request: data::InviteRequest, host_name: String) {
+    if state.mailer.is_none() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let (event_id, guest_id) = (request.event_id, request.requested_by);
+        let found = state
+            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&[guest_id]))?)))
+            .await;
+        let Ok((Some(event), recipients)) = found else { return };
+        let mails = recipients
+            .into_iter()
+            .map(|r| Mail {
+                to: r.guest.email.clone().unwrap_or_default(),
+                subject: format!("{host_name} invited {} to {}", request.name, event.title),
+                body: format!(
+                    "Hi {name},\n\nYou asked {host_name} to invite {who} to {title}, and they did.\n\n{url}/events/{event_id}\n{footer}",
+                    name = r.guest.name,
+                    who = request.name,
+                    title = event.title,
+                    url = state.public_url,
+                    footer = footer(&state),
+                ),
+            })
+            .collect();
+        send_later(&state, mails);
+    });
+}
+
+/// Sends day-before reminders forever, checking every `REMINDER_CHECK`.
+/// Does nothing with email off.
+pub fn spawn_reminders(state: AppState) {
+    if state.mailer.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(REMINDER_CHECK);
+        loop {
+            tick.tick().await;
+            if let Err(e) = send_reminders(&state).await {
+                tracing::error!("reminders: {e:#}");
+            }
+        }
+    });
+}
+
+/// One pass of the reminder loop.
+pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
+    let now = state.now().datetime();
+    let now_utc = crate::clock::now();
+    let due = state.db(move |c| data::take_due_reminders(c, now, now_utc)).await?;
+    let count = due.len();
+    let mails = due
+        .into_iter()
+        .map(|(r, event)| {
+            let answer = if r.is_host {
+                "You're hosting."
+            } else if r.response.as_deref() == Some("maybe") {
+                "You said maybe. If you know now, let the host know."
+            } else {
+                "You said you're going."
+            };
+            Mail {
+                to: r.guest.email.clone().unwrap_or_default(),
+                subject: format!(
+                    "{}: {}",
+                    if event.starts_at.date() == now.date() { "Today" } else { "Tomorrow" },
+                    event.title
+                ),
+                body: format!(
+                    "Hi {name},\n\nA reminder: {title} is coming up.\n\n{details}\n{answer}\n\n{link}\n{footer}",
+                    name = r.guest.name,
+                    title = event.title,
+                    details = details(&event),
+                    link = link(state, &r.guest, event.id),
+                    footer = footer(state),
+                ),
+            }
+        })
+        .collect();
+    if count > 0 {
+        tracing::info!("sending {count} reminders");
+    }
+    send_later(state, mails);
+    Ok(count)
+}

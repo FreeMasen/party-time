@@ -240,11 +240,18 @@ pub struct SetClock {
     pub at: String,
 }
 
+/// Moves the clock, then sends any reminders that came due: a simulation
+/// can jump a day between the reminder loop's checks.
 #[cfg(feature = "sim-clock")]
-async fn set_clock(Json(body): Json<SetClock>) -> Response {
+async fn set_clock(State(state): State<AppState>, Json(body): Json<SetClock>) -> Response {
     match body.at.parse::<jiff::Timestamp>() {
         Ok(at) => {
             crate::clock::set(at);
+            if state.mailer.is_some()
+                && let Err(e) = crate::notify::send_reminders(&state).await
+            {
+                tracing::error!("reminders: {e:#}");
+            }
             Json(serde_json::json!({ "now": crate::clock::now().to_string() })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiErrorBody { error: e.to_string() }))
@@ -361,6 +368,9 @@ async fn edit_event(
     let outcome = state.db(move |c| data::edit_event(c, event_id, &edit)).await?;
     match outcome {
         data::EditOutcome::Edited(event, change) => {
+            if let Some(change) = &change {
+                crate::notify::changed(&state, event.clone(), change.clone(), None);
+            }
             let to_tell = if change.as_ref().is_some_and(|c| c.before.moved()) {
                 to_tell(&state, event_id).await?
             } else {
@@ -398,6 +408,7 @@ async fn set_cancelled(
     let outcome = state.db(move |c| data::set_cancelled(c, event_id, cancel, &body.note)).await?;
     match outcome {
         data::CancelOutcome::Done(event, change) => {
+            crate::notify::changed(&state, event.clone(), change.clone(), None);
             let to_tell = to_tell(&state, event_id).await?;
             Ok(Json(EventChangeResult { event, change: Some(change), to_tell }))
         }
@@ -484,6 +495,9 @@ async fn invite(
             )));
         }
     };
+    if !already_invited {
+        crate::notify::invited(&state, event_id, vec![guest.id], None);
+    }
     Ok(Json(InviteResult { guest: guest_link(&state, guest), already_invited }))
 }
 
@@ -559,7 +573,11 @@ async fn import_guests(
     let event_id = body.event_id;
     let outcome = state.db(move |c| data::import_guests(c, event_id, &body.rows)).await?;
     match outcome {
-        data::ImportOutcome::Done(rows) => Ok(Json(
+        data::ImportOutcome::Done(rows) => Ok(Json({
+            if let Some(event_id) = event_id {
+                let invited = rows.iter().filter(|r| matches!(r.invited, data::Invited::Invited)).map(|r| r.guest.id);
+                crate::notify::invited(&state, event_id, invited.collect(), None);
+            }
             rows.into_iter()
                 .map(|r| ImportedRow {
                     line: r.line,
@@ -567,8 +585,8 @@ async fn import_guests(
                     matched: r.matched,
                     invited: r.invited,
                 })
-                .collect(),
-        )),
+                .collect::<Vec<_>>()
+        })),
         data::ImportOutcome::NoSuchEvent => {
             Err(ApiError::not_found(format!("no event with id {}", event_id.unwrap_or_default())))
         }

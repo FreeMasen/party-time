@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/new", get(new_event_form).post(create_event))
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
+        .route("/me/signout", post(me_signout))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
         .route("/email/confirm/{token}", get(email_confirm_page).post(email_confirm))
@@ -66,11 +67,27 @@ fn unknown_guest(jar: CookieJar) -> Response {
     (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), ErrorPage::not_found()).into_response()
 }
 
-async fn home(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
-    Ok(match current_guest(&state, &jar).await? {
-        Some(_) => Redirect::to("/events").into_response(),
-        None => unknown_guest(jar),
-    })
+/// The page everyone sees at `/`, `/events` and `/me` when this browser isn't
+/// signed in: how to get in, instead of the 404 (which those pages don't
+/// need, since they exist for everyone). Event pages and links still get the
+/// 404, which never says whether they exist.
+fn signed_out(state: &AppState, jar: CookieJar, just_signed_out: bool) -> Result<Response, WebError> {
+    let mut resp = render(state, "signed_out.html", minijinja::context! { just_signed_out => just_signed_out })?;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok((jar.remove(Cookie::build(GUEST_COOKIE).path("/")), resp).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct HomeQuery {
+    #[serde(rename = "signed-out")]
+    signed_out: Option<String>,
+}
+
+async fn home(State(state): State<AppState>, jar: CookieJar, Query(q): Query<HomeQuery>) -> Result<Response, WebError> {
+    match current_guest(&state, &jar).await? {
+        Some(_) => Ok(Redirect::to("/events").into_response()),
+        None => signed_out(&state, jar, q.signed_out.is_some()),
+    }
 }
 
 async fn accept_invite(
@@ -125,7 +142,7 @@ struct MeQuery {
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar));
+        return signed_out(&state, jar, false);
     };
     let notice = if q.welcome.is_some() {
         Some("welcome")
@@ -187,6 +204,12 @@ async fn me_rotate(State(state): State<AppState>, jar: CookieJar) -> Result<Resp
             render_me(&state, &guest, None, Some(format!("You made a new link just now. You can make another in {when}.")))
         }
     }
+}
+
+/// Forgets the guest in this browser only. Other devices stay signed in;
+/// a new link (`/me/rotate`) is how to sign out everywhere.
+async fn me_signout(jar: CookieJar) -> Response {
+    (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), Redirect::to("/?signed-out=1")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -579,7 +602,7 @@ fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
 
 async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar));
+        return signed_out(&state, jar, false);
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
@@ -858,7 +881,7 @@ async fn past_events(
     Query(q): Query<PastQuery>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar));
+        return signed_out(&state, jar, false);
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;

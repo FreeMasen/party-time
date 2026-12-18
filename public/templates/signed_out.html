@@ -1,0 +1,24 @@
+{#- `/`, `/events` and `/me` for a browser that isn't signed in. Those pages
+    exist for everyone, so unlike the 404 this can say plainly what's going
+    on and how to get in. -#}
+{% extends "base.html" %}
+
+{% block header %}<h1>{% if just_signed_out %}You're signed out{% else %}Welcome{% endif %}</h1>{% endblock %}
+
+{% block content %}
+{% if just_signed_out %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>This browser has forgotten you.</strong> Your other phones and computers are still signed in.</p>
+</div>
+{% endif %}
+<section class="signed-out-help {{ cls.card }}">
+    <h2>{% if just_signed_out %}To get back in{% else %}This browser doesn't know you yet{% endif %}</h2>
+    <p>Open your private link here. It signs you in on this phone or computer.</p>
+    <ul>
+        <li>On a device where you're already signed in, it's on <strong>Your link and settings</strong>.</li>
+        <li>New here? It's the invite link you were sent by text or email.</li>
+    </ul>
+    <p class="{{ cls.muted }}">Can't find it? Ask the person who invited you, or whoever runs this site, to send it
+        again.</p>
+</section>
+{% endblock %}

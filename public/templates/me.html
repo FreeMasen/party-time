@@ -45,9 +45,10 @@
     <p>Open it on each phone or computer you use. It signs you in, so don't share it.</p>
     <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
     <form method="post" action="/me/rotate">
-        <p class="{{ cls.muted }}">Think someone else has it? Get a new one. The old link stops working, other
-            devices are signed out, and your feed and calendar addresses change too, so you'll need to subscribe
-            again. You can do this once every {{ rotate_minutes }} minutes.</p>
+        <h3>Lost a phone, or think someone else has your link?</h3>
+        <p class="{{ cls.muted }}">Get a new one. The old link stops working, every other phone and computer is
+            signed out, and your feed and calendar addresses change too, so you'll need to subscribe again. You can
+            do this once every {{ rotate_minutes }} minutes.</p>
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get a new link</button>
     </form>
 </section>
@@ -82,5 +83,15 @@
         or add this address "from URL":</p>
     <p><input type="text" readonly value="{{ calendar_url }}" aria-label="Your calendar address" onfocus="this.select()" /></p>
     <p>Feed reader: <a href="{{ feed_url }}">your Atom feed</a>.</p>
+</section>
+
+<section class="me-signout">
+    <h2>Sign out</h2>
+    <form method="post" action="/me/signout">
+        <p class="{{ cls.muted }}">Make this browser forget you, say on a shared or borrowed computer. Your other
+            phones and computers stay signed in (to sign out everywhere, get a new link above). To get back in here,
+            open your private link again, so save it first.</p>
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Sign out of this browser</button>
+    </form>
 </section>
 {% endblock %}

@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
+        .route("/me/rotate-feed", post(me_rotate_feed))
         .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
@@ -135,6 +136,8 @@ fn signed_in(state: &AppState, jar: CookieJar, token: &str, to: &str) -> Respons
 struct MeQuery {
     welcome: Option<String>,
     rotated: Option<String>,
+    #[serde(rename = "feed-rotated")]
+    feed_rotated: Option<String>,
     renamed: Option<String>,
     email: Option<String>,
     #[serde(rename = "email-sent")]
@@ -150,6 +153,8 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("welcome")
     } else if q.rotated.is_some() {
         Some("rotated")
+    } else if q.feed_rotated.is_some() {
+        Some("feed-rotated")
     } else if q.renamed.is_some() {
         Some("renamed")
     } else if q.email.is_some() {
@@ -169,9 +174,8 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     // "Ask to host parties": only when the admin has turned it on, for guests
     // who can't host yet. `asked` is the day they asked, if they're waiting.
     let guest_id = guest.id;
-    let (ask_enabled, asked) = state
-        .db(move |c| Ok((data::host_requests_enabled(c)?, data::host_request(c, guest_id)?)))
-        .await?;
+    let ask_enabled = state.host_requests;
+    let asked = state.db(move |c| data::host_request(c, guest_id)).await?;
     let tz = state.tz.clone();
     let asked = asked
         .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
@@ -201,23 +205,43 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     Ok(resp)
 }
 
-/// A new link for the guest: the old one, other devices' cookies and the
-/// old feed/calendar addresses stop working.
+/// A new link for the guest: the old one and other devices' cookies stop
+/// working. Their feed and calendar addresses stay (see `me_rotate_feed`).
 async fn me_rotate(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    rotate(state, jar, data::Rotate::Link).await
+}
+
+/// New feed and calendar addresses for the guest; the old ones stop working.
+/// Their link and sign-ins stay.
+async fn me_rotate_feed(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    rotate(state, jar, data::Rotate::Feed).await
+}
+
+async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    match state.db(move |c| data::self_rotate(c, guest_id)).await? {
+    match state.db(move |c| data::self_rotate(c, guest_id, what)).await? {
         None => Ok(unknown_guest(jar)),
-        Some(data::SelfRotate::Done(new)) => {
-            tracing::info!("guest {guest_id} made themselves a new link");
-            Ok(signed_in(&state, jar, &new.token, "/me?rotated=1"))
-        }
+        Some(data::SelfRotate::Done(new)) => match what {
+            data::Rotate::Link => {
+                tracing::info!("guest {guest_id} made themselves a new link");
+                Ok(signed_in(&state, jar, &new.token, "/me?rotated=1"))
+            }
+            data::Rotate::Feed => {
+                tracing::info!("guest {guest_id} made themselves new feed and calendar addresses");
+                Ok(Redirect::to("/me?feed-rotated=1#subscriptions").into_response())
+            }
+        },
         Some(data::SelfRotate::TooSoon(wait)) => {
             let mins = (wait.as_secs() + 59) / 60;
             let when = if mins <= 1 { "a minute".to_string() } else { format!("{mins} minutes") };
-            render_me(&state, &guest, None, Some(format!("You made a new link just now. You can make another in {when}."))).await
+            let what = match what {
+                data::Rotate::Link => "a new link",
+                data::Rotate::Feed => "new feed and calendar addresses",
+            };
+            render_me(&state, &guest, None, Some(format!("You made {what} just now. You can do it again in {when}."))).await
         }
     }
 }
@@ -235,12 +259,12 @@ async fn me_ask_to_host(State(state): State<AppState>, jar: CookieJar) -> Result
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
+    if !state.host_requests {
+        return Ok(ErrorPage::not_found().into_response());
+    }
     let guest_id = guest.id;
     let outcome = state
         .db(move |c| {
-            if !data::host_requests_enabled(c)? {
-                return Ok(None);
-            }
             let outcome = data::ask_to_host(c, guest_id)?;
             let admin = data::default_host(c)?;
             Ok(outcome.map(|o| (o, admin)))
@@ -1283,8 +1307,7 @@ async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result
         return Ok(unknown_guest(jar));
     };
     if !guest.can_create_events {
-        let can_ask = state.db(|c| data::host_requests_enabled(c)).await?;
-        return Ok(ErrorPage::cannot_create_events(can_ask).into_response());
+        return Ok(ErrorPage::cannot_create_events(state.host_requests).into_response());
     }
     render_new_event(&state, &guest, &NewEventForm::default(), None)
 }
@@ -1327,8 +1350,7 @@ async fn create_event(
         return Ok(unknown_guest(jar));
     };
     if !guest.can_create_events {
-        let can_ask = state.db(|c| data::host_requests_enabled(c)).await?;
-        return Ok(ErrorPage::cannot_create_events(can_ask).into_response());
+        return Ok(ErrorPage::cannot_create_events(state.host_requests).into_response());
     }
     let parsed = match validate_new_event(&form, state.now().datetime()) {
         Ok(parsed) => parsed,

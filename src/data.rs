@@ -96,8 +96,8 @@ CREATE INDEX IF NOT EXISTS event_changes_event_idx ON event_changes (event_id);
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS can_create_events BOOLEAN DEFAULT false;
 
 -- When a guest asked to host parties, until the admin answers
--- (`guest allow-events` or `guest deny-host`). Only used when the
--- `host_requests` setting is on.
+-- (`guest allow-events` or `guest deny-host`). Guests can only ask when
+-- PARTY_HOST_REQUESTS is on.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS host_requested_at TIMESTAMP;
 
 -- Who made the event on the site; NULL when the admin made it with the CLI.
@@ -113,6 +113,9 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS added_by BIGINT;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP;
 -- When the guest last made themselves a new link (UTC), for the rate limit.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_rotated_at TIMESTAMP;
+-- The same for their feed/calendar address, which changes separately: a new
+-- link shouldn't break their subscriptions.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS feed_rotated_at TIMESTAMP;
 
 -- With outgoing email on, a guest's new email address only takes effect
 -- once they open the link sent to it. One pending change per guest;
@@ -187,8 +190,6 @@ fn migrate_notes_to_comments(c: &mut Connection) -> anyhow::Result<()> {
 const DEFAULT_HOST_KEY: &str = "default_host_id";
 /// The CSS framework, as given to `party-time css set` (see `css.rs`).
 pub const CSS_KEY: &str = "css";
-/// "on" when guests may ask to host from their page (`guest ask-to-host`).
-pub const HOST_REQUESTS_KEY: &str = "host_requests";
 
 pub fn get_setting(c: &Connection, key: &str) -> anyhow::Result<Option<String>> {
     Ok(c
@@ -1236,14 +1237,6 @@ pub fn set_can_create_events(c: &mut Connection, guest_id: i64, allowed: bool) -
         .optional()?)
 }
 
-pub fn host_requests_enabled(c: &Connection) -> anyhow::Result<bool> {
-    Ok(get_setting(c, HOST_REQUESTS_KEY)?.as_deref() == Some("on"))
-}
-
-pub fn set_host_requests_enabled(c: &Connection, on: bool) -> anyhow::Result<()> {
-    set_setting(c, HOST_REQUESTS_KEY, if on { "on" } else { "off" })
-}
-
 /// When the guest asked to host (UTC), if they're waiting on an answer.
 pub fn host_request(c: &Connection, guest_id: i64) -> anyhow::Result<Option<DateTime>> {
     let when: Option<Option<String>> = c
@@ -1348,19 +1341,39 @@ pub fn claim_link(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Gu
 pub const SELF_ROTATE_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
 pub enum SelfRotate {
-    /// New invite link and new feed/calendar token.
+    /// Done; the guest with their new token.
     Done(Guest),
     /// Try again after this long.
     TooSoon(jiff::SignedDuration),
 }
 
-/// A guest replacing their own link (and feed/calendar address), at most
+/// What a guest can replace. They're separate so a new sign-in link doesn't
+/// break feed and calendar subscriptions, which are a pain to set up again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rotate {
+    /// The sign-in link: signs out every other browser.
+    Link,
+    /// The feed and calendar address (one token for both).
+    Feed,
+}
+
+impl Rotate {
+    fn columns(self) -> (&'static str, &'static str) {
+        match self {
+            Rotate::Link => ("token", "token_rotated_at"),
+            Rotate::Feed => ("feed_token", "feed_rotated_at"),
+        }
+    }
+}
+
+/// A guest replacing their own link or feed/calendar address, each at most
 /// once every `SELF_ROTATE_EVERY`.
-pub fn self_rotate(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<SelfRotate>> {
+pub fn self_rotate(c: &mut Connection, guest_id: i64, what: Rotate) -> anyhow::Result<Option<SelfRotate>> {
+    let (token_col, at_col) = what.columns();
     let t = c.transaction()?;
     let last: Option<Option<String>> = t
         .query_row(
-            &format!("SELECT strftime(token_rotated_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            &format!("SELECT strftime({at_col}, {SQL_ISO}) FROM guests WHERE id = ?"),
             [guest_id],
             |r| r.get(0),
         )
@@ -1377,10 +1390,9 @@ pub fn self_rotate(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<S
     }
     let guest = t.query_row(
         &format!(
-            "UPDATE guests SET token = ?, feed_token = ?, token_rotated_at = CAST(? AS TIMESTAMP) \
-             WHERE id = ? RETURNING {GUEST_COLS}"
+            "UPDATE guests SET {token_col} = ?, {at_col} = CAST(? AS TIMESTAMP) WHERE id = ? RETURNING {GUEST_COLS}"
         ),
-        params![new_token(), new_token(), utc_civil(now).to_string(), guest_id],
+        params![new_token(), utc_civil(now).to_string(), guest_id],
         guest_from_row,
     )?;
     t.commit()?;
@@ -1640,13 +1652,16 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
     })))
 }
 
-pub fn rotate_token(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
+/// The admin replacing a guest's link, and with `feed` their feed/calendar
+/// address too.
+pub fn rotate_token(c: &mut Connection, guest_id: i64, feed: bool) -> anyhow::Result<Option<Guest>> {
+    let feed_token = if feed { Some(new_token()) } else { None };
     Ok(c
         .query_row(
             &format!(
-                "UPDATE guests SET token = ?, feed_token = ? WHERE id = ? RETURNING {GUEST_COLS}"
+                "UPDATE guests SET token = ?, feed_token = coalesce(?, feed_token) WHERE id = ? RETURNING {GUEST_COLS}"
             ),
-            params![new_token(), new_token(), guest_id],
+            params![new_token(), feed_token, guest_id],
             guest_from_row,
         )
         .optional()?)
@@ -2240,16 +2255,6 @@ mod host_request_tests {
     }
 
     #[test]
-    fn off_unless_turned_on() {
-        let c = db();
-        assert!(!host_requests_enabled(&c).unwrap());
-        set_host_requests_enabled(&c, true).unwrap();
-        assert!(host_requests_enabled(&c).unwrap());
-        set_host_requests_enabled(&c, false).unwrap();
-        assert!(!host_requests_enabled(&c).unwrap());
-    }
-
-    #[test]
     fn one_request_until_the_admin_answers() {
         let mut c = db();
         assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::Asked(_))));
@@ -2271,5 +2276,50 @@ mod host_request_tests {
         assert!(host_request(&c, 1).unwrap().is_none());
         assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::AlreadyHost)));
         assert!(ask_to_host(&mut c, 99).unwrap().is_none(), "no such guest");
+    }
+}
+
+#[cfg(test)]
+mod rotate_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute(
+            "INSERT INTO guests (id, name, token, feed_token) VALUES (1, 'Ben', 'link', 'feed')",
+            [],
+        )
+        .unwrap();
+        c
+    }
+
+    fn tokens(c: &Connection) -> (String, String) {
+        c.query_row("SELECT token, feed_token FROM guests WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn a_new_link_keeps_the_feed() {
+        let mut c = db();
+        assert!(matches!(self_rotate(&mut c, 1, Rotate::Link).unwrap(), Some(SelfRotate::Done(_))));
+        let (link, feed) = tokens(&c);
+        assert_ne!(link, "link");
+        assert_eq!(feed, "feed");
+
+        // Each has its own rate limit: a new feed right after a new link is fine.
+        assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::Done(_))));
+        let (link2, feed2) = tokens(&c);
+        assert_eq!(link2, link, "a new feed keeps the link");
+        assert_ne!(feed2, "feed");
+        assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::TooSoon(_))));
+    }
+
+    #[test]
+    fn the_admin_replaces_the_feed_only_when_asked() {
+        let mut c = db();
+        rotate_token(&mut c, 1, false).unwrap().unwrap();
+        assert_eq!(tokens(&c).1, "feed");
+        rotate_token(&mut c, 1, true).unwrap().unwrap();
+        assert_ne!(tokens(&c).1, "feed");
     }
 }

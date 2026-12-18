@@ -8,7 +8,7 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{SignedDuration, civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, HostRequestRow, HostRequests, EmailTest, EmailTestResult, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{CommentRow, CssInfo, HostRequests, EmailTest, EmailTestResult, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -97,6 +97,11 @@ enum Command {
         /// right away. Lets people say they went, or fix a missed answer.
         #[arg(long, env = "PARTY_RSVP_GRACE", default_value = "24h", value_parser = parse_grace)]
         rsvp_grace: SignedDuration,
+        /// Let guests ask to host parties from their "Your link" page ("on"
+        /// or "off"). See `guest requests`.
+        #[arg(long, env = "PARTY_HOST_REQUESTS", default_value = "off",
+              value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        host_requests: bool,
         #[command(flatten)]
         email: party::email::EmailConfig,
     },
@@ -144,10 +149,15 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
-    /// Give a guest a new link. Their old link stops working.
+    /// Give a guest a new link. Their old link stops working, and every
+    /// browser they were signed in on is signed out.
     RotateLink {
         #[arg(long)]
         guest: i64,
+        /// Replace their feed and calendar addresses too, which means they
+        /// have to subscribe again. Without this those keep working.
+        #[arg(long)]
+        feed: bool,
     },
 }
 
@@ -283,14 +293,9 @@ enum GuestCommand {
     DisallowEvents {
         id: i64,
     },
-    /// Whether guests can ask to host from their "Your link" page (off
-    /// unless turned on). With no argument, says which it is.
-    AskToHost {
-        #[arg(value_parser = ["on", "off"])]
-        state: Option<String>,
-    },
     /// List guests waiting on an answer to host. Say yes with
-    /// `guest allow-events ID`, no with `guest deny-host ID`.
+    /// `guest allow-events ID`, no with `guest deny-host ID`. Guests can
+    /// only ask when `party-time init` turned it on (PARTY_HOST_REQUESTS).
     Requests,
     /// Say no to a guest's request to host. They can ask again later.
     DenyHost {
@@ -385,7 +390,7 @@ fn main() -> anyhow::Result<()> {
             println!("Start the server with `party-time serve`.");
             Ok(())
         }
-        Command::Serve { listen, admin_listen, timezone, rsvp_grace, email } => {
+        Command::Serve { listen, admin_listen, timezone, rsvp_grace, host_requests, email } => {
             let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
                 Some(name) => TimeZone::get(&name)
@@ -399,6 +404,7 @@ fn main() -> anyhow::Result<()> {
                 &public_url,
                 tz,
                 rsvp_grace,
+                host_requests,
                 &email,
                 &cli.admin_token_file,
             ))
@@ -468,6 +474,7 @@ async fn serve(
     public_url: &str,
     tz: TimeZone,
     rsvp_grace: SignedDuration,
+    host_requests: bool,
     email: &party::email::EmailConfig,
     token_file: &Path,
 ) -> anyhow::Result<()> {
@@ -503,7 +510,9 @@ async fn serve(
     let state = AppState::new(db, templates, public_url, admin_token, tz, rsvp_grace)
         .await
         .with_context(|| format!("opening database {}", db.display()))?
-        .with_mailer(mailer);
+        .with_mailer(mailer)
+        .with_host_requests(host_requests);
+    tracing::info!("guests {} ask to host parties", if host_requests { "can" } else { "can't" });
     tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);
 
     let public = party::web::router(state.clone())
@@ -773,19 +782,11 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let r: EmailTestResult = client.post("/email/test", &EmailTest { to: to.clone() })?;
             println!("Sent a test email to {to} via {}.", r.via);
         }
-        Command::Guest(GuestCommand::AskToHost { state }) => {
-            let now: HostRequests = match state.as_deref() {
-                Some(s) => client.post("/settings/host-requests", &HostRequests { enabled: s == "on" })?,
-                None => client.get("/settings/host-requests")?,
-            };
-            if now.enabled {
-                println!("Guests can ask to host from their \"Your link\" page. `guest requests` lists who's waiting.");
-            } else {
-                println!("Guests can't ask to host from the site. (`guest ask-to-host on` lets them.)");
-            }
-        }
         Command::Guest(GuestCommand::Requests) => {
-            let rows: Vec<HostRequestRow> = client.get("/guests/host-requests")?;
+            let HostRequests { enabled, requests: rows } = client.get("/guests/host-requests")?;
+            if !enabled {
+                println!("Guests can't ask to host from the site (turn it on with `sudo party-time init`).");
+            }
             if rows.is_empty() {
                 println!("Nobody is waiting to host.");
             }
@@ -934,11 +935,15 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 path.display()
             );
         }
-        Command::RotateLink { guest } => {
-            let g: GuestLink = client.post_empty(&format!("/guests/{guest}/rotate-link"))?;
+        Command::RotateLink { guest, feed } => {
+            let g: GuestLink = client.post_empty(&format!("/guests/{guest}/rotate-link?feed={feed}"))?;
             println!("New link for {} (the old one no longer works):", g.name);
             println!("{}", g.link);
-            println!("Their feed and calendar URLs changed too:");
+            if feed {
+                println!("Their feed and calendar URLs changed too, so they'll need to subscribe again:");
+            } else {
+                println!("Their feed and calendar URLs didn't change (--feed replaces them too):");
+            }
             println!("  {}", g.feed);
             println!("  {}", g.calendar);
         }

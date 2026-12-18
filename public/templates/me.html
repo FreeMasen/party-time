@@ -1,4 +1,5 @@
-{#- The guest's own link, feed and calendar addresses; making a new link;
+{#- The guest's own link, feed and calendar addresses; making a new link or
+    new feed/calendar addresses (separately);
     changing their name and email. Sent no-store, since it shows the
     guest's login link. -#}
 {% extends "base.html" %}
@@ -23,7 +24,12 @@
 {% elif notice == "rotated" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>Here's your new link.</strong> Your old link stopped working, and any other phones or
-        computers are signed out until you open this one there.</p>
+        computers are signed out until you open this one there. Your calendar and feed didn't change.</p>
+</div>
+{% elif notice == "feed-rotated" %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>New calendar and feed addresses.</strong> The old ones stopped working, so subscribe again with
+        the addresses below, and remove the old subscription. Your link didn't change.</p>
 </div>
 {% elif notice == "renamed" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong> Hosts now see you as {{ guest.name }}.</p></div>
@@ -49,9 +55,9 @@
     <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
     <form method="post" action="/me/rotate">
         <h3>Lost a phone, or think someone else has your link?</h3>
-        <p class="{{ cls.muted }}">Get a new one. The old link stops working, every other phone and computer is
-            signed out, and your feed and calendar addresses change too, so you'll need to subscribe again. You can
-            do this once every {{ rotate_minutes }} minutes.</p>
+        <p class="{{ cls.muted }}">Get a new one. The old link stops working and every other phone and computer
+            is signed out. Your calendar and feed subscriptions keep working (they can't sign anyone in; reset
+            them below if you want). You can do this once every {{ rotate_minutes }} minutes.</p>
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get a new link</button>
     </form>
 </section>
@@ -95,12 +101,19 @@
     </form>
 </section>
 
-<section class="me-subscriptions">
+<section class="me-subscriptions" id="subscriptions">
     <h2>Calendar and feed</h2>
     <p>Calendar app: <a href="{{ calendar_url | replace("https://", "webcal://") | replace("http://", "webcal://") }}">subscribe</a>,
         or add this address "from URL":</p>
     <p><input type="text" readonly value="{{ calendar_url }}" aria-label="Your calendar address" onfocus="this.select()" /></p>
     <p>Feed reader: <a href="{{ feed_url }}">your Atom feed</a>.</p>
+    <form method="post" action="/me/rotate-feed">
+        <h3>Shared your calendar with someone and want it back?</h3>
+        <p class="{{ cls.muted }}">Get new addresses. These ones stop working everywhere they're subscribed,
+            yours included, so you'll need to subscribe again. They only show your parties; they can't sign anyone
+            in or RSVP. Your link doesn't change.</p>
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get new calendar and feed addresses</button>
+    </form>
 </section>
 
 <section class="me-signout">

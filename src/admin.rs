@@ -3,7 +3,7 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -156,10 +156,12 @@ pub struct EventCreation {
     pub allowed: bool,
 }
 
-/// `GET`/`POST /settings/host-requests`: whether guests may ask to host.
+/// `GET /guests/host-requests`: whether guests may ask to host (set by
+/// `init`, PARTY_HOST_REQUESTS), and who's waiting.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostRequests {
     pub enabled: bool,
+    pub requests: Vec<HostRequestRow>,
 }
 
 /// One row of `GET /guests/host-requests`.
@@ -272,7 +274,6 @@ pub fn router(state: AppState) -> Router {
         .route("/guests/{id}/event-creation", post(set_event_creation))
         .route("/guests/host-requests", get(list_host_requests))
         .route("/guests/{id}/deny-host", post(deny_host))
-        .route("/settings/host-requests", get(get_host_requests_setting).post(set_host_requests_setting))
         .route("/guests/{id}/edit", post(edit_guest))
         .route("/guests/merge", post(merge_guests))
         .route("/email/test", post(email_test))
@@ -689,12 +690,22 @@ fn host_change_response(
     }
 }
 
+/// `POST /guests/{id}/rotate-link[?feed=true]`.
+#[derive(Debug, Default, Deserialize)]
+struct RotateQuery {
+    #[serde(default)]
+    feed: bool,
+}
+
+/// A new link for the guest; with `?feed=true`, new feed/calendar
+/// addresses too (otherwise their subscriptions keep working).
 async fn rotate_link(
     State(state): State<AppState>,
     Path(guest_id): Path<i64>,
+    Query(q): Query<RotateQuery>,
 ) -> Result<Json<GuestLink>, ApiError> {
     let guest = state
-        .db(move |c| data::rotate_token(c, guest_id))
+        .db(move |c| data::rotate_token(c, guest_id, q.feed))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no guest with id {guest_id}")))?;
     Ok(Json(guest_link(&state, guest)))
@@ -728,13 +739,15 @@ async fn set_event_creation(
 }
 
 /// Guests waiting on an answer to their request to host.
-async fn list_host_requests(State(state): State<AppState>) -> Result<Json<Vec<HostRequestRow>>, ApiError> {
+async fn list_host_requests(State(state): State<AppState>) -> Result<Json<HostRequests>, ApiError> {
     let rows = state.db(|c| data::host_requests(c)).await?;
-    Ok(Json(
-        rows.into_iter()
+    Ok(Json(HostRequests {
+        enabled: state.host_requests,
+        requests: rows
+            .into_iter()
             .map(|(g, when)| HostRequestRow { guest_id: g.id, name: g.name, email: g.email, asked_at: when.to_string() })
             .collect(),
-    ))
+    }))
 }
 
 /// Says no to a guest's request to host; they may ask again.
@@ -744,19 +757,6 @@ async fn deny_host(State(state): State<AppState>, Path(guest_id): Path<i64>) -> 
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no guest with id {guest_id}")))?;
     Ok(Json(guest_link(&state, guest)))
-}
-
-async fn get_host_requests_setting(State(state): State<AppState>) -> Result<Json<HostRequests>, ApiError> {
-    let enabled = state.db(|c| data::host_requests_enabled(c)).await?;
-    Ok(Json(HostRequests { enabled }))
-}
-
-async fn set_host_requests_setting(
-    State(state): State<AppState>,
-    Json(body): Json<HostRequests>,
-) -> Result<Json<HostRequests>, ApiError> {
-    state.db(move |c| data::set_host_requests_enabled(c, body.enabled)).await?;
-    Ok(Json(body))
 }
 
 /// Changes a guest's name or email.

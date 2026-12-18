@@ -33,6 +33,8 @@ pub struct AppState {
     css: Arc<RwLock<CssChoice>>,
     /// Outgoing email; None when it's off.
     pub mailer: Option<Arc<crate::email::Mailer>>,
+    /// Guests may ask to host from their page (`PARTY_HOST_REQUESTS`).
+    pub host_requests: bool,
 }
 
 impl AppState {
@@ -56,6 +58,7 @@ impl AppState {
             admin_token: admin_token.into(),
             tz,
             rsvp_grace,
+            host_requests: false,
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
             mailer: None,
         };
@@ -77,6 +80,12 @@ impl AppState {
     pub fn site_name(&self) -> String {
         let rest = self.public_url.split_once("://").map_or(&*self.public_url, |(_, r)| r);
         rest.split(['/', ':']).next().unwrap_or(rest).to_string()
+    }
+
+    /// Lets guests ask to host parties from their page.
+    pub fn with_host_requests(mut self, on: bool) -> Self {
+        self.host_requests = on;
+        self
     }
 
     /// Turns on outgoing email.
@@ -170,7 +179,7 @@ impl AppState {
     }
 
     /// A guest's calendar subscription URL. Same read-only token as the
-    /// feed, so rotating a guest's link changes both.
+    /// feed, so resetting one resets both (the sign-in link is separate).
     pub fn calendar_link(&self, feed_token: &str) -> String {
         format!("{}/calendar/{feed_token}.ics", self.public_url)
     }

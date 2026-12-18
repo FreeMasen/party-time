@@ -49,6 +49,10 @@ pub struct Answers {
     /// before email existed read as off).
     #[serde(default)]
     pub email: EmailAnswers,
+    /// Guests may ask to host parties from their page (PARTY_HOST_REQUESTS).
+    /// Off unless the admin turns it on.
+    #[serde(default)]
+    pub host_requests: bool,
 }
 
 /// Outgoing email settings. The SMTP password isn't here: it lives in
@@ -314,6 +318,11 @@ impl Form<'_> {
             .validate_with(|s: &String| crate::parse_grace(s).map(|_| ()))
             .interact_text()?;
 
+        let host_requests = Confirm::with_theme(self.theme)
+            .with_prompt("Let guests ask you, from the site, to host their own parties? (You say yes or no with the CLI.)")
+            .default(d.host_requests)
+            .interact()?;
+
         // A proxy reaches party-time on loopback; without one guests do.
         let listen_default = match (d.listen.parse::<SocketAddr>(), proxy) {
             (Ok(a), Proxy::None) if a.ip().is_loopback() => format!("0.0.0.0:{}", a.port()),
@@ -334,6 +343,7 @@ impl Form<'_> {
             tls,
             timezone: Some(timezone.trim().to_string()),
             rsvp_grace: rsvp_grace.trim().to_string(),
+            host_requests,
             listen: listen.trim().to_string(),
             ..d.clone()
         };
@@ -672,6 +682,7 @@ fn print_summary(plan: &Plan) {
         ("party-time listens on", a.listen.clone()),
         ("Time zone", a.timezone.clone().unwrap_or_default()),
         ("RSVPs stay open", format!("{} after a party", a.rsvp_grace)),
+        ("Guests can ask to host", if a.host_requests { "yes" } else { "no" }.to_string()),
         ("Binaries", a.prefix.join("bin").display().to_string()),
         ("Templates", a.app_dir.join("public").display().to_string()),
         ("Database", a.db().display().to_string()),
@@ -912,6 +923,7 @@ fn env_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
         ("PARTY_PUBLIC_URL", Some(a.public_url.clone())),
         ("PARTY_TZ", a.timezone.clone()),
         ("PARTY_RSVP_GRACE", Some(a.rsvp_grace.clone())),
+        ("PARTY_HOST_REQUESTS", Some(if a.host_requests { "on" } else { "off" }.to_string())),
         ("PARTY_LISTEN", Some(a.listen.clone())),
         ("PARTY_ADMIN_LISTEN", Some(format!("127.0.0.1:{}", a.admin_port))),
         ("PARTY_ADMIN_URL", Some(format!("http://127.0.0.1:{}", a.admin_port))),
@@ -982,6 +994,7 @@ fn fresh_answers() -> Answers {
         config_dir: DEFAULT_CONFIG_DIR.into(),
         service_user: "party".into(),
         email: EmailAnswers::default(),
+        host_requests: false,
     }
 }
 
@@ -1022,6 +1035,9 @@ fn previous_answers(config_dir: &Path, target: &files::Target) -> (Option<Answer
     a.timezone = env.get("PARTY_TZ").cloned().or(a.timezone);
     if let Some(v) = env.get("PARTY_RSVP_GRACE") {
         a.rsvp_grace = v.clone();
+    }
+    if let Some(v) = env.get("PARTY_HOST_REQUESTS") {
+        a.host_requests = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1");
     }
     if let Some(v) = env.get("PARTY_LISTEN") {
         a.listen = v.clone();

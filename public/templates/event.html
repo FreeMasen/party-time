@@ -16,6 +16,16 @@
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     {{ banner(invite, full=true) }}
     <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
+    {% if invite.is_host and not invite.over %}
+    {% if invite.cancelled %}
+    <form method="post" action="/events/{{ invite.id }}/restore" class="host-actions">
+        <button type="submit" class="{{ cls.button }}">Put the party back on</button>
+        <small class="{{ cls.muted }}">Guests' answers come back as they were.</small>
+    </form>
+    {% else %}
+    <p class="host-actions"><a href="/events/{{ invite.id }}/edit">Edit or cancel the party</a></p>
+    {% endif %}
+    {% endif %}
     {{ when_where(invite) }}
     {{ rsvp(invite, from="event") }}
     {% if description_html %}

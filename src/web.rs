@@ -33,6 +33,9 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(events))
         .route("/events/past", get(past_events))
         .route("/events/new", get(new_event_form).post(create_event))
+        .route("/events/{id}/edit", get(edit_event_form).post(edit_event))
+        .route("/events/{id}/cancel", post(cancel_event))
+        .route("/events/{id}/restore", post(restore_event))
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
@@ -1561,6 +1564,7 @@ fn back_to_list(event_id: i64) -> Response {
 
 const MAX_INVITES_AT_ONCE: usize = 50;
 const MAX_PLUS_ONE_NAMES_CHARS: usize = 300;
+const MAX_NOTE_CHARS: usize = 300;
 const MAX_NAME_CHARS: usize = 100;
 
 #[derive(Deserialize)]
@@ -1735,6 +1739,9 @@ struct NewEventForm {
     /// How many people each guest can bring; empty for the default.
     #[serde(default)]
     plus_ones: String,
+    /// Editing only: a message for guests, shown with what changed.
+    #[serde(default)]
+    note: String,
 }
 
 async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
@@ -1753,6 +1760,18 @@ fn render_new_event(
     form: &NewEventForm,
     error: Option<String>,
 ) -> Result<Response, WebError> {
+    render_event_form(state, guest, form, error, None)
+}
+
+/// The "Plan a party" form, or with `editing` the same form for changing
+/// that party (plus a note for guests, and cancelling it).
+fn render_event_form(
+    state: &AppState,
+    guest: &data::Guest,
+    form: &NewEventForm,
+    error: Option<String>,
+    editing: Option<&data::Event>,
+) -> Result<Response, WebError> {
     let now = state.now().datetime();
     let failed = error.is_some();
     let mut resp = render(
@@ -1769,12 +1788,153 @@ fn render_new_event(
             max_description => MAX_DESCRIPTION_CHARS,
             default_plus_ones => data::DEFAULT_PLUS_ONES,
             max_plus_ones => data::MAX_PLUS_ONES,
+            editing => editing.map(Serde),
         },
     )?;
     if failed {
         *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }
     Ok(resp)
+}
+
+/// The event, if this guest hosts it.
+async fn hosted_event(state: &AppState, guest_id: i64, event_id: i64) -> Result<Option<data::Event>, WebError> {
+    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    Ok(invite.filter(|i| i.is_host).map(|i| i.event))
+}
+
+fn form_for(event: &data::Event) -> NewEventForm {
+    let at = |d: DateTime| d.strftime("%Y-%m-%dT%H:%M").to_string();
+    NewEventForm {
+        title: event.title.clone(),
+        starts: at(event.starts_at),
+        ends: event.ends_at.map(at).unwrap_or_default(),
+        location: event.location.clone(),
+        description: event.description.clone(),
+        plus_ones: event.plus_one_limit.to_string(),
+        note: String::new(),
+    }
+}
+
+fn party_over(event_id: i64) -> Response {
+    ErrorPage::bad_request("This party is over, so it can't be changed now.", format!("/events/{event_id}")).into_response()
+}
+
+/// A host changing their party on the site, like the admin's `event edit`.
+async fn edit_event_form(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let Some(event) = hosted_event(&state, guest.id, event_id).await? else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    if event.over_at() <= state.now().datetime() {
+        return Ok(party_over(event_id));
+    }
+    render_event_form(&state, &guest, &form_for(&event), None, Some(&event))
+}
+
+async fn edit_event(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Form(form): Form<NewEventForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let Some(event) = hosted_event(&state, guest.id, event_id).await? else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let now = state.now().datetime();
+    if event.over_at() <= now {
+        return Ok(party_over(event_id));
+    }
+    let parsed = match validate_event(&form, now, Some(event.starts_at)) {
+        Ok(parsed) => parsed,
+        Err(message) => return render_event_form(&state, &guest, &form, Some(message), Some(&event)),
+    };
+    let note: String = form.note.trim().chars().take(MAX_NOTE_CHARS).collect();
+    let edit = data::EventEdit {
+        title: Some(parsed.title),
+        starts_at: Some(parsed.starts_at),
+        ends_at: parsed.ends_at,
+        clear_ends: parsed.ends_at.is_none(),
+        location: Some(parsed.location),
+        description: Some(parsed.description),
+        plus_one_limit: Some(parsed.plus_one_limit),
+        note,
+    };
+    match state.db(move |c| data::edit_event(c, event_id, &edit)).await? {
+        data::EditOutcome::Edited(event, change) => {
+            if let Some(change) = change {
+                tracing::info!("guest {} edited event {event_id}", guest.id);
+                crate::notify::changed(&state, event, change, Some(guest.id));
+            }
+            Ok(back_to_event_page(event_id, ""))
+        }
+        data::EditOutcome::NoSuchEvent => Ok(ErrorPage::not_found().into_response()),
+        data::EditOutcome::Invalid(message) => render_event_form(&state, &guest, &form, Some(message), Some(&event)),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteForm {
+    #[serde(default)]
+    note: String,
+}
+
+async fn cancel_event(
+    state: State<AppState>,
+    jar: CookieJar,
+    path: Path<i64>,
+    form: Form<NoteForm>,
+) -> Result<Response, WebError> {
+    set_cancelled(state, jar, path, form, true).await
+}
+
+async fn restore_event(
+    state: State<AppState>,
+    jar: CookieJar,
+    path: Path<i64>,
+    form: Form<NoteForm>,
+) -> Result<Response, WebError> {
+    set_cancelled(state, jar, path, form, false).await
+}
+
+/// A host calling their party off, or back on. Guests see the banner and
+/// get an email (when it's on), as when the admin does it.
+async fn set_cancelled(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Form(form): Form<NoteForm>,
+    cancel: bool,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let Some(event) = hosted_event(&state, guest.id, event_id).await? else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    if event.over_at() <= state.now().datetime() {
+        return Ok(party_over(event_id));
+    }
+    let note: String = form.note.trim().chars().take(MAX_NOTE_CHARS).collect();
+    match state.db(move |c| data::set_cancelled(c, event_id, cancel, &note)).await? {
+        data::CancelOutcome::Done(event, change) => {
+            tracing::info!("guest {} {} event {event_id}", guest.id, if cancel { "cancelled" } else { "restored" });
+            crate::notify::changed(&state, event, change, Some(guest.id));
+            Ok(back_to_event_page(event_id, ""))
+        }
+        data::CancelOutcome::NoSuchEvent => Ok(ErrorPage::not_found().into_response()),
+        // Pressed twice, or in two tabs: it's already the way they wanted.
+        data::CancelOutcome::AlreadyThatWay(_) => Ok(back_to_event_page(event_id, "")),
+    }
 }
 
 /// Creates a party for a guest the admin allowed to; they become its host.
@@ -1834,6 +1994,12 @@ struct ValidEvent {
 
 /// Checks the form, with messages written for the guest filling it in.
 fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, String> {
+    validate_event(form, now, None)
+}
+
+/// `validate_new_event`, for an edit too: `current_start` is the party's
+/// start, which may stay as it is even once it has passed.
+fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<DateTime>) -> Result<ValidEvent, String> {
     let title = form.title.trim().to_string();
     if title.is_empty() {
         return Err("Give your party a name.".into());
@@ -1843,7 +2009,7 @@ fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, 
     }
     let parse = |s: &str| s.trim().parse::<DateTime>();
     let starts_at = parse(&form.starts).map_err(|_| "Pick a date and start time.".to_string())?;
-    if starts_at <= now {
+    if starts_at <= now && Some(starts_at) != current_start {
         return Err("The start time has already passed. Pick a time in the future.".into());
     }
     let ends_at = if form.ends.trim().is_empty() {
@@ -2181,6 +2347,16 @@ mod new_event_tests {
         assert!(validate_new_event(&form(&"x".repeat(MAX_TITLE_CHARS + 1), "2027-02-01T19:00", ""), now).is_err());
         let nowhere = NewEventForm { location: "  ".into(), ..form("Game night", "2027-02-01T19:00", "") };
         assert!(validate_new_event(&nowhere, now).err().unwrap().contains("TBD"), "where is required");
+    }
+
+    #[test]
+    fn an_edit_may_keep_a_start_that_has_passed() {
+        let now: DateTime = "2027-02-06T19:00".parse().unwrap();
+        let started = form("Game night", "2027-02-06T18:00", "2027-02-06T23:00");
+        assert!(validate_new_event(&started, now).is_err());
+        assert!(validate_event(&started, now, Some("2027-02-06T18:00".parse().unwrap())).is_ok(), "unchanged");
+        let moved_back = form("Game night", "2027-02-06T17:00", "2027-02-06T23:00");
+        assert!(validate_event(&moved_back, now, Some("2027-02-06T18:00".parse().unwrap())).is_err());
     }
 
     #[test]

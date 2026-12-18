@@ -1,23 +1,25 @@
 {#- "Plan a party", for guests the admin lets create events. They host
-    whatever they make, and invite people by email from its page. -#}
+    whatever they make, and invite people by email from its page. With
+    `editing` (the event), the same form changes that party instead, with a
+    note for guests and a way to cancel it. -#}
 {% extends "base.html" %}
 
-{% block title %}Plan a party · {{ super() }}{% endblock %}
+{% block title %}{% if editing %}Edit {{ editing.title }}{% else %}Plan a party{% endif %} · {{ super() }}{% endblock %}
 
 {% block header %}
 <nav class="{{ cls.nav }}">
     {% if cls.nav_left %}<div class="{{ cls.nav_left }}">{% endif %}
-    <a href="/events">← All your events</a>
+    {% if editing %}<a href="/events/{{ editing.id }}">← Back to the party</a>{% else %}<a href="/events">← All your events</a>{% endif %}
     {% if cls.nav_left %}</div>{% endif %}
 </nav>
-<h1>Plan a party</h1>
+<h1>{% if editing %}Edit {{ editing.title }}{% else %}Plan a party{% endif %}</h1>
 {% endblock %}
 
 {% block content %}
 {% if error %}
 <p class="form-error" role="alert"><strong>{{ error }}</strong></p>
 {% endif %}
-<form method="post" action="/events/new" class="new-event {{ cls.card }}">
+<form method="post" action="{% if editing %}/events/{{ editing.id }}/edit{% else %}/events/new{% endif %}" class="new-event {{ cls.card }}">
     <label>
         <span>Name</span>
         <input type="text" name="title" value="{{ form.title }}" maxlength="{{ max_title }}" required
@@ -48,8 +50,31 @@
         <textarea name="description" class="{{ cls.textarea }}" rows="6" maxlength="{{ max_description }}"
             placeholder="What to bring, parking, dress code…">{{ form.description }}</textarea>
     </label>
+    {% if editing %}
+    <label>
+        <span>Message for guests <small class="{{ cls.muted }}">(optional)</small></span>
+        <input type="text" name="note" value="{{ form.note }}" maxlength="300" placeholder="Rain! Moved a week" />
+        <small class="{{ cls.muted }}">A new time or place puts a notice on the party with this message, and
+            guests who get email hear about it.</small>
+    </label>
+    <button type="submit" class="{{ cls.button }}">Save changes</button>
+    {% else %}
     <p class="{{ cls.muted }}">You'll be the host. Once it's created, invite people from the party's page
         with their email addresses.</p>
     <button type="submit" class="{{ cls.button }}">Create party</button>
+    {% endif %}
 </form>
+
+{% if editing and not editing.cancelled %}
+<form method="post" action="/events/{{ editing.id }}/cancel" class="cancel-event {{ cls.card }}" id="cancel">
+    <h2>Cancel this party</h2>
+    <p>Guests see a "Cancelled" notice and can't RSVP; their answers and comments are kept, so you can put it
+        back on later.</p>
+    <label>
+        <span>Tell guests why <small class="{{ cls.muted }}">(optional)</small></span>
+        <input type="text" name="note" maxlength="300" placeholder="Sorry, I've got the flu" />
+    </label>
+    <button type="submit" class="{{ cls.button_secondary or cls.button }}">Cancel the party</button>
+</form>
+{% endif %}
 {% endblock %}

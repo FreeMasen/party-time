@@ -1,18 +1,39 @@
 {#- `/`, `/events` and `/me` for a browser that isn't signed in. Those pages
     exist for everyone, so unlike the 404 this can say plainly what's going
-    on and how to get in. -#}
+    on and how to get in. `notice` is "signed-out" or "sent"; `error` is a
+    message for the sign-in form; `email_sign_in` means outgoing email is on,
+    so guests can ask for a sign-in link (`valid_minutes`). -#}
 {% extends "base.html" %}
 
-{% block header %}<h1>{% if just_signed_out %}You're signed out{% else %}Welcome{% endif %}</h1>{% endblock %}
+{% block header %}<h1>{% if notice == "signed-out" %}You're signed out{% elif notice == "sent" %}Check your email{% else %}Welcome{% endif %}</h1>{% endblock %}
 
 {% block content %}
-{% if just_signed_out %}
+{% if notice == "signed-out" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>This browser has forgotten you.</strong> Your other phones and computers are still signed in.</p>
 </div>
+{% elif notice == "sent" %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>If that's the address you're invited with, a sign-in link is on its way.</strong> Open it on this
+        phone or computer within {{ valid_minutes }} minutes; it works once. Nothing there? Check spam, or try the
+        address you were invited at.</p>
+</div>
+{% endif %}
+{% if email_sign_in %}
+<section class="signed-out-email {{ cls.card }}">
+    <h2>Sign in by email</h2>
+    {% if error %}<p class="form-error" role="alert"><strong>{{ error }}</strong></p>{% endif %}
+    <form method="post" action="/sign-in">
+        <p><label for="sign-in-email">Your email address</label><br />
+            <input type="email" id="sign-in-email" name="email" required autocomplete="email" /></p>
+        <button type="submit" class="{{ cls.button }}">Email me a sign-in link</button>
+    </form>
+    <p class="{{ cls.muted }}">It works if this site has your email. The link signs in this browser and works once,
+        for {{ valid_minutes }} minutes.</p>
+</section>
 {% endif %}
 <section class="signed-out-help {{ cls.card }}">
-    <h2>{% if just_signed_out %}To get back in{% else %}This browser doesn't know you yet{% endif %}</h2>
+    <h2>{% if email_sign_in %}Or use your private link{% elif notice == "signed-out" %}To get back in{% else %}This browser doesn't know you yet{% endif %}</h2>
     <p>Open your private link here. It signs you in on this phone or computer.</p>
     <ul>
         <li>On a device where you're already signed in, it's on <strong>Your link and settings</strong>.</li>

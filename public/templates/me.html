@@ -121,7 +121,8 @@
     <form method="post" action="/me/signout">
         <p class="{{ cls.muted }}">Make this browser forget you, say on a shared or borrowed computer. Your other
             phones and computers stay signed in (to sign out everywhere, get a new link above). To get back in here,
-            open your private link again, so save it first.</p>
+            open your private link again, so save it first{% if email_confirms and guest.email %}, or ask for a
+            sign-in email on the page you'll land on{% endif %}.</p>
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Sign out of this browser</button>
     </form>
 </section>

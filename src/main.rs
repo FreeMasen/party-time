@@ -528,7 +528,7 @@ async fn serve(
     let admin_listener = tokio::net::TcpListener::bind(admin_listen).await?;
     tracing::info!("guests: http://{listen}, admin API: http://{admin_listen}");
     tokio::try_join!(
-        async { axum::serve(public_listener, public).await },
+        async { axum::serve(public_listener, public.into_make_service_with_connect_info::<SocketAddr>()).await },
         async { axum::serve(admin_listener, admin).await },
     )?;
     Ok(())

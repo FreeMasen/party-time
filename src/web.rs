@@ -1,6 +1,8 @@
 //! The guest-facing site. A guest's only credential is the random token in
 //! their invite link; visiting the link stores it in an HttpOnly cookie.
 
+use std::net::{IpAddr, SocketAddr};
+
 use axum::{
     Router,
     body::Body,
@@ -39,6 +41,8 @@ pub fn router(state: AppState) -> Router {
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
         .route("/email/confirm/{token}", get(email_confirm_page).post(email_confirm))
+        .route("/sign-in", post(sign_in_request))
+        .route("/sign-in/{token}", get(sign_in_page).post(sign_in))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
@@ -73,8 +77,20 @@ fn unknown_guest(jar: CookieJar) -> Response {
 /// signed in: how to get in, instead of the 404 (which those pages don't
 /// need, since they exist for everyone). Event pages and links still get the
 /// 404, which never says whether they exist.
-fn signed_out(state: &AppState, jar: CookieJar, just_signed_out: bool) -> Result<Response, WebError> {
-    let mut resp = render(state, "signed_out.html", minijinja::context! { just_signed_out => just_signed_out })?;
+///
+/// `notice` is "signed-out" (just signed out) or "sent" (asked for a sign-in
+/// email).
+fn signed_out(state: &AppState, jar: CookieJar, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+    let mut resp = render(
+        state,
+        "signed_out.html",
+        minijinja::context! {
+            notice => notice,
+            error => error,
+            email_sign_in => state.mailer.is_some(),
+            valid_minutes => data::SIGN_IN_VALID.as_mins(),
+        },
+    )?;
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     Ok((jar.remove(Cookie::build(GUEST_COOKIE).path("/")), resp).into_response())
 }
@@ -83,12 +99,20 @@ fn signed_out(state: &AppState, jar: CookieJar, just_signed_out: bool) -> Result
 struct HomeQuery {
     #[serde(rename = "signed-out")]
     signed_out: Option<String>,
+    sent: Option<String>,
 }
 
 async fn home(State(state): State<AppState>, jar: CookieJar, Query(q): Query<HomeQuery>) -> Result<Response, WebError> {
     match current_guest(&state, &jar).await? {
         Some(_) => Ok(Redirect::to("/events").into_response()),
-        None => signed_out(&state, jar, q.signed_out.is_some()),
+        None => {
+            let notice = if q.sent.is_some() {
+                Some("sent")
+            } else {
+                q.signed_out.as_ref().map(|_| "signed-out")
+            };
+            signed_out(&state, jar, notice, None)
+        }
     }
 }
 
@@ -114,6 +138,103 @@ async fn accept_invite(
         return Ok(signed_in(&state, jar, &claimed.token, "/me?welcome=1"));
     }
     Ok(signed_in(&state, jar, &guest.token, "/events"))
+}
+
+/// The client's address: the peer, or behind a reverse proxy on this machine
+/// the last `X-Forwarded-For` entry (the one our proxy added). None when
+/// the server wasn't started with connection info (tests).
+struct ClientIp(Option<IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+        let forwarded = || -> Option<IpAddr> {
+            parts.headers.get("x-forwarded-for")?.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+        };
+        Ok(ClientIp(match peer {
+            Some(ip) if !ip.is_loopback() => Some(ip),
+            _ => forwarded().or(peer),
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct SignInForm {
+    #[serde(default)]
+    email: String,
+}
+
+/// "Email me a sign-in link" on the signed-out page (only with email on).
+/// The answer is the same whether or not the address is a guest's, and the
+/// email goes out in the background so the timing doesn't say either.
+async fn sign_in_request(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    ClientIp(ip): ClientIp,
+    Form(form): Form<SignInForm>,
+) -> Result<Response, WebError> {
+    let Some(mailer) = state.mailer.clone() else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    if !state.sign_in_allowed(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))) {
+        let mut resp = signed_out(
+            &state,
+            jar,
+            None,
+            Some("Lots of sign-in emails have been asked for from here. Try again in a few minutes.".into()),
+        )?;
+        *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        return Ok(resp);
+    }
+    let email = form.email;
+    if let Some((guest, token)) = state.db(move |c| data::request_sign_in(c, &email)).await?
+        && let Some(to) = guest.email.clone()
+    {
+        let site = state.site_name();
+        let subject = format!("Sign in to {site}");
+        let body = format!(
+            "Hi {name},\n\n\
+             Here's your link to sign in to {site}. It works once, within {mins} minutes:\n\n\
+             {url}/sign-in/{token}\n\n\
+             If you didn't ask for this, you can ignore this email. Nobody can sign in as you without the link.\n",
+            name = guest.name,
+            mins = data::SIGN_IN_VALID.as_mins(),
+            url = state.public_url,
+        );
+        let guest_id = guest.id;
+        tracing::info!("sending guest {guest_id} a sign-in link");
+        tokio::spawn(async move {
+            if let Err(e) = mailer.send(&to, &subject, body).await {
+                tracing::error!("couldn't send guest {guest_id} a sign-in link: {e:#}");
+            }
+        });
+    }
+    Ok(Redirect::to("/?sent=1").into_response())
+}
+
+/// The page behind an emailed sign-in link. Like email confirmations, opening
+/// it only shows a button, so mail scanners following links don't use it up.
+async fn sign_in_page(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+    let ctx = match state.db(move |c| data::sign_in_link(c, &token)).await? {
+        Some(guest) => minijinja::context! { state => "confirm", name => guest.name },
+        None => minijinja::context! { state => "invalid", valid_minutes => data::SIGN_IN_VALID.as_mins() },
+    };
+    Ok(private_page(render(&state, "sign_in.html", ctx)?))
+}
+
+async fn sign_in(State(state): State<AppState>, jar: CookieJar, Path(token): Path<String>) -> Result<Response, WebError> {
+    match state.db(move |c| data::use_sign_in_link(c, &token)).await? {
+        Some((guest, claimed)) => {
+            tracing::info!("guest {} signed in by email", guest.id);
+            Ok(signed_in(&state, jar, &guest.token, if claimed { "/me?welcome=1" } else { "/events" }))
+        }
+        None => {
+            let ctx = minijinja::context! { state => "invalid", valid_minutes => data::SIGN_IN_VALID.as_mins() };
+            Ok(private_page(render(&state, "sign_in.html", ctx)?))
+        }
+    }
 }
 
 /// Stores the guest's token in the cookie and redirects to `to`.
@@ -147,7 +268,7 @@ struct MeQuery {
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return signed_out(&state, jar, false);
+        return signed_out(&state, jar, None, None);
     };
     let notice = if q.welcome.is_some() {
         Some("welcome")
@@ -447,6 +568,10 @@ struct InviteView {
     starts: String,
     /// Start and end, for the event page.
     when: String,
+    /// The same, split for large type: "Saturday, May 16" (with the year
+    /// when it isn't this year) and "5:00 PM – 9:00 PM".
+    day: String,
+    time: String,
     location: String,
     response: Option<String>,
     counts: data::RsvpCounts,
@@ -579,6 +704,8 @@ impl InviteView {
             over_at: e.over_at(),
             starts: describe_when(e.starts_at, None),
             when: describe_when(e.starts_at, e.ends_at),
+            day: describe_day(e.starts_at, now),
+            time: describe_time(e.starts_at, e.ends_at, now),
             id: e.id,
             title: e.title,
             location: e.location,
@@ -680,6 +807,28 @@ fn describe_when(start: DateTime, end: Option<DateTime>) -> String {
     s
 }
 
+/// "Saturday, May 16", or "Saturday, May 16, 2027" when it isn't this year.
+fn describe_day(day: DateTime, now: DateTime) -> String {
+    if day.year() == now.year() {
+        day.strftime("%A, %B %-d").to_string()
+    } else {
+        day.strftime("%A, %B %-d, %Y").to_string()
+    }
+}
+
+/// "5:00 PM", "5:00 PM – 9:00 PM", or with an end on another day
+/// "8:00 PM – Sunday, May 17, 2:00 AM".
+fn describe_time(start: DateTime, end: Option<DateTime>, now: DateTime) -> String {
+    const TIME: &str = "%-I:%M %p";
+    let mut s = start.strftime(TIME).to_string();
+    match end {
+        Some(end) if end.date() == start.date() => s += &format!(" – {}", end.strftime(TIME)),
+        Some(end) => s += &format!(" – {}, {}", describe_day(end, now), end.strftime(TIME)),
+        None => {}
+    }
+    s
+}
+
 /// The boundary between "recent" and "past": anything over before this is
 /// lazy-loaded.
 fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
@@ -688,7 +837,7 @@ fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
 
 async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return signed_out(&state, jar, false);
+        return signed_out(&state, jar, None, None);
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
@@ -967,7 +1116,7 @@ async fn past_events(
     Query(q): Query<PastQuery>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return signed_out(&state, jar, false);
+        return signed_out(&state, jar, None, None);
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
@@ -1417,6 +1566,9 @@ fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, 
         Some(end)
     };
     let location = form.location.trim().to_string();
+    if location.is_empty() {
+        return Err("Say where it is, so guests know where to go. Not decided yet? Write \"TBD\".".into());
+    }
     if location.chars().count() > MAX_LOCATION_CHARS {
         return Err(format!("Keep the location under {MAX_LOCATION_CHARS} characters."));
     }
@@ -1688,7 +1840,13 @@ mod new_event_tests {
     use super::*;
 
     fn form(title: &str, starts: &str, ends: &str) -> NewEventForm {
-        NewEventForm { title: title.into(), starts: starts.into(), ends: ends.into(), ..Default::default() }
+        NewEventForm {
+            title: title.into(),
+            starts: starts.into(),
+            ends: ends.into(),
+            location: "Maya's place".into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1704,6 +1862,22 @@ mod new_event_tests {
         assert!(validate_new_event(&form("Game night", "2026-12-01T19:00", ""), now).is_err(), "in the past");
         assert!(validate_new_event(&form("Game night", "2027-02-01T19:00", "2027-02-01T18:00"), now).is_err());
         assert!(validate_new_event(&form(&"x".repeat(MAX_TITLE_CHARS + 1), "2027-02-01T19:00", ""), now).is_err());
+        let nowhere = NewEventForm { location: "  ".into(), ..form("Game night", "2027-02-01T19:00", "") };
+        assert!(validate_new_event(&nowhere, now).err().unwrap().contains("TBD"), "where is required");
+    }
+
+    #[test]
+    fn says_when_in_large_type() {
+        let now: DateTime = "2027-01-01T12:00".parse().unwrap();
+        let at = |s: &str| s.parse::<DateTime>().unwrap();
+        assert_eq!(describe_day(at("2027-05-15T17:00"), now), "Saturday, May 15");
+        assert_eq!(describe_day(at("2028-05-15T17:00"), now), "Monday, May 15, 2028", "another year says so");
+        assert_eq!(describe_time(at("2027-05-15T17:00"), None, now), "5:00 PM");
+        assert_eq!(describe_time(at("2027-05-15T17:00"), Some(at("2027-05-15T21:00")), now), "5:00 PM – 9:00 PM");
+        assert_eq!(
+            describe_time(at("2027-05-15T20:00"), Some(at("2027-05-16T02:00")), now),
+            "8:00 PM – Sunday, May 16, 2:00 AM"
+        );
     }
 }
 

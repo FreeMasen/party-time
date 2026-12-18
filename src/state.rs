@@ -1,6 +1,8 @@
 use std::{
+    collections::HashMap,
+    net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use deadpool_r2d2::Pool;
@@ -35,7 +37,15 @@ pub struct AppState {
     pub mailer: Option<Arc<crate::email::Mailer>>,
     /// Guests may ask to host from their page (`PARTY_HOST_REQUESTS`).
     pub host_requests: bool,
+    /// Recent sign-in-email requests per client address (see
+    /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
+    sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
 }
+
+/// How many sign-in emails one address can ask for per `SIGN_IN_IP_WINDOW`.
+/// Each guest also gets at most one per `data::SIGN_IN_EVERY`.
+pub const SIGN_IN_IP_LIMIT: usize = 5;
+pub const SIGN_IN_IP_WINDOW: SignedDuration = SignedDuration::from_mins(15);
 
 impl AppState {
     pub async fn new(
@@ -59,6 +69,7 @@ impl AppState {
             tz,
             rsvp_grace,
             host_requests: false,
+            sign_in_ips: Arc::default(),
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
             mailer: None,
         };
@@ -80,6 +91,23 @@ impl AppState {
     pub fn site_name(&self) -> String {
         let rest = self.public_url.split_once("://").map_or(&*self.public_url, |(_, r)| r);
         rest.split(['/', ':']).next().unwrap_or(rest).to_string()
+    }
+
+    /// Counts a sign-in-email request from `ip`; false once it has made
+    /// `SIGN_IN_IP_LIMIT` in the last `SIGN_IN_IP_WINDOW`.
+    pub fn sign_in_allowed(&self, ip: IpAddr) -> bool {
+        let now = crate::clock::now();
+        let mut recent = self.sign_in_ips.lock().unwrap();
+        recent.retain(|_, times| {
+            times.retain(|t| now.duration_since(*t) < SIGN_IN_IP_WINDOW);
+            !times.is_empty()
+        });
+        let times = recent.entry(ip).or_default();
+        if times.len() >= SIGN_IN_IP_LIMIT {
+            return false;
+        }
+        times.push(now);
+        true
     }
 
     /// Lets guests ask to host parties from their page.

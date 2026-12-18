@@ -61,16 +61,21 @@
 {% endif %}
 {% endmacro %}
 
+{#- When and where, big enough to read at a glance: the day and time in
+    large type, then the place (or a plain "Place not set yet"). -#}
+{% macro when_where(invite) %}
+<p class="event-time event-when"><span class="event-day">{{ invite.day }}</span>
+    <span class="event-clock">{{ invite.time }}</span></p>
+<p class="event-location event-where">{% if invite.location %}{{ invite.location }}{% else %}<span class="{{ cls.muted }}">Place not set yet</span>{% endif %}</p>
+{% endmacro %}
+
 {#- An event's card on the list page (and in lazy-loaded past events). -#}
 {% macro invite_card(invite) %}
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     <h2 class="event-title"><a href="/events/{{ invite.id }}">{{ invite.title }}</a></h2>
     {{ banner(invite) }}
     <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
-    <p class="event-time"><strong>When:</strong> {{ invite.starts }}</p>
-    {% if invite.location %}
-    <p class="event-location"><strong>Where:</strong> {{ invite.location }}</p>
-    {% endif %}
+    {{ when_where(invite) }}
     {{ rsvp(invite) }}
 </article>
 {% endmacro %}

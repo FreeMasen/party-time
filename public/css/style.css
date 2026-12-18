@@ -230,6 +230,25 @@ html[data-fw="nes"][data-effective="dark"] body {
     text-decoration: line-through;
 }
 
+/* When and where: the first thing anyone looks for, so it's large. */
+.event-when {
+    margin-bottom: 0.25em;
+    line-height: 1.25;
+}
+.event-day {
+    display: block;
+    font-size: 1.35em;
+    font-weight: 700;
+}
+.event-clock {
+    font-size: 1.15em;
+    font-weight: 600;
+}
+.event-where {
+    margin-top: 0;
+    font-size: 1.1em;
+}
+
 /* The copyable calendar address on the events page. */
 .calendar-url input {
     width: 100%;

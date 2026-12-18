@@ -117,6 +117,17 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_rotated_at TIMESTAMP;
 -- link shouldn't break their subscriptions.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS feed_rotated_at TIMESTAMP;
 
+-- Emailed sign-in links (only with outgoing email on): single use, short
+-- lived (`SIGN_IN_VALID`), at most one per guest at a time. Not the guest's
+-- private link; opening one signs the browser in with that.
+CREATE TABLE IF NOT EXISTS sign_in_links (
+    token      VARCHAR PRIMARY KEY,
+    guest_id   BIGINT NOT NULL,
+    created_at TIMESTAMP NOT NULL
+);
+-- When the guest last asked for one (UTC), for the rate limit.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS sign_in_requested_at TIMESTAMP;
+
 -- With outgoing email on, a guest's new email address only takes effect
 -- once they open the link sent to it. One pending change per guest;
 -- `created_at` (UTC) expires it. The guest column rate-limits requests.
@@ -1557,6 +1568,85 @@ pub fn confirm_email_change(c: &mut Connection, token: &str) -> anyhow::Result<C
     Ok(outcome)
 }
 
+/// How long an emailed sign-in link works.
+pub const SIGN_IN_VALID: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
+/// How often one guest can be sent one.
+pub const SIGN_IN_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(2);
+
+/// Someone asked for a sign-in link for `email`. If it's a guest's address
+/// and they haven't had one in the last `SIGN_IN_EVERY`, returns them and a
+/// fresh link token to email them (replacing any earlier link). Otherwise
+/// None; callers answer the same either way, so the form doesn't say who's
+/// on the site.
+pub fn request_sign_in(c: &mut Connection, email: &str) -> anyhow::Result<Option<(Guest, String)>> {
+    let email = email.trim();
+    if email.is_empty() {
+        return Ok(None);
+    }
+    let t = c.transaction()?;
+    let row: Option<(i64, Option<String>)> = t
+        .query_row(
+            &format!(
+                "SELECT id, strftime(sign_in_requested_at, {SQL_ISO}) FROM guests WHERE lower(email) = lower(?)"
+            ),
+            [email],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((guest_id, last)) = row else { return Ok(None) };
+    let now = crate::clock::now();
+    if let Some(last) = last.and_then(|l| l.parse::<DateTime>().ok()).and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+        && now.duration_since(last.timestamp()) < SIGN_IN_EVERY
+    {
+        return Ok(None);
+    }
+    let now_utc = utc_civil(now).to_string();
+    let token = new_token();
+    t.execute("UPDATE guests SET sign_in_requested_at = CAST(? AS TIMESTAMP) WHERE id = ?", params![now_utc, guest_id])?;
+    t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [guest_id])?;
+    t.execute(
+        "INSERT INTO sign_in_links (token, guest_id, created_at) VALUES (?, ?, CAST(? AS TIMESTAMP))",
+        params![token, guest_id, now_utc],
+    )?;
+    let guest = get_guest(&t, guest_id)?.expect("found above");
+    t.commit()?;
+    Ok(Some((guest, token)))
+}
+
+/// The guest a sign-in link is for, if it still works.
+pub fn sign_in_link(c: &Connection, token: &str) -> anyhow::Result<Option<Guest>> {
+    let cutoff = utc_civil(crate::clock::now().checked_sub(SIGN_IN_VALID)?).to_string();
+    let guest_id: Option<i64> = c
+        .query_row(
+            "SELECT guest_id FROM sign_in_links WHERE token = ? AND created_at > CAST(? AS TIMESTAMP)",
+            params![token, cutoff],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match guest_id {
+        Some(id) => get_guest(c, id),
+        None => Ok(None),
+    }
+}
+
+/// Uses up a sign-in link: the guest it's for, if it still worked, and
+/// whether this claimed their first link. A guest who never opened that link
+/// gets a fresh private one, as opening it would have done (`claim_link`).
+pub fn use_sign_in_link(c: &mut Connection, token: &str) -> anyhow::Result<Option<(Guest, bool)>> {
+    let t = c.transaction()?;
+    let Some(guest) = sign_in_link(&t, token)? else { return Ok(None) };
+    t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [guest.id])?;
+    t.commit()?;
+    if guest.needs_claim() {
+        if let Some(claimed) = claim_link(c, guest.id)? {
+            return Ok(Some((claimed, true)));
+        }
+        // Claimed a moment ago by another request: use the new token.
+        return Ok(get_guest(c, guest.id)?.map(|g| (g, false)));
+    }
+    Ok(Some((guest, false)))
+}
+
 /// What `merge_guests` did (or, for a dry run, would do).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergeSummary {
@@ -2321,5 +2411,74 @@ mod rotate_tests {
         assert_eq!(tokens(&c).1, "feed");
         rotate_token(&mut c, 1, true).unwrap().unwrap();
         assert_ne!(tokens(&c).1, "feed");
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute(
+            "INSERT INTO guests (id, name, email, token, feed_token) VALUES (1, 'Rosa', 'rosa@example.test', 'link', 'feed')",
+            [],
+        )
+        .unwrap();
+        c
+    }
+
+    fn backdate(c: &Connection, mins: i64) {
+        c.execute(
+            &format!(
+                "UPDATE sign_in_links SET created_at = created_at - INTERVAL {mins} MINUTE; \
+                 UPDATE guests SET sign_in_requested_at = sign_in_requested_at - INTERVAL {mins} MINUTE"
+            ),
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_guests_address_gets_a_link() {
+        let mut c = db();
+        assert!(request_sign_in(&mut c, "nobody@example.test").unwrap().is_none());
+        assert!(request_sign_in(&mut c, "  ").unwrap().is_none());
+        let (g, _) = request_sign_in(&mut c, " Rosa@Example.TEST ").unwrap().expect("case and spaces don't matter");
+        assert_eq!(g.id, 1);
+    }
+
+    #[test]
+    fn a_link_works_once() {
+        let mut c = db();
+        let (_, token) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
+        assert_eq!(sign_in_link(&c, &token).unwrap().unwrap().id, 1, "looking doesn't use it up");
+        let (g, claimed) = use_sign_in_link(&mut c, &token).unwrap().unwrap();
+        assert_eq!((g.token.as_str(), claimed), ("link", false), "signs in with their private link");
+        assert!(use_sign_in_link(&mut c, &token).unwrap().is_none());
+        assert!(use_sign_in_link(&mut c, "nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn links_expire_and_are_rate_limited() {
+        let mut c = db();
+        let (_, first) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
+        assert!(request_sign_in(&mut c, "rosa@example.test").unwrap().is_none(), "too soon for another");
+        backdate(&c, 3);
+        let (_, second) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
+        assert!(sign_in_link(&c, &first).unwrap().is_none(), "a new link replaces the old one");
+        backdate(&c, 16);
+        assert!(use_sign_in_link(&mut c, &second).unwrap().is_none(), "expired");
+    }
+
+    #[test]
+    fn signing_in_claims_a_first_link() {
+        let mut c = db();
+        c.execute("UPDATE guests SET added_by = 1 WHERE id = 1", []).unwrap();
+        let (_, token) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
+        let (g, claimed) = use_sign_in_link(&mut c, &token).unwrap().unwrap();
+        assert!(claimed);
+        assert_ne!(g.token, "link", "the link the host saw stops working");
     }
 }

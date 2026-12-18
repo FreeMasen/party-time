@@ -1,0 +1,23 @@
+{#- The page behind an emailed sign-in link. `state` is "confirm" (show the
+    button; `name`) or "invalid" (`valid_minutes`). Opening the link signs
+    nobody in; the button does, so mail scanners can't use it up. -#}
+{% extends "base.html" %}
+
+{% block title %}Sign in · {{ super() }}{% endblock %}
+
+{% block header %}
+<h1>{% if state == "confirm" %}Sign in{% else %}That link doesn't work{% endif %}</h1>
+{% endblock %}
+
+{% block content %}
+{% if state == "confirm" %}
+<p>Sign in as <strong>{{ name }}</strong> on this phone or computer?</p>
+<form method="post">
+    <button type="submit" class="{{ cls.button }}">Sign in</button>
+</form>
+<p class="{{ cls.muted }}">If you didn't ask for this, close this page. Nothing happens.</p>
+{% else %}
+<p>Sign-in links work once, for {{ valid_minutes }} minutes. <a href="/">Ask for a new one</a>, or open your
+    private link.</p>
+{% endif %}
+{% endblock %}

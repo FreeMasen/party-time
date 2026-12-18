@@ -97,6 +97,11 @@ enum Command {
         /// right away. Lets people say they went, or fix a missed answer.
         #[arg(long, env = "PARTY_RSVP_GRACE", default_value = "24h", value_parser = parse_grace)]
         rsvp_grace: SignedDuration,
+        /// How many days a guest's link signs people in after it's issued;
+        /// after that they sign in by email. 0 (the default) keeps links
+        /// working forever. Needs outgoing email; ignored without it.
+        #[arg(long, env = "PARTY_LINK_DAYS", default_value_t = 0)]
+        link_days: u32,
         /// Let guests ask to host parties from their "Your link" page ("on"
         /// or "off"). See `guest requests`.
         #[arg(long, env = "PARTY_HOST_REQUESTS", default_value = "off",
@@ -158,6 +163,10 @@ enum Command {
         /// have to subscribe again. Without this those keep working.
         #[arg(long)]
         feed: bool,
+        /// Don't sign them out anywhere: just a fresh link, say to resend
+        /// one that expired (see PARTY_LINK_DAYS).
+        #[arg(long)]
+        keep_signed_in: bool,
     },
 }
 
@@ -398,7 +407,7 @@ fn main() -> anyhow::Result<()> {
             println!("Start the server with `party-time serve`.");
             Ok(())
         }
-        Command::Serve { listen, admin_listen, timezone, rsvp_grace, host_requests, email } => {
+        Command::Serve { listen, admin_listen, timezone, rsvp_grace, link_days, host_requests, email } => {
             let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
                 Some(name) => TimeZone::get(&name)
@@ -412,6 +421,7 @@ fn main() -> anyhow::Result<()> {
                 &public_url,
                 tz,
                 rsvp_grace,
+                link_days,
                 host_requests,
                 &email,
                 &cli.admin_token_file,
@@ -482,6 +492,7 @@ async fn serve(
     public_url: &str,
     tz: TimeZone,
     rsvp_grace: SignedDuration,
+    link_days: u32,
     host_requests: bool,
     email: &party::email::EmailConfig,
     token_file: &Path,
@@ -519,7 +530,13 @@ async fn serve(
         .await
         .with_context(|| format!("opening database {}", db.display()))?
         .with_mailer(mailer)
-        .with_host_requests(host_requests);
+        .with_host_requests(host_requests)
+        .with_link_days(link_days);
+    match state.link_days {
+        Some(days) => tracing::info!("guests' links work for {days} days, then they sign in by email"),
+        None if link_days > 0 => tracing::warn!("PARTY_LINK_DAYS is set but outgoing email is off, so links stay permanent"),
+        None => tracing::info!("guests' links don't expire"),
+    }
     party::notify::spawn_reminders(state.clone());
     tracing::info!("guests {} ask to host parties", if host_requests { "can" } else { "can't" });
     tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);
@@ -967,9 +984,13 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 path.display()
             );
         }
-        Command::RotateLink { guest, feed } => {
-            let g: GuestLink = client.post_empty(&format!("/guests/{guest}/rotate-link?feed={feed}"))?;
+        Command::RotateLink { guest, feed, keep_signed_in } => {
+            let g: GuestLink =
+                client.post_empty(&format!("/guests/{guest}/rotate-link?feed={feed}&keep_sessions={keep_signed_in}"))?;
             println!("New link for {} (the old one no longer works):", g.name);
+            if !keep_signed_in {
+                println!("They're signed out everywhere until they open it (or sign in by email).");
+            }
             println!("{}", g.link);
             if feed {
                 println!("Their feed and calendar URLs changed too, so they'll need to subscribe again:");

@@ -167,6 +167,23 @@ CREATE TABLE IF NOT EXISTS email_changes (
     created_at TIMESTAMP NOT NULL
 );
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_change_requested_at TIMESTAMP;
+
+-- When the guest's current link was issued (UTC). With PARTY_LINK_DAYS set,
+-- a link stops signing anyone in that many days later. Rows from before
+-- this column get the time of the upgrade, so no link expires early.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_issued_at TIMESTAMP;
+
+-- A signed-in browser: its cookie holds `token`, never the guest's link, so
+-- a link can expire (or be replaced) without signing anyone out. A session
+-- ends when its guest gets a new link, signs out, or after
+-- `SESSION_IDLE` without use. Times are UTC.
+CREATE TABLE IF NOT EXISTS sessions (
+    token        VARCHAR PRIMARY KEY,
+    guest_id     BIGINT NOT NULL,
+    created_at   TIMESTAMP NOT NULL,
+    last_used_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_guest_idx ON sessions (guest_id);
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -190,6 +207,10 @@ fn backfill_feed_columns(c: &mut Connection) -> anyhow::Result<()> {
     }
     t.execute(
         "UPDATE invitations SET invited_at = CAST(? AS TIMESTAMP) WHERE invited_at IS NULL",
+        [utc_civil(crate::clock::now()).to_string()],
+    )?;
+    t.execute(
+        "UPDATE guests SET token_issued_at = CAST(? AS TIMESTAMP) WHERE token_issued_at IS NULL",
         [utc_civil(crate::clock::now()).to_string()],
     )?;
     t.commit()?;
@@ -705,9 +726,10 @@ fn create_guest_in(c: &Connection, name: &str, email: Option<&str>) -> anyhow::R
     }
     let guest = c.query_row(
         &format!(
-            "INSERT INTO guests (name, email, token, feed_token) VALUES (?, ?, ?, ?) RETURNING {GUEST_COLS}"
+            "INSERT INTO guests (name, email, token, feed_token, token_issued_at) \
+             VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING {GUEST_COLS}"
         ),
-        params![name, email, new_token(), new_token()],
+        params![name, email, new_token(), new_token(), utc_civil(crate::clock::now()).to_string()],
         guest_from_row,
     )?;
     Ok(CreateGuest::Created(guest))
@@ -1415,10 +1437,10 @@ pub fn claim_link(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Gu
     Ok(c
         .query_row(
             &format!(
-                "UPDATE guests SET token = ?, claimed_at = CAST(? AS TIMESTAMP) \
+                "UPDATE guests SET token = ?, claimed_at = CAST(? AS TIMESTAMP), token_issued_at = CAST(? AS TIMESTAMP) \
                  WHERE id = ? AND added_by IS NOT NULL AND claimed_at IS NULL RETURNING {GUEST_COLS}"
             ),
-            params![new_token(), utc_civil(crate::clock::now()).to_string(), guest_id],
+            params![new_token(), utc_civil(crate::clock::now()).to_string(), utc_civil(crate::clock::now()).to_string(), guest_id],
             guest_from_row,
         )
         .optional()?)
@@ -1475,13 +1497,22 @@ pub fn self_rotate(c: &mut Connection, guest_id: i64, what: Rotate) -> anyhow::R
             return Ok(Some(SelfRotate::TooSoon(SELF_ROTATE_EVERY - since)));
         }
     }
+    // A new link starts its own expiry clock and signs out every browser
+    // (the caller signs this one back in).
+    let now_utc = utc_civil(now).to_string();
     let guest = t.query_row(
         &format!(
             "UPDATE guests SET {token_col} = ?, {at_col} = CAST(? AS TIMESTAMP) WHERE id = ? RETURNING {GUEST_COLS}"
         ),
-        params![new_token(), utc_civil(now).to_string(), guest_id],
+        params![new_token(), now_utc, guest_id],
         guest_from_row,
     )?;
+    if what == Rotate::Link {
+        t.execute("UPDATE guests SET token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ?", params![now_utc, guest_id])?;
+    }
+    if what == Rotate::Link {
+        t.execute("DELETE FROM sessions WHERE guest_id = ?", [guest_id])?;
+    }
     t.commit()?;
     Ok(Some(SelfRotate::Done(guest)))
 }
@@ -2071,6 +2102,10 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
         t.execute("UPDATE guests SET can_create_events = true WHERE id = ?", [keep])?;
     }
     t.execute("DELETE FROM email_changes WHERE guest_id = ?", [other])?;
+    // Browsers signed in as either stay signed in, as the kept guest.
+    t.execute("UPDATE sessions SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
+    t.execute("UPDATE invite_requests SET requested_by = ? WHERE requested_by = ?", params![keep, other])?;
+    t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [other])?;
     t.execute("DELETE FROM guests WHERE id = ?", [other])?;
     let email_moved = kept.email.is_none() && removed.email.is_some();
     if email_moved {
@@ -2096,19 +2131,113 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
     })))
 }
 
-/// The admin replacing a guest's link, and with `feed` their feed/calendar
-/// address too.
-pub fn rotate_token(c: &mut Connection, guest_id: i64, feed: bool) -> anyhow::Result<Option<Guest>> {
+/// The admin replacing a guest's link (which starts its expiry afresh),
+/// with `feed` their feed/calendar address too, and unless `keep_sessions`
+/// signing out every browser they're signed in on.
+pub fn rotate_token(c: &mut Connection, guest_id: i64, feed: bool, keep_sessions: bool) -> anyhow::Result<Option<Guest>> {
     let feed_token = if feed { Some(new_token()) } else { None };
-    Ok(c
+    let t = c.transaction()?;
+    let guest = t
         .query_row(
             &format!(
-                "UPDATE guests SET token = ?, feed_token = coalesce(?, feed_token) WHERE id = ? RETURNING {GUEST_COLS}"
+                "UPDATE guests SET token = ?, feed_token = coalesce(?, feed_token), \
+                 token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ? RETURNING {GUEST_COLS}"
             ),
-            params![new_token(), feed_token, guest_id],
+            params![new_token(), feed_token, utc_civil(crate::clock::now()).to_string(), guest_id],
             guest_from_row,
         )
-        .optional()?)
+        .optional()?;
+    if guest.is_some() && !keep_sessions {
+        t.execute("DELETE FROM sessions WHERE guest_id = ?", [guest_id])?;
+    }
+    t.commit()?;
+    Ok(guest)
+}
+
+/// How long a signed-in browser stays signed in without being used.
+pub const SESSION_IDLE: jiff::SignedDuration = jiff::SignedDuration::from_hours(180 * 24);
+/// A session's last use is recorded at most this often.
+const SESSION_TOUCH: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+
+/// Signs a browser in: a new session token for its cookie.
+pub fn create_session(c: &Connection, guest_id: i64) -> anyhow::Result<String> {
+    let token = new_token();
+    let now = utc_civil(crate::clock::now()).to_string();
+    c.execute(
+        "INSERT INTO sessions (token, guest_id, created_at, last_used_at) VALUES (?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))",
+        params![token, guest_id, now, now],
+    )?;
+    Ok(token)
+}
+
+/// The guest a browser's session belongs to, if it's still good. Notes the
+/// use (at most daily), which keeps it going.
+pub fn guest_by_session(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
+    let now = crate::clock::now();
+    let idle_cutoff = utc_civil(now.checked_sub(SESSION_IDLE)?).to_string();
+    let row: Option<(i64, bool)> = c
+        .query_row(
+            "SELECT guest_id, last_used_at < CAST(? AS TIMESTAMP) FROM sessions \
+             WHERE token = ? AND last_used_at > CAST(? AS TIMESTAMP)",
+            params![utc_civil(now.checked_sub(SESSION_TOUCH)?).to_string(), token, idle_cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((guest_id, stale)) = row else { return Ok(None) };
+    if stale {
+        c.execute(
+            "UPDATE sessions SET last_used_at = CAST(? AS TIMESTAMP) WHERE token = ?",
+            params![utc_civil(now).to_string(), token],
+        )?;
+    }
+    get_guest(c, guest_id)
+}
+
+/// Signs one browser out.
+pub fn end_session(c: &Connection, token: &str) -> anyhow::Result<()> {
+    c.execute("DELETE FROM sessions WHERE token = ?", [token])?;
+    Ok(())
+}
+
+/// Whether the guest's link still signs people in: always with
+/// `link_days` None, else for that many days after it was issued.
+pub fn link_works(c: &Connection, guest_id: i64, link_days: Option<u32>) -> anyhow::Result<bool> {
+    Ok(link_expires(c, guest_id, link_days)?.is_none_or(|at| crate::clock::now() < at))
+}
+
+/// When the guest's link stops working, if it does.
+pub fn link_expires(c: &Connection, guest_id: i64, link_days: Option<u32>) -> anyhow::Result<Option<Timestamp>> {
+    let Some(days) = link_days else { return Ok(None) };
+    let issued: Option<String> = c
+        .query_row(
+            &format!("SELECT strftime(token_issued_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            [guest_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    // No issue time (a row added outside the app): treat it as just issued.
+    let issued = issued
+        .and_then(|i| i.parse::<DateTime>().ok())
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+        .map(|z| z.timestamp())
+        .unwrap_or_else(crate::clock::now);
+    Ok(Some(issued.checked_add(jiff::SignedDuration::from_hours(i64::from(days) * 24))?))
+}
+
+/// A browser from before sessions existed has the guest's link in its
+/// cookie. While that link still works, swaps it for a session (the new
+/// cookie value); otherwise None. A real session's token is left alone.
+pub fn upgrade_legacy_cookie(c: &mut Connection, value: &str, link_days: Option<u32>) -> anyhow::Result<Option<String>> {
+    let is_session: bool = c.query_row("SELECT count(*) > 0 FROM sessions WHERE token = ?", [value], |r| r.get(0))?;
+    if is_session {
+        return Ok(None);
+    }
+    let Some(guest) = guest_by_token(c, value)? else { return Ok(None) };
+    if guest.needs_claim() || !link_works(c, guest.id, link_days)? {
+        return Ok(None);
+    }
+    Ok(Some(create_session(c, guest.id)?))
 }
 
 // ---- edits, cancellations and their history ---------------------------------
@@ -2780,9 +2909,9 @@ mod rotate_tests {
     #[test]
     fn the_admin_replaces_the_feed_only_when_asked() {
         let mut c = db();
-        rotate_token(&mut c, 1, false).unwrap().unwrap();
+        rotate_token(&mut c, 1, false, false).unwrap().unwrap();
         assert_eq!(tokens(&c).1, "feed");
-        rotate_token(&mut c, 1, true).unwrap().unwrap();
+        rotate_token(&mut c, 1, true, false).unwrap().unwrap();
         assert_ne!(tokens(&c).1, "feed");
     }
 }
@@ -3029,5 +3158,86 @@ mod notification_tests {
         edit_event(&mut c, ev, &edit).unwrap();
         assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
         assert_eq!(recipients(&c, ev, None).unwrap().len(), 1, "Ines turned email off");
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        let CreateGuest::Created(_) = create_guest(&mut c, "Kenji", Some("kenji@example.test")).unwrap() else { panic!() };
+        c
+    }
+
+    fn link(c: &Connection) -> (i64, String) {
+        c.query_row("SELECT id, token FROM guests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    fn age_link(c: &Connection, days: i64) {
+        c.execute(&format!("UPDATE guests SET token_issued_at = token_issued_at - INTERVAL {days} DAY"), []).unwrap();
+    }
+
+    #[test]
+    fn sessions_sign_in_and_out() {
+        let mut c = db();
+        let (id, token) = link(&c);
+        let a = create_session(&c, id).unwrap();
+        let b = create_session(&c, id).unwrap();
+        assert_eq!(guest_by_session(&mut c, &a).unwrap().unwrap().id, id);
+        assert!(guest_by_session(&mut c, &token).unwrap().is_none(), "the link isn't a session");
+        end_session(&c, &a).unwrap();
+        assert!(guest_by_session(&mut c, &a).unwrap().is_none());
+        assert!(guest_by_session(&mut c, &b).unwrap().is_some(), "other browsers stay signed in");
+
+        // A new link signs out everywhere; the admin can choose not to.
+        rotate_token(&mut c, id, false, true).unwrap();
+        assert!(guest_by_session(&mut c, &b).unwrap().is_some());
+        rotate_token(&mut c, id, false, false).unwrap();
+        assert!(guest_by_session(&mut c, &b).unwrap().is_none());
+        let d = create_session(&c, id).unwrap();
+        assert!(matches!(self_rotate(&mut c, id, Rotate::Link).unwrap(), Some(SelfRotate::Done(_))));
+        assert!(guest_by_session(&mut c, &d).unwrap().is_none());
+    }
+
+    #[test]
+    fn idle_sessions_end() {
+        let mut c = db();
+        let (id, _) = link(&c);
+        let s = create_session(&c, id).unwrap();
+        c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 181 DAY", []).unwrap();
+        assert!(guest_by_session(&mut c, &s).unwrap().is_none());
+        let s = create_session(&c, id).unwrap();
+        c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 179 DAY", []).unwrap();
+        assert!(guest_by_session(&mut c, &s).unwrap().is_some(), "used in time");
+        c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 2 DAY WHERE token = ?", [&s]).unwrap();
+        assert!(guest_by_session(&mut c, &s).unwrap().is_some(), "and using it renewed it");
+    }
+
+    #[test]
+    fn links_expire_when_set() {
+        let mut c = db();
+        let (id, _) = link(&c);
+        assert!(link_works(&c, id, Some(7)).unwrap());
+        age_link(&c, 8);
+        assert!(!link_works(&c, id, Some(7)).unwrap());
+        assert!(link_works(&c, id, None).unwrap(), "permanent without the setting");
+        rotate_token(&mut c, id, false, true).unwrap();
+        assert!(link_works(&c, id, Some(7)).unwrap(), "a new link starts afresh");
+    }
+
+    #[test]
+    fn old_cookies_become_sessions_while_the_link_works() {
+        let mut c = db();
+        let (id, token) = link(&c);
+        let session = upgrade_legacy_cookie(&mut c, &token, Some(7)).unwrap().expect("upgraded");
+        assert_eq!(guest_by_session(&mut c, &session).unwrap().unwrap().id, id);
+        assert!(upgrade_legacy_cookie(&mut c, &session, Some(7)).unwrap().is_none(), "already a session");
+        assert!(upgrade_legacy_cookie(&mut c, "nope", Some(7)).unwrap().is_none());
+        age_link(&c, 8);
+        assert!(upgrade_legacy_cookie(&mut c, &token, Some(7)).unwrap().is_none(), "an expired link can't sign in");
+        assert!(upgrade_legacy_cookie(&mut c, &token, None).unwrap().is_some());
     }
 }

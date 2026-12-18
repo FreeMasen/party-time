@@ -55,7 +55,15 @@
 
 <section class="me-link {{ cls.card }}">
     <h2>Your private link</h2>
+    {% if link_expired %}
+    <p><strong>This link has expired.</strong> Links work for {{ link_days }} days. To sign in on another phone or
+        computer, use "Sign in by email" there, or get a new link below.</p>
+    {% elif link_expires %}
+    <p>Open it on each phone or computer you use, until {{ link_expires }}; after that, sign in by email. It
+        signs you in, so don't share it.</p>
+    {% else %}
     <p>Open it on each phone or computer you use. It signs you in, so don't share it.</p>
+    {% endif %}
     <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
     <form method="post" action="/me/rotate">
         <h3>Lost a phone, or think someone else has your link?</h3>

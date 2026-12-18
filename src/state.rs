@@ -37,6 +37,9 @@ pub struct AppState {
     pub mailer: Option<Arc<crate::email::Mailer>>,
     /// Guests may ask to host from their page (`PARTY_HOST_REQUESTS`).
     pub host_requests: bool,
+    /// How long a guest's link signs people in (`PARTY_LINK_DAYS`); None for
+    /// forever. Only with email on, since email is how they sign in after.
+    pub link_days: Option<u32>,
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
     sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
@@ -69,6 +72,7 @@ impl AppState {
             tz,
             rsvp_grace,
             host_requests: false,
+            link_days: None,
             sign_in_ips: Arc::default(),
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
             mailer: None,
@@ -108,6 +112,13 @@ impl AppState {
         }
         times.push(now);
         true
+    }
+
+    /// Makes links expire after `days` (0: never). Call after `with_mailer`:
+    /// without email there'd be no way back in, so links stay permanent.
+    pub fn with_link_days(mut self, days: u32) -> Self {
+        self.link_days = Some(days).filter(|&d| d > 0 && self.mailer.is_some());
+        self
     }
 
     /// Lets guests ask to host parties from their page.

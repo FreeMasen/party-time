@@ -1,16 +1,22 @@
 {#- `/`, `/events` and `/me` for a browser that isn't signed in. Those pages
     exist for everyone, so unlike the 404 this can say plainly what's going
-    on and how to get in. `notice` is "signed-out" or "sent"; `error` is a
+    on and how to get in. `notice` is "signed-out", "sent" or "expired" (they
+    opened a link that's too old); `error` is a
     message for the sign-in form; `email_sign_in` means outgoing email is on,
     so guests can ask for a sign-in link (`valid_minutes`). -#}
 {% extends "base.html" %}
 
-{% block header %}<h1>{% if notice == "signed-out" %}You're signed out{% elif notice == "sent" %}Check your email{% else %}Welcome{% endif %}</h1>{% endblock %}
+{% block header %}<h1>{% if notice == "signed-out" %}You're signed out{% elif notice == "sent" %}Check your email{% elif notice == "expired" %}That link has expired{% else %}Welcome{% endif %}</h1>{% endblock %}
 
 {% block content %}
 {% if notice == "signed-out" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>This browser has forgotten you.</strong> Your other phones and computers are still signed in.</p>
+</div>
+{% elif notice == "expired" %}
+<div class="event-banner event-banner-moved" role="status">
+    <p><strong>Links only work for a while after they're sent, and this one's too old.</strong> Sign in with
+        your email below instead; you'll get a link that works right away.</p>
 </div>
 {% elif notice == "sent" %}
 <div class="event-banner event-banner-restored" role="status">

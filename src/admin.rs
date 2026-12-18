@@ -718,6 +718,10 @@ fn host_change_response(
 struct RotateQuery {
     #[serde(default)]
     feed: bool,
+    /// Leave the browsers they're signed in on alone: for sending a fresh
+    /// link to someone whose link expired.
+    #[serde(default)]
+    keep_sessions: bool,
 }
 
 /// A new link for the guest; with `?feed=true`, new feed/calendar
@@ -728,7 +732,7 @@ async fn rotate_link(
     Query(q): Query<RotateQuery>,
 ) -> Result<Json<GuestLink>, ApiError> {
     let guest = state
-        .db(move |c| data::rotate_token(c, guest_id, q.feed))
+        .db(move |c| data::rotate_token(c, guest_id, q.feed, q.keep_sessions))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no guest with id {guest_id}")))?;
     Ok(Json(guest_link(&state, guest)))

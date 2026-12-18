@@ -53,6 +53,11 @@ pub struct Answers {
     /// Off unless the admin turns it on.
     #[serde(default)]
     pub host_requests: bool,
+    /// How many days a guest's link signs people in (PARTY_LINK_DAYS); 0 for
+    /// forever. Only asked, and only used, with outgoing email on. Installs
+    /// from before this keep permanent links until the admin says otherwise.
+    #[serde(default)]
+    pub link_days: u32,
 }
 
 /// Outgoing email settings. The SMTP password isn't here: it lives in
@@ -350,6 +355,16 @@ impl Form<'_> {
         let host = a.host();
         let (email, smtp_password, test_email) = self.email(&d.email, &host, password_saved)?;
         a.email = email;
+        if a.email.transport != Transport::Off {
+            let days: String = Input::with_theme(self.theme)
+                .with_prompt(
+                    "Days a guest's personal link keeps signing them in (after that they sign in by email; 0 = forever)",
+                )
+                .default(d.link_days.to_string())
+                .validate_with(|s: &String| s.trim().parse::<u32>().map(|_| ()).map_err(|_| "a whole number of days, or 0"))
+                .interact_text()?;
+            a.link_days = days.trim().parse().unwrap_or(0);
+        }
         if Confirm::with_theme(self.theme)
             .with_prompt("Change the install locations, service user or admin port?")
             .default(false)
@@ -683,6 +698,11 @@ fn print_summary(plan: &Plan) {
         ("Time zone", a.timezone.clone().unwrap_or_default()),
         ("RSVPs stay open", format!("{} after a party", a.rsvp_grace)),
         ("Guests can ask to host", if a.host_requests { "yes" } else { "no" }.to_string()),
+        ("Personal links work", match (a.email.transport, a.link_days) {
+            (Transport::Off, _) | (_, 0) => "forever".to_string(),
+            (_, 1) => "1 day, then sign in by email".to_string(),
+            (_, n) => format!("{n} days, then sign in by email"),
+        }),
         ("Binaries", a.prefix.join("bin").display().to_string()),
         ("Templates", a.app_dir.join("public").display().to_string()),
         ("Database", a.db().display().to_string()),
@@ -924,6 +944,8 @@ fn env_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
         ("PARTY_TZ", a.timezone.clone()),
         ("PARTY_RSVP_GRACE", Some(a.rsvp_grace.clone())),
         ("PARTY_HOST_REQUESTS", Some(if a.host_requests { "on" } else { "off" }.to_string())),
+        // What applies: links can't expire without email to sign in by.
+        ("PARTY_LINK_DAYS", Some(if a.email.transport == Transport::Off { 0 } else { a.link_days }.to_string())),
         ("PARTY_LISTEN", Some(a.listen.clone())),
         ("PARTY_ADMIN_LISTEN", Some(format!("127.0.0.1:{}", a.admin_port))),
         ("PARTY_ADMIN_URL", Some(format!("http://127.0.0.1:{}", a.admin_port))),
@@ -995,6 +1017,8 @@ fn fresh_answers() -> Answers {
         service_user: "party".into(),
         email: EmailAnswers::default(),
         host_requests: false,
+        // Only asked once email is on; a new install suggests a week.
+        link_days: 7,
     }
 }
 
@@ -1036,6 +1060,8 @@ fn previous_answers(config_dir: &Path, target: &files::Target) -> (Option<Answer
     if let Some(v) = env.get("PARTY_RSVP_GRACE") {
         a.rsvp_grace = v.clone();
     }
+    // Before PARTY_LINK_DAYS existed, links were permanent: keep them so.
+    a.link_days = env.get("PARTY_LINK_DAYS").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     if let Some(v) = env.get("PARTY_HOST_REQUESTS") {
         a.host_requests = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1");
     }

@@ -63,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .fallback(|| async { ErrorPage::not_found() })
         .method_not_allowed_fallback(|| async { ErrorPage::not_found() })
         .layer(middleware::map_response_with_state(state.clone(), render_error_pages))
+        .layer(middleware::from_fn_with_state(state.clone(), upgrade_legacy_cookie))
         .with_state(state)
 }
 
@@ -72,7 +73,36 @@ async fn current_guest(state: &AppState, jar: &CookieJar) -> Result<Option<data:
     let Some(token) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) else {
         return Ok(None);
     };
-    Ok(state.db(move |c| data::guest_by_token(c, &token)).await?)
+    Ok(state.db(move |c| data::guest_by_session(c, &token)).await?)
+}
+
+/// Browsers signed in before sessions existed hold the guest's link in
+/// their cookie. This swaps it for a session (while that link still works),
+/// so the request carries the session and the browser keeps it.
+async fn upgrade_legacy_cookie(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let Some(value) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) else {
+        return next.run(req).await;
+    };
+    let link_days = state.link_days;
+    match state.db(move |c| data::upgrade_legacy_cookie(c, &value, link_days)).await {
+        Ok(Some(session)) => {
+            if let Ok(v) = HeaderValue::from_str(&format!("{GUEST_COOKIE}={session}")) {
+                req.headers_mut().insert(header::COOKIE, v);
+            }
+            let resp = next.run(req).await;
+            (jar.add(session_cookie(&state, session)), resp).into_response()
+        }
+        Ok(None) => next.run(req).await,
+        Err(e) => {
+            tracing::error!("checking for an old sign-in cookie: {e:#}");
+            next.run(req).await
+        }
+    }
 }
 
 /// Not found, plus forget any stale guest cookie.
@@ -142,9 +172,14 @@ async fn accept_invite(
             return Ok(unknown_guest(jar));
         };
         tracing::info!("guest {} claimed their link", claimed.id);
-        return Ok(signed_in(&state, jar, &claimed.token, "/me?welcome=1"));
+        return signed_in(&state, jar, claimed.id, "/me?welcome=1").await;
     }
-    Ok(signed_in(&state, jar, &guest.token, "/events"))
+    let (guest_id, link_days) = (guest.id, state.link_days);
+    if !state.db(move |c| data::link_works(c, guest_id, link_days)).await? {
+        // A real link, just old: say so, and offer email sign-in.
+        return signed_out(&state, jar, Some("expired"), None);
+    }
+    signed_in(&state, jar, guest.id, "/events").await
 }
 
 /// The client's address: the peer, or behind a reverse proxy on this machine
@@ -235,7 +270,7 @@ async fn sign_in(State(state): State<AppState>, jar: CookieJar, Path(token): Pat
     match state.db(move |c| data::use_sign_in_link(c, &token)).await? {
         Some((guest, claimed)) => {
             tracing::info!("guest {} signed in by email", guest.id);
-            Ok(signed_in(&state, jar, &guest.token, if claimed { "/me?welcome=1" } else { "/events" }))
+            signed_in(&state, jar, guest.id, if claimed { "/me?welcome=1" } else { "/events" }).await
         }
         None => {
             let ctx = minijinja::context! { state => "invalid", valid_minutes => data::SIGN_IN_VALID.as_mins() };
@@ -244,18 +279,26 @@ async fn sign_in(State(state): State<AppState>, jar: CookieJar, Path(token): Pat
     }
 }
 
-/// Stores the guest's token in the cookie and redirects to `to`.
-fn signed_in(state: &AppState, jar: CookieJar, token: &str, to: &str) -> Response {
-    let cookie = Cookie::build((GUEST_COOKIE, token.to_string()))
+/// The sign-in cookie for a session. "Permanent" as far as the browser
+/// goes (they cap it around 400 days); the server ends a session that's
+/// idle for `data::SESSION_IDLE`, or when the guest gets a new link.
+fn session_cookie(state: &AppState, session: String) -> Cookie<'static> {
+    Cookie::build((GUEST_COOKIE, session))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(state.secure_cookies())
         .permanent()
-        .build();
-    // Redirecting drops the token from the address bar; no-referrer keeps it
+        .build()
+}
+
+/// Signs this browser in as the guest (a new session) and redirects to `to`.
+async fn signed_in(state: &AppState, jar: CookieJar, guest_id: i64, to: &str) -> Result<Response, WebError> {
+    let session = state.db(move |c| data::create_session(c, guest_id)).await?;
+    // Redirecting drops the link from the address bar; no-referrer keeps it
     // out of Referer headers sent to the CSS CDN.
-    (jar.add(cookie), [(header::REFERRER_POLICY, "no-referrer")], Redirect::to(to)).into_response()
+    Ok((jar.add(session_cookie(state, session)), [(header::REFERRER_POLICY, "no-referrer")], Redirect::to(to))
+        .into_response())
 }
 
 // ---- the guest's own link and name -------------------------------------------
@@ -306,9 +349,18 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     // who can't host yet. `asked` is the day they asked, if they're waiting.
     let guest_id = guest.id;
     let ask_enabled = state.host_requests;
-    let (asked, notifications) = state
-        .db(move |c| Ok((data::host_request(c, guest_id)?, data::email_notifications(c, guest_id)?)))
+    let link_days = state.link_days;
+    let (asked, notifications, link_expires) = state
+        .db(move |c| {
+            Ok((
+                data::host_request(c, guest_id)?,
+                data::email_notifications(c, guest_id)?,
+                data::link_expires(c, guest_id, link_days)?,
+            ))
+        })
         .await?;
+    let link_expired = link_expires.is_some_and(|at| at <= crate::clock::now());
+    let link_expires = link_expires.map(|at| at.to_zoned_datetime(state.tz.clone()).strftime("%B %-d").to_string());
     let tz = state.tz.clone();
     let asked = asked
         .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
@@ -328,6 +380,9 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             email_confirms => state.mailer.is_some(),
             ask_to_host => ask_enabled && !guest.can_create_events,
             notifications => notifications,
+            link_days => link_days,
+            link_expires => link_expires,
+            link_expired => link_expired,
             asked_to_host => asked,
         },
     )?;
@@ -361,7 +416,7 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
         Some(data::SelfRotate::Done(new)) => match what {
             data::Rotate::Link => {
                 tracing::info!("guest {guest_id} made themselves a new link");
-                Ok(signed_in(&state, jar, &new.token, "/me?rotated=1"))
+                signed_in(&state, jar, new.id, "/me?rotated=1").await
             }
             data::Rotate::Feed => {
                 tracing::info!("guest {guest_id} made themselves new feed and calendar addresses");
@@ -403,8 +458,11 @@ async fn me_notifications(
 
 /// Forgets the guest in this browser only. Other devices stay signed in;
 /// a new link (`/me/rotate`) is how to sign out everywhere.
-async fn me_signout(jar: CookieJar) -> Response {
-    (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), Redirect::to("/?signed-out=1")).into_response()
+async fn me_signout(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    if let Some(session) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) {
+        state.db(move |c| data::end_session(c, &session)).await?;
+    }
+    Ok((jar.remove(Cookie::build(GUEST_COOKIE).path("/")), Redirect::to("/?signed-out=1")).into_response())
 }
 
 /// A guest asking the admin to let them plan parties. Only when the admin

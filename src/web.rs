@@ -48,6 +48,9 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/comments", post(add_comment))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
         .route("/events/{id}/invite", post(host_invite))
+        .route("/events/{id}/ask-invite", post(ask_invite))
+        .route("/events/{id}/requests/{request}/invite", post(invite_requested))
+        .route("/events/{id}/requests/{request}/decline", post(decline_requested))
         .route("/feed/{token}", get(feed))
         .route("/calendar/{file}", get(calendar))
         // Only stylesheets are served from disk, so nothing else in
@@ -575,6 +578,10 @@ struct InviteView {
     location: String,
     response: Option<String>,
     counts: data::RsvpCounts,
+    /// How many people each guest may bring, and who this guest is bringing.
+    plus_one_limit: i64,
+    plus_ones: i64,
+    plus_one_names: String,
     over: bool,
     #[serde(skip)]
     over_at: DateTime,
@@ -708,9 +715,12 @@ impl InviteView {
             time: describe_time(e.starts_at, e.ends_at, now),
             id: e.id,
             title: e.title,
+            plus_one_limit: e.plus_one_limit,
             location: e.location,
             response: invite.response,
             counts: invite.counts,
+            plus_ones: invite.plus_ones,
+            plus_one_names: invite.plus_one_names,
         }
     }
 }
@@ -904,10 +914,11 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             let invites = data::feed_invitations(c, guest.id, FEED_ENTRIES)?;
             let comments = data::feed_comments(c, guest.id, FEED_ENTRIES)?;
             let changes = data::feed_changes(c, guest.id, FEED_ENTRIES)?;
-            Ok(Some((guest, invites, comments, changes)))
+            let requests = data::feed_invite_requests(c, guest.id, FEED_ENTRIES as usize)?;
+            Ok(Some((guest, invites, comments, changes, requests)))
         })
         .await?;
-    let Some((guest, invites, comments, changes)) = found else {
+    let Some((guest, invites, comments, changes, requests)) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
 
@@ -965,6 +976,22 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             link: format!("{base}/events/{}", event.id),
             author: event.hosts.join(", "),
             summary: Some(summary),
+            content: None,
+        });
+    }
+    for (r, title) in requests {
+        let email = r.email.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+        entries.push(FeedEntry {
+            id: format!("{tag}:invite-request:{}", r.id),
+            title: format!("{} asked you to invite {} to {title}", r.requested_by_name, r.name),
+            updated: r.created_at.to_string(),
+            sort_key: r.created_at,
+            link: format!("{base}/events/{}#requests", r.event_id),
+            author: r.requested_by_name.clone(),
+            summary: Some(format!(
+                "{} would like {}{email} invited. Invite or decline them on the party's page.",
+                r.requested_by_name, r.name
+            )),
             content: None,
         });
     }
@@ -1064,6 +1091,8 @@ async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Re
             sequence: i.changes,
             last_modified: i.last_change.or(i.invited_at).unwrap_or_else(crate::clock::now),
             url: format!("{base}/events/{}", i.event.id),
+            plus_ones: i.plus_ones,
+            plus_one_names: &i.plus_one_names,
         })
         .collect();
     let ics = crate::ical::Calendar {
@@ -1160,13 +1189,20 @@ async fn event_page(
             // Only hosts see who else is invited and how they answered.
             let guest_list = if invite.is_host { data::rsvps_for_event(c, event_id)? } else { Vec::new() };
             let changes = data::banner_changes(c, &[event_id])?;
-            Ok(Some((invite, comments, guest_list, changes)))
+            // Hosts answer requests; guests see the ones they made.
+            let requests = if invite.is_host {
+                data::pending_invite_requests(c, event_id)?
+            } else {
+                data::my_invite_requests(c, event_id, guest_id)?
+            };
+            Ok(Some((invite, comments, guest_list, changes, requests)))
         })
         .await?;
-    let Some((invite, comments, guest_list, changes)) = found else {
+    let Some((invite, comments, guest_list, changes, requests)) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let now = state.now();
+    let limit = invite.event.plus_one_limit;
     let description_html = render_markdown(&invite.event.description);
     let comments: Vec<CommentView> = comments
         .into_iter()
@@ -1180,9 +1216,200 @@ async fn event_page(
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
-            guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz)),
+            guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
+            requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
+            max_name => MAX_NAME_CHARS,
         },
     )
+}
+
+/// A request to invite someone, as the event page shows it.
+#[derive(Serialize)]
+struct RequestView {
+    id: i64,
+    by: String,
+    name: String,
+    email: String,
+    /// "Jul 2".
+    asked: String,
+    /// "", "invited" or "declined".
+    outcome: String,
+}
+
+impl RequestView {
+    fn new(r: &data::InviteRequest, tz: &TimeZone) -> Self {
+        Self {
+            id: r.id,
+            by: r.requested_by_name.clone(),
+            name: r.name.clone(),
+            email: r.email.clone().unwrap_or_default(),
+            asked: r.created_at.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string(),
+            outcome: r.outcome.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AskInviteForm {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    email: String,
+}
+
+/// A guest asking the hosts to invite someone: their own invitation, not a
+/// plus-one. The hosts hear about it by email (when it's on) and in their
+/// feed, and answer on the event page.
+async fn ask_invite(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Form(form): Form<AskInviteForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let back = format!("/events/{event_id}#ask");
+    let name = form.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Ok(ErrorPage::bad_request(format!("Give their name (up to {MAX_NAME_CHARS} characters)."), back).into_response());
+    }
+    let email = Some(form.email.trim().to_string()).filter(|e| !e.is_empty());
+    if email.as_deref().is_some_and(|e| !e.contains('@') || e.chars().count() > 254 || e.contains(char::is_whitespace)) {
+        return Ok(ErrorPage::bad_request("That email address doesn't look right. It's optional, so you can leave it out.", back).into_response());
+    }
+    let guest_id = guest.id;
+    let now = state.now().datetime();
+    let (req_name, req_email) = (name.clone(), email.clone());
+    let outcome = state
+        .db(move |c| {
+            let outcome = data::request_invite(c, event_id, guest_id, &req_name, req_email.as_deref(), now)?;
+            let title = data::get_event(c, event_id)?.map(|e| e.title).unwrap_or_default();
+            Ok((outcome, title))
+        })
+        .await?;
+    let (hosts, title) = match outcome {
+        (data::RequestInvite::Requested(_, hosts), title) => (hosts, title),
+        (data::RequestInvite::NotInvited, _) => return Ok(ErrorPage::not_found().into_response()),
+        (data::RequestInvite::Closed, _) => {
+            return Ok(ErrorPage::bad_request("This party is over or cancelled, so there's nobody to invite.", back).into_response());
+        }
+        (data::RequestInvite::TooMany, _) => {
+            let msg = format!(
+                "You have {} requests waiting on the host already. Once they answer, you can ask for more.",
+                data::MAX_PENDING_INVITE_REQUESTS
+            );
+            return Ok(ErrorPage::bad_request(msg, back).into_response());
+        }
+        (data::RequestInvite::AlreadyInvited(who), _) => {
+            return Ok(ErrorPage::bad_request(format!("{who} is already invited, with that email address."), back).into_response());
+        }
+    };
+    tracing::info!("guest {guest_id} asked the hosts of event {event_id} to invite someone");
+    if let Some(mailer) = state.mailer.clone() {
+        let site = state.site_name();
+        let email_note = email.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+        for host in hosts.iter().filter(|h| h.id != guest_id) {
+            let Some(to) = host.email.clone() else { continue };
+            let subject = format!("{} asked you to invite {name} to {title}", guest.name);
+            let body = format!(
+                "Hi {host},\n\n{who} would like you to invite {name}{email_note} to {title}.\n\n\
+                 Invite them or decline on the party's page:\n{url}/events/{event_id}#requests\n\n\
+                 -- {site}\n",
+                host = host.name,
+                who = guest.name,
+                url = state.public_url,
+            );
+            let mailer = mailer.clone();
+            tokio::spawn(async move {
+                if let Err(e) = mailer.send(&to, &subject, body).await {
+                    tracing::error!("couldn't tell a host about an invite request on event {event_id}: {e:#}");
+                }
+            });
+        }
+    }
+    Ok(back_to_event_page(event_id, "#ask"))
+}
+
+#[derive(Deserialize)]
+struct InviteRequestedForm {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    email: String,
+}
+
+/// A host saying yes to a request: invites the person the usual way (a new
+/// guest gets a link the host sends them), then marks the request done.
+async fn invite_requested(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, request_id)): Path<(i64, i64)>,
+    Form(form): Form<InviteRequestedForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    let Some(invite) = invite.filter(|i| i.is_host) else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let title = invite.event.title.clone();
+    let line = format!("{} <{}>", form.name.trim(), form.email.trim());
+    let rows = match parse_invite_lines(&line) {
+        Ok(rows) if rows.len() == 1 => rows,
+        _ => {
+            let msg = "To invite someone, the site needs their email address. Add it below and press Invite.";
+            return invite_result(&state, event_id, &title, &line, Some(msg.into()), Vec::new());
+        }
+    };
+    let now = state.now().datetime();
+    let outcome = state
+        .db(move |c| {
+            let outcome = data::host_invite(c, event_id, guest_id, &rows, now)?;
+            if let data::HostInviteOutcome::Done(_) = &outcome {
+                data::resolve_invite_request(c, event_id, request_id, "invited")?;
+            }
+            Ok(outcome)
+        })
+        .await?;
+    match outcome {
+        data::HostInviteOutcome::Done(done) => {
+            tracing::info!("guest {guest_id} invited someone a guest asked for, to event {event_id}");
+            invite_result(&state, event_id, &title, "", None, done)
+        }
+        data::HostInviteOutcome::NotHost => Ok(ErrorPage::not_found().into_response()),
+        data::HostInviteOutcome::Closed => {
+            let msg = "This party is over or cancelled, so there's nothing to invite people to.";
+            invite_result(&state, event_id, &title, &line, Some(msg.into()), Vec::new())
+        }
+        data::HostInviteOutcome::Rejected(msg) => invite_result(&state, event_id, &title, &line, Some(msg), Vec::new()),
+    }
+}
+
+/// A host saying no to a request.
+async fn decline_requested(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, request_id)): Path<(i64, i64)>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let done = state
+        .db(move |c| {
+            Ok(match data::guest_invitation(c, guest_id, event_id)? {
+                Some(i) if i.is_host => Some(data::resolve_invite_request(c, event_id, request_id, "declined")?.is_some()),
+                _ => None,
+            })
+        })
+        .await?;
+    match done {
+        None => Ok(ErrorPage::not_found().into_response()),
+        Some(_) => Ok(back_to_event_page(event_id, "#requests")),
+    }
 }
 
 /// The host's view of who's invited, grouped by answer.
@@ -1190,6 +1417,9 @@ async fn event_page(
 struct GuestListView {
     rows: Vec<GuestListRow>,
     no_reply: usize,
+    /// Going: invitees who said yes, plus who they're bringing.
+    going: i64,
+    plus_ones: i64,
 }
 
 #[derive(Serialize)]
@@ -1200,10 +1430,15 @@ struct GuestListRow {
     is_host: bool,
     is_you: bool,
     responded: String,
+    plus_ones: i64,
+    plus_one_names: String,
+    /// Bringing more than the event now allows (its limit was lowered).
+    over_limit: bool,
 }
 
 impl GuestListView {
-    fn new(rows: &[data::Rsvp], viewer_id: i64, tz: &jiff::tz::TimeZone) -> Self {
+    fn new(rows: &[data::Rsvp], viewer_id: i64, tz: &jiff::tz::TimeZone, plus_one_limit: i64) -> Self {
+        let yes = |r: &&data::Rsvp| r.response.as_deref() == Some("yes");
         let order = |r: &data::Rsvp| match r.response.as_deref() {
             Some("yes") => 0,
             Some("maybe") => 1,
@@ -1214,6 +1449,8 @@ impl GuestListView {
         sorted.sort_by_key(|r| (order(r), !r.is_host, r.guest.name.to_lowercase()));
         GuestListView {
             no_reply: rows.iter().filter(|r| r.response.is_none()).count(),
+            going: rows.iter().filter(yes).count() as i64,
+            plus_ones: rows.iter().filter(yes).map(|r| r.plus_ones).sum(),
             rows: sorted
                 .into_iter()
                 .map(|r| GuestListRow {
@@ -1226,6 +1463,9 @@ impl GuestListView {
                         .filter(|_| r.response.is_some())
                         .map(|t| t.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string())
                         .unwrap_or_default(),
+                    plus_ones: r.plus_ones,
+                    plus_one_names: r.plus_one_names.clone(),
+                    over_limit: r.plus_ones > plus_one_limit,
                 })
                 .collect(),
         }
@@ -1266,6 +1506,11 @@ async fn guest_list_csv(
 #[derive(Deserialize)]
 struct RsvpForm {
     response: String,
+    /// How many people they're bringing (with "yes"); empty for none.
+    #[serde(default)]
+    plus_ones: String,
+    #[serde(default)]
+    plus_one_names: String,
     /// Which page the form was on: "event" for the event's own page,
     /// anything else for the list.
     #[serde(default)]
@@ -1280,6 +1525,7 @@ fn back_to_list(event_id: i64) -> Response {
 // ---- hosts inviting people by email ---------------------------------------
 
 const MAX_INVITES_AT_ONCE: usize = 50;
+const MAX_PLUS_ONE_NAMES_CHARS: usize = 300;
 const MAX_NAME_CHARS: usize = 100;
 
 #[derive(Deserialize)]
@@ -1449,6 +1695,9 @@ struct NewEventForm {
     location: String,
     #[serde(default)]
     description: String,
+    /// How many people each guest can bring; empty for the default.
+    #[serde(default)]
+    plus_ones: String,
 }
 
 async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
@@ -1481,6 +1730,8 @@ fn render_new_event(
             max_title => MAX_TITLE_CHARS,
             max_location => MAX_LOCATION_CHARS,
             max_description => MAX_DESCRIPTION_CHARS,
+            default_plus_ones => data::DEFAULT_PLUS_ONES,
+            max_plus_ones => data::MAX_PLUS_ONES,
         },
     )?;
     if failed {
@@ -1516,6 +1767,7 @@ async fn create_event(
                     ends_at: parsed.ends_at,
                     location: &parsed.location,
                     description: &parsed.description,
+                    plus_one_limit: parsed.plus_one_limit,
                     host_ids: &[guest_id],
                     created_by: Some(guest_id),
                 },
@@ -1540,6 +1792,7 @@ struct ValidEvent {
     ends_at: Option<DateTime>,
     location: String,
     description: String,
+    plus_one_limit: i64,
 }
 
 /// Checks the form, with messages written for the guest filling it in.
@@ -1576,7 +1829,15 @@ fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, 
     if description.chars().count() > MAX_DESCRIPTION_CHARS {
         return Err(format!("Keep the description under {MAX_DESCRIPTION_CHARS} characters."));
     }
-    Ok(ValidEvent { title, starts_at, ends_at, location, description })
+    let plus_one_limit = match form.plus_ones.trim() {
+        "" => data::DEFAULT_PLUS_ONES,
+        n => n
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (0..=data::MAX_PLUS_ONES).contains(n))
+            .ok_or_else(|| format!("Say how many people each guest can bring, from 0 to {}.", data::MAX_PLUS_ONES))?,
+    };
+    Ok(ValidEvent { title, starts_at, ends_at, location, description, plus_one_limit })
 }
 
 /// "a day", "36 hours", "90 minutes": a grace period in words.
@@ -1612,12 +1873,24 @@ async fn rsvp(
         let page = ErrorPage::bad_request("Pick yes, no or maybe.", format!("/events/{event_id}"));
         return Ok(page.into_response());
     }
+    let back = if form.from == "event" { format!("/events/{event_id}") } else { format!("/events#event-{event_id}") };
+    let plus_ones = match form.plus_ones.trim() {
+        "" => 0,
+        n => match n.parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => return Ok(ErrorPage::bad_request("Say how many people you're bringing, as a number.", back).into_response()),
+        },
+    };
+    let names: String = form.plus_one_names.trim().chars().take(MAX_PLUS_ONE_NAMES_CHARS).collect();
     let guest_id = guest.id;
     let now = state.now().datetime();
     let response = form.response.clone();
     let grace = state.rsvp_grace;
     let outcome = state
-        .db(move |c| data::set_rsvp(c, event_id, guest_id, &response, now, grace))
+        .db(move |c| {
+            let answer = data::RsvpAnswer { response: &response, plus_ones, plus_one_names: &names };
+            data::set_rsvp(c, event_id, guest_id, &answer, now, grace)
+        })
         .await?;
     Ok(match outcome {
         data::RsvpOutcome::Saved if form.from == "event" => back_to_event_page(event_id, ""),
@@ -1625,6 +1898,13 @@ async fn rsvp(
         data::RsvpOutcome::NotInvited => ErrorPage::not_found().into_response(),
         data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id, state.rsvp_grace).into_response(),
         data::RsvpOutcome::Cancelled => ErrorPage::event_cancelled(event_id).into_response(),
+        data::RsvpOutcome::TooManyPlusOnes(limit) => {
+            let message = match limit {
+                0 => "This party is just for the people invited, so you can't bring anyone. You can ask the host to invite someone on the party's page.".to_string(),
+                n => format!("You can bring up to {} to this party. For anyone else, ask the host to invite them on the party's page.", data::people(n)),
+            };
+            ErrorPage::bad_request(message, back).into_response()
+        }
     })
 }
 

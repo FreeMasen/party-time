@@ -186,6 +186,10 @@ enum EventCommand {
         /// host from `init`. Hosts are RSVP'd yes automatically.
         #[arg(long = "host")]
         hosts: Vec<i64>,
+        /// How many people each guest may bring (0: nobody).
+        #[arg(long, default_value_t = data::DEFAULT_PLUS_ONES,
+              value_parser = clap::value_parser!(i64).range(0..=data::MAX_PLUS_ONES))]
+        plus_ones: i64,
     },
     /// List all events.
     List,
@@ -211,6 +215,10 @@ enum EventCommand {
         description: Option<String>,
         #[arg(long)]
         description_file: Option<PathBuf>,
+        /// How many people each guest may bring (0: nobody). Guests already
+        /// bringing more keep their RSVP; hosts see them as over.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..=data::MAX_PLUS_ONES))]
+        plus_ones: Option<i64>,
         /// A message for guests, shown in the banner: "Rain! Moved a week".
         #[arg(long, default_value = "")]
         note: String,
@@ -583,10 +591,18 @@ fn print_css(info: &CssInfo) {
     }
 }
 
+fn describe_plus_ones(limit: i64) -> String {
+    match limit {
+        0 => "Guests can't bring anyone.".into(),
+        1 => "Guests can bring one person.".into(),
+        n => format!("Guests can bring up to {n} people."),
+    }
+}
+
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
         Command::Serve { .. } | Command::Init { .. } => unreachable!("handled in main"),
-        Command::Event(EventCommand::Add { title, when, ends, location, description, description_file, hosts }) => {
+        Command::Event(EventCommand::Add { title, when, ends, location, description, description_file, hosts, plus_ones }) => {
             let description = match description_file {
                 Some(path) => std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?,
@@ -594,9 +610,18 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             };
             let event: Event = client.post(
                 "/events",
-                &NewEvent { title, starts_at: when, ends_at: ends, location, description, host_ids: hosts },
+                &NewEvent {
+                    title,
+                    starts_at: when,
+                    ends_at: ends,
+                    location,
+                    description,
+                    plus_one_limit: Some(plus_ones),
+                    host_ids: hosts,
+                },
             )?;
             println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
+            println!("{}", describe_plus_ones(event.plus_one_limit));
             println!("Hosted by {}", event.hosts.join(", "));
         }
         Command::Event(EventCommand::Edit {
@@ -608,6 +633,7 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             location,
             description,
             description_file,
+            plus_ones,
             note,
         }) => {
             let description = match description_file {
@@ -623,10 +649,15 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 clear_ends: no_ends,
                 location,
                 description,
+                plus_one_limit: plus_ones,
                 note,
             };
             let r: EventChangeResult = client.post(&format!("/events/{id}/edit"), &edit)?;
+            if plus_ones.is_some() {
+                println!("{}", describe_plus_ones(r.event.plus_one_limit));
+            }
             match &r.change {
+                None if plus_ones.is_some() => {}
                 None => println!("Nothing changed: event {id} already looks like that."),
                 Some(change) => {
                     println!("Updated event {id}: {} ({})", r.event.title, describe_span(&r.event));

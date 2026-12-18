@@ -8,7 +8,7 @@
 {% macro rsvp(invite, from="list") %}
 {% if not invite.cancelled %}
 <p class="event-counts">
-    <strong>{{ invite.counts.yes }}</strong> going ·
+    <strong>{{ invite.counts.yes }}</strong> going{% if invite.counts.plus_ones %} + {{ invite.counts.plus_ones }} {{ "guest" if invite.counts.plus_ones == 1 else "guests" }}{% endif %} ·
     <strong>{{ invite.counts.maybe }}</strong> maybe ·
     <strong>{{ invite.counts.no }}</strong> can't make it
 </p>
@@ -22,7 +22,7 @@
 </p>
 {% elif not invite.rsvp_open %}
 <p class="event-response">
-    {% if invite.response == "yes" %}You went.
+    {% if invite.response == "yes" %}You went{% if invite.plus_ones %}, bringing {{ invite.plus_ones }}{% endif %}.
     {% elif invite.response == "maybe" %}You said maybe.
     {% elif invite.response == "no" %}You couldn't make it.
     {% else %}You didn't RSVP.{% endif %}
@@ -41,6 +41,22 @@
         </label>
         {% endfor %}
     </fieldset>
+    {% if invite.plus_one_limit > 0 or invite.plus_ones > 0 %}
+    <fieldset class="rsvp-plus-ones">
+        <legend>Bringing anyone?
+            <small class="{{ cls.muted }}">(if you're going; up to {{ invite.plus_one_limit }})</small></legend>
+        <label>
+            <span>How many</span>
+            <input type="number" name="plus_ones" min="0" max="{{ invite.plus_one_limit }}" inputmode="numeric"
+                value="{{ invite.plus_ones }}" />
+        </label>
+        <label>
+            <span>Who <small class="{{ cls.muted }}">(optional)</small></span>
+            <input type="text" name="plus_one_names" maxlength="300" value="{{ invite.plus_one_names }}"
+                placeholder="Names, so the host knows" />
+        </label>
+    </fieldset>
+    {% endif %}
     <button type="submit" class="{{ cls.button }}">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
 </form>
 {% endif %}

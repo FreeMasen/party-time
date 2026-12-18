@@ -37,6 +37,13 @@
             placeholder="An address, or &quot;TBD&quot;" required />
     </label>
     <label>
+        <span>Guests can each bring</span>
+        <input type="number" name="plus_ones" min="0" max="{{ max_plus_ones }}" inputmode="numeric" required
+            value="{{ form.plus_ones or default_plus_ones }}" />
+        <small class="{{ cls.muted }}">How many extra people each guest can bring along. 0 means invited guests
+            only; they can still ask you to invite someone.</small>
+    </label>
+    <label>
         <span>Details <small class="{{ cls.muted }}">(Markdown works: **bold**, lists, links)</small></span>
         <textarea name="description" class="{{ cls.textarea }}" rows="6" maxlength="{{ max_description }}"
             placeholder="What to bring, parking, dress code…">{{ form.description }}</textarea>

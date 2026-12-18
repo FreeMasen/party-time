@@ -22,6 +22,9 @@ pub struct CalendarEntry<'a> {
     pub last_modified: Timestamp,
     /// The event's page, without any token.
     pub url: String,
+    /// Who the guest said they're bringing.
+    pub plus_ones: i64,
+    pub plus_one_names: &'a str,
 }
 
 pub struct Calendar<'a> {
@@ -96,6 +99,10 @@ impl Calendar<'_> {
             }
             .to_string(),
         );
+        if e.plus_ones > 0 && e.response == Some("yes") {
+            let who = if e.plus_one_names.trim().is_empty() { String::new() } else { format!(": {}", e.plus_one_names.trim()) };
+            lines.push(format!("You're bringing {}{who}.", crate::data::people(e.plus_ones)));
+        }
         if !e.event.description.trim().is_empty() {
             lines.push(String::new());
             lines.push(e.event.description.trim().to_string());
@@ -175,6 +182,7 @@ mod tests {
             description: "Burgers, veggie dogs.\nRain plan: TBD \\ maybe".into(),
             hosts: vec!["Ines".into()],
             cancelled,
+            plus_one_limit: 1,
         }
     }
 
@@ -193,6 +201,8 @@ mod tests {
                 sequence: 2,
                 last_modified: "2027-05-30T09:00:00Z".parse().unwrap(),
                 url: "https://party.example.com/events/7".into(),
+                plus_ones: 0,
+                plus_one_names: "",
             }],
         }
         .render()

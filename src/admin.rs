@@ -30,6 +30,10 @@ pub struct NewEvent {
     pub location: String,
     #[serde(default)]
     pub description: String,
+    /// How many people each guest may bring; `data::DEFAULT_PLUS_ONES` when
+    /// left out.
+    #[serde(default)]
+    pub plus_one_limit: Option<i64>,
     /// Guest IDs of the hosts; just the default host when empty.
     #[serde(default)]
     pub host_ids: Vec<i64>,
@@ -322,6 +326,7 @@ async fn create_event(
                     ends_at: new.ends_at,
                     location: new.location.trim(),
                     description: new.description.trim(),
+                    plus_one_limit: new.plus_one_limit.unwrap_or(data::DEFAULT_PLUS_ONES),
                     host_ids: &new.host_ids,
                     created_by: None,
                 },

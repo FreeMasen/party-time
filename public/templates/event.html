@@ -35,6 +35,8 @@
     {% endif %}
     <p class="{{ cls.muted }}">
         {{ guest_list.rows | length }} invited{% if guest_list.no_reply %}, {{ guest_list.no_reply }} still to reply{% endif %}.
+        <strong>{{ guest_list.going + guest_list.plus_ones }} people coming</strong>{% if guest_list.plus_ones %}
+        ({{ guest_list.going }} invited + {{ guest_list.plus_ones }} they're bringing){% endif %}.
         Only hosts see this.
     </p>
     <div class="guest-list-table">
@@ -47,7 +49,9 @@
                 <tr class="rsvp-{{ row.response or 'none' }}">
                     <td>{{ row.name }}{% if row.is_you %} (you){% endif %}{% if row.is_host %} <small class="{{ cls.muted }}">host</small>{% endif %}</td>
                     <td>
-                        {%- if row.response == "yes" %}Going
+                        {%- if row.response == "yes" %}Going{% if row.plus_ones %} <strong>+{{ row.plus_ones }}</strong>{% endif %}
+                        {%- if row.plus_one_names %}<br /><small>{{ row.plus_one_names }}</small>{% endif %}
+                        {%- if row.over_limit %}<br /><small class="rsvp-over-limit">More than the {{ invite.plus_one_limit }} you now allow</small>{% endif %}
                         {%- elif row.response == "maybe" %}Maybe
                         {%- elif row.response == "no" %}Can't make it
                         {%- else %}<span class="{{ cls.muted }}">No reply</span>{% endif -%}
@@ -59,6 +63,32 @@
         </table>
     </div>
     <p><a class="{{ cls.button }}" href="/events/{{ invite.id }}/guests.csv" download>Download guest list (CSV)</a></p>
+    {% if requests %}
+    <section id="requests" class="invite-requests">
+        <h3>Asked to invite</h3>
+        <p class="{{ cls.muted }}">Guests asked you to invite these people. Inviting someone gives them their own
+            link, which you'll be shown to send them.</p>
+        {% for r in requests %}
+        <div class="invite-request {{ cls.card }}">
+            <p><strong>{{ r.name }}</strong>{% if r.email %} <span class="{{ cls.muted }}">{{ r.email }}</span>{% endif %}
+                <br /><small class="{{ cls.muted }}">Asked by {{ r.by }}, {{ r.asked }}</small></p>
+            {% if not invite.over and not invite.cancelled %}
+            <form method="post" action="/events/{{ invite.id }}/requests/{{ r.id }}/invite">
+                <input type="hidden" name="name" value="{{ r.name }}" />
+                <label>
+                    <span>Their email</span>
+                    <input type="email" name="email" value="{{ r.email }}" required maxlength="254" />
+                </label>
+                <button type="submit" class="{{ cls.button }}">Invite {{ r.name }}</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/events/{{ invite.id }}/requests/{{ r.id }}/decline">
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">Decline</button>
+            </form>
+        </div>
+        {% endfor %}
+    </section>
+    {% endif %}
     {% if not invite.over and not invite.cancelled %}
     <form id="invite" method="post" action="/events/{{ invite.id }}/invite" class="invite-form">
         <h3>Invite people</h3>
@@ -69,6 +99,37 @@
                 placeholder="Sam Rivera <sam@example.com>"></textarea>
         </label>
         <button type="submit" class="{{ cls.button }}">Invite</button>
+    </form>
+    {% endif %}
+</section>
+{% endif %}
+
+{% if not invite.is_host and (requests or (not invite.over and not invite.cancelled)) %}
+<section id="ask" class="ask-invite">
+    <h2>Know someone who should come?</h2>
+    {% if requests %}
+    <ul class="my-invite-requests">
+        {% for r in requests %}
+        <li>You asked for <strong>{{ r.name }}</strong> ({{ r.asked }}):
+            {% if r.outcome == "invited" %}invited.
+            {% elif r.outcome == "declined" %}not this time.
+            {% else %}<span class="{{ cls.muted }}">waiting on the host.</span>{% endif %}</li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    {% if not invite.over and not invite.cancelled %}
+    <form method="post" action="/events/{{ invite.id }}/ask-invite">
+        <p class="{{ cls.muted }}">Ask the host to invite them. They'd get their own invitation and link{% if invite.plus_one_limit %},
+            instead of coming as your plus-one{% endif %}. The host decides.</p>
+        <label>
+            <span>Their name</span>
+            <input type="text" name="name" required maxlength="{{ max_name }}" />
+        </label>
+        <label>
+            <span>Their email <small class="{{ cls.muted }}">(optional, saves the host asking)</small></span>
+            <input type="email" name="email" maxlength="254" />
+        </label>
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Ask the host to invite them</button>
     </form>
     {% endif %}
 </section>

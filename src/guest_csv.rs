@@ -32,7 +32,7 @@ pub fn event_guest_list(rows: &[Rsvp], tz: &TimeZone, audience: Audience<'_>) ->
     if let Audience::Admin { .. } = audience {
         header.extend(["email", "link"]);
     }
-    header.extend(["response", "host", "responded_at"]);
+    header.extend(["response", "plus_ones", "plus_one_names", "host", "responded_at"]);
     let mut w = writer();
     w.write_record(&header).expect("writing to memory");
     for r in rows {
@@ -42,6 +42,8 @@ pub fn event_guest_list(rows: &[Rsvp], tz: &TimeZone, audience: Audience<'_>) ->
             record.push(link(&r.guest));
         }
         record.push(r.response.clone().unwrap_or_default());
+        record.push(r.plus_ones.to_string());
+        record.push(cell(&r.plus_one_names));
         record.push(if r.is_host { "yes" } else { "" }.to_string());
         record.push(
             r.responded_at
@@ -184,14 +186,15 @@ mod tests {
     #[test]
     fn host_export_omits_emails_and_round_trips() {
         let rows = vec![
-            Rsvp { guest: guest(1, "Maya", Some("maya@example.test")), response: Some("yes".into()), is_host: true, responded_at: None },
-            Rsvp { guest: guest(7, "=HYPERLINK(\"x\")", None), response: None, is_host: false, responded_at: None },
-            Rsvp { guest: guest(9, "O'Brien, Pat", Some("pat@example.test")), response: Some("maybe".into()), is_host: false, responded_at: None },
+            Rsvp { guest: guest(1, "Maya", Some("maya@example.test")), response: Some("yes".into()), is_host: true, responded_at: None, plus_ones: 2, plus_one_names: "Ana, Luis".into() },
+            Rsvp { guest: guest(7, "=HYPERLINK(\"x\")", None), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new() },
+            Rsvp { guest: guest(9, "O'Brien, Pat", Some("pat@example.test")), response: Some("maybe".into()), is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new() },
         ];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Host);
         assert!(!csv.contains("maya@example.test"));
         assert!(!csv.contains("/i/"), "hosts never get other guests' links");
-        assert!(csv.starts_with("guest_id,name,response,host,responded_at\r\n"));
+        assert!(csv.starts_with("guest_id,name,response,plus_ones,plus_one_names,host,responded_at\r\n"));
+        assert!(csv.contains("1,Maya,yes,2,\"Ana, Luis\",yes,"), "{csv}");
         assert!(csv.contains("'=HYPERLINK"), "formula cells are defused: {csv}");
         let back = parse_import(&csv).unwrap();
         assert_eq!(back.len(), 3);
@@ -205,9 +208,9 @@ mod tests {
     #[test]
     fn admin_export_has_mail_merge_columns_and_round_trips() {
         let link = |g: &Guest| format!("https://party.example/i/{}", g.token);
-        let rows = vec![Rsvp { guest: guest(3, "Theo", Some("theo@example.test")), response: None, is_host: false, responded_at: None }];
+        let rows = vec![Rsvp { guest: guest(3, "Theo", Some("theo@example.test")), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new() }];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Admin { link: &link });
-        assert!(csv.starts_with("guest_id,name,email,link,response,host,responded_at\r\n"), "{csv}");
+        assert!(csv.starts_with("guest_id,name,email,link,response,plus_ones,plus_one_names,host,responded_at\r\n"), "{csv}");
         assert!(csv.contains("theo@example.test,https://party.example/i/t,"), "{csv}");
         let back = parse_import(&csv).unwrap();
         assert_eq!(back[0].email.as_deref(), Some("theo@example.test"));

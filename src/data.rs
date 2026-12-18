@@ -128,6 +128,29 @@ CREATE TABLE IF NOT EXISTS sign_in_links (
 -- When the guest last asked for one (UTC), for the rate limit.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS sign_in_requested_at TIMESTAMP;
 
+-- How many people each guest may bring along (0: nobody). New events get
+-- `DEFAULT_PLUS_ONES`; events from before plus-ones existed allow none.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS plus_one_limit INTEGER DEFAULT 0;
+-- Who a guest who said yes is bringing: how many, and optionally their names.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_ones INTEGER DEFAULT 0;
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_one_names VARCHAR DEFAULT '';
+
+-- A guest asking an event's hosts to invite someone (who'd get their own
+-- invitation, unlike a plus-one). `outcome` is NULL while pending, then
+-- 'invited' or 'declined' (at `resolved_at`). Times are UTC.
+CREATE SEQUENCE IF NOT EXISTS invite_requests_id_seq;
+CREATE TABLE IF NOT EXISTS invite_requests (
+    id           BIGINT PRIMARY KEY DEFAULT nextval('invite_requests_id_seq'),
+    event_id     BIGINT NOT NULL,
+    requested_by BIGINT NOT NULL,
+    name         VARCHAR NOT NULL,
+    email        VARCHAR,
+    created_at   TIMESTAMP NOT NULL,
+    resolved_at  TIMESTAMP,
+    outcome      VARCHAR CHECK (outcome IN ('invited', 'declined'))
+);
+CREATE INDEX IF NOT EXISTS invite_requests_event_idx ON invite_requests (event_id);
+
 -- With outgoing email on, a guest's new email address only takes effect
 -- once they open the link sent to it. One pending change per guest;
 -- `created_at` (UTC) expires it. The guest column rate-limits requests.
@@ -395,7 +418,20 @@ pub struct Event {
     /// Called off with `party-time event cancel` (and not restored).
     #[serde(default)]
     pub cancelled: bool,
+    /// How many people each guest may bring (0: nobody).
+    #[serde(default)]
+    pub plus_one_limit: i64,
 }
+
+/// "1 person", "3 people".
+pub fn people(n: i64) -> String {
+    if n == 1 { "1 person".into() } else { format!("{n} people") }
+}
+
+/// How many people a guest may bring to a new event, unless its host says.
+pub const DEFAULT_PLUS_ONES: i64 = 1;
+/// The most a host can allow.
+pub const MAX_PLUS_ONES: i64 = 20;
 
 impl Event {
     /// When the event is over. Events without an end time are treated as
@@ -419,7 +455,7 @@ fn event_cols() -> String {
          (SELECT string_agg(hg.name, '{HOST_SEP}' ORDER BY hg.name, hg.id) \
             FROM invitations hi JOIN guests hg ON hg.id = hi.guest_id \
            WHERE hi.event_id = e.id AND hi.host), \
-         e.cancelled_at IS NOT NULL"
+         e.cancelled_at IS NOT NULL, coalesce(e.plus_one_limit, 0)"
     )
 }
 
@@ -427,7 +463,7 @@ fn event_cols() -> String {
 /// separator won't appear in a name typed at the CLI.
 const HOST_SEP: &str = "\u{1f}";
 /// How many columns `event_cols` produces; later columns start here.
-const EVENT_COL_COUNT: usize = 8;
+const EVENT_COL_COUNT: usize = 9;
 
 fn parse_datetime(r: &Row<'_>, idx: usize) -> duckdb::Result<Option<DateTime>> {
     let Some(text) = r.get::<_, Option<String>>(idx)? else {
@@ -460,6 +496,7 @@ fn event_from_row_at(r: &Row<'_>, at: usize) -> duckdb::Result<Event> {
             .map(|names| names.split(HOST_SEP).map(str::to_string).collect())
             .unwrap_or_default(),
         cancelled: r.get(at + 7)?,
+        plus_one_limit: r.get(at + 8)?,
     })
 }
 
@@ -517,6 +554,9 @@ fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
 pub struct GuestInvite {
     pub event: Event,
     pub response: Option<String>,
+    /// How many people this guest is bringing, and who (free text).
+    pub plus_ones: i64,
+    pub plus_one_names: String,
     pub counts: RsvpCounts,
     /// This guest is one of the event's hosts.
     pub is_host: bool,
@@ -528,6 +568,8 @@ pub struct RsvpCounts {
     pub yes: i64,
     pub no: i64,
     pub maybe: i64,
+    /// People the "yes" guests are bringing.
+    pub plus_ones: i64,
 }
 
 /// One guest's answer for an event, for the host.
@@ -538,6 +580,9 @@ pub struct Rsvp {
     pub is_host: bool,
     /// When they last answered (hosts: when they became host).
     pub responded_at: Option<Timestamp>,
+    /// Who they're bringing (only when they said yes).
+    pub plus_ones: i64,
+    pub plus_one_names: String,
 }
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
@@ -548,6 +593,7 @@ pub struct NewEventRow<'a> {
     pub ends_at: Option<DateTime>,
     pub location: &'a str,
     pub description: &'a str,
+    pub plus_one_limit: i64,
     /// Guest IDs of the hosts. Empty means just the default host.
     pub host_ids: &'a [i64],
     /// The guest who made it on the site (`None`: the admin, via the CLI).
@@ -579,8 +625,8 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
         }
     }
     let id: i64 = t.query_row(
-        "INSERT INTO events (title, starts_at, ends_at, location, description, created_by) \
-         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?) RETURNING id",
+        "INSERT INTO events (title, starts_at, ends_at, location, description, created_by, plus_one_limit) \
+         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?) RETURNING id",
         params![
             new.title,
             new.starts_at.to_string(),
@@ -588,6 +634,7 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
             new.location,
             new.description,
             new.created_by,
+            new.plus_one_limit.clamp(0, MAX_PLUS_ONES),
         ],
         |r| r.get(0),
     )?;
@@ -968,14 +1015,18 @@ fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
             yes: r.get(EVENT_COL_COUNT + 1)?,
             no: r.get(EVENT_COL_COUNT + 2)?,
             maybe: r.get(EVENT_COL_COUNT + 3)?,
+            plus_ones: r.get(EVENT_COL_COUNT + 5)?,
         },
         is_host: r.get(EVENT_COL_COUNT + 4)?,
+        plus_ones: r.get(EVENT_COL_COUNT + 6)?,
+        plus_one_names: r.get(EVENT_COL_COUNT + 7)?,
     })
 }
 
 /// Columns for `guest_invite_from_row`: the event, the guest's own answer,
-/// everyone's yes/no/maybe counts, then whether the guest hosts it. Expects
-/// `events e` and `invitations i` in the FROM clause.
+/// everyone's yes/no/maybe counts, whether the guest hosts it, everyone's
+/// plus-ones, then the guest's own. Expects `events e` and `invitations i`
+/// in the FROM clause.
 fn guest_invite_cols() -> String {
     let count = |answer: &str| {
         format!(
@@ -984,7 +1035,10 @@ fn guest_invite_cols() -> String {
         )
     };
     format!(
-        "{}, i.response, {}, {}, {}, coalesce(i.host, false)",
+        "{}, i.response, {}, {}, {}, coalesce(i.host, false), \
+         (SELECT CAST(coalesce(sum(x.plus_ones), 0) AS BIGINT) FROM invitations x \
+           WHERE x.event_id = e.id AND x.response = 'yes'), \
+         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, '')",
         event_cols(),
         count("yes"),
         count("no"),
@@ -1065,6 +1119,15 @@ pub enum RsvpOutcome {
     NotInvited,
     EventOver,
     Cancelled,
+    /// More plus-ones than the event allows (its limit).
+    TooManyPlusOnes(i64),
+}
+
+/// An answer to an invitation. Plus-ones only count with a "yes".
+pub struct RsvpAnswer<'a> {
+    pub response: &'a str,
+    pub plus_ones: i64,
+    pub plus_one_names: &'a str,
 }
 
 /// Records a guest's answer, unless the event is cancelled or has been
@@ -1073,33 +1136,37 @@ pub fn set_rsvp(
     c: &mut Connection,
     event_id: i64,
     guest_id: i64,
-    response: &str,
+    answer: &RsvpAnswer<'_>,
     now: DateTime,
     grace: jiff::SignedDuration,
 ) -> anyhow::Result<RsvpOutcome> {
+    let going = answer.response == "yes";
+    let plus_ones = if going { answer.plus_ones.max(0) } else { 0 };
+    let names = if going && plus_ones > 0 { answer.plus_one_names.trim() } else { "" };
     // Closed once over_at + grace <= now, i.e. over_at <= now - grace.
     let cutoff = now.checked_sub(grace).unwrap_or(DateTime::MIN);
     let t = c.transaction()?;
-    let state: Option<(bool, bool)> = t
+    let state: Option<(bool, bool, i64)> = t
         .query_row(
             &format!(
-                "SELECT {OVER_AT} <= CAST(? AS TIMESTAMP), e.cancelled_at IS NOT NULL \
+                "SELECT {OVER_AT} <= CAST(? AS TIMESTAMP), e.cancelled_at IS NOT NULL, coalesce(e.plus_one_limit, 0) \
                  FROM invitations i JOIN events e ON e.id = i.event_id \
                  WHERE i.event_id = ? AND i.guest_id = ?"
             ),
             params![cutoff.to_string(), event_id, guest_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     let outcome = match state {
         None => RsvpOutcome::NotInvited,
-        Some((_, true)) => RsvpOutcome::Cancelled,
-        Some((true, false)) => RsvpOutcome::EventOver,
-        Some((false, false)) => {
+        Some((_, true, _)) => RsvpOutcome::Cancelled,
+        Some((true, false, _)) => RsvpOutcome::EventOver,
+        Some((false, false, limit)) if plus_ones > limit => RsvpOutcome::TooManyPlusOnes(limit),
+        Some((false, false, _)) => {
             t.execute(
-                "UPDATE invitations SET response = ?, responded_at = CAST(? AS TIMESTAMPTZ) \
-                 WHERE event_id = ? AND guest_id = ?",
-                params![response, crate::clock::now().to_string(), event_id, guest_id],
+                "UPDATE invitations SET response = ?, responded_at = CAST(? AS TIMESTAMPTZ), \
+                 plus_ones = ?, plus_one_names = ? WHERE event_id = ? AND guest_id = ?",
+                params![answer.response, crate::clock::now().to_string(), plus_ones, names, event_id, guest_id],
             )?;
             RsvpOutcome::Saved
         }
@@ -1110,7 +1177,8 @@ pub fn set_rsvp(
 
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
-        &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), epoch_us(i.responded_at) \
+        &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), epoch_us(i.responded_at), \
+         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, '') \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
          WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name, g.id"),
     )?;
@@ -1121,6 +1189,8 @@ pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<
             response: r.get(GUEST_COL_COUNT)?,
             is_host: r.get(GUEST_COL_COUNT + 1)?,
             responded_at: micros.and_then(|us| Timestamp::from_microsecond(us).ok()),
+            plus_ones: r.get(GUEST_COL_COUNT + 3)?,
+            plus_one_names: r.get(GUEST_COL_COUNT + 4)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -1568,6 +1638,186 @@ pub fn confirm_email_change(c: &mut Connection, token: &str) -> anyhow::Result<C
     Ok(outcome)
 }
 
+/// A guest asking an event's hosts to invite someone.
+#[derive(Debug, Clone, Serialize)]
+pub struct InviteRequest {
+    pub id: i64,
+    pub event_id: i64,
+    pub requested_by: i64,
+    pub requested_by_name: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub created_at: Timestamp,
+    /// None while pending, then "invited" or "declined".
+    pub outcome: Option<String>,
+}
+
+/// How many requests one guest can have waiting per event.
+pub const MAX_PENDING_INVITE_REQUESTS: i64 = 5;
+
+const INVITE_REQUEST_COLS: &str = "r.id, r.event_id, r.requested_by, coalesce(g.name, ''), r.name, r.email, \
+     epoch_us(r.created_at), r.outcome";
+
+fn invite_request_from_row(r: &Row<'_>) -> duckdb::Result<InviteRequest> {
+    let micros: i64 = r.get(6)?;
+    Ok(InviteRequest {
+        id: r.get(0)?,
+        event_id: r.get(1)?,
+        requested_by: r.get(2)?,
+        requested_by_name: r.get(3)?,
+        name: r.get(4)?,
+        email: r.get(5)?,
+        created_at: Timestamp::from_microsecond(micros).unwrap_or(Timestamp::UNIX_EPOCH),
+        outcome: r.get(7)?,
+    })
+}
+
+pub enum RequestInvite {
+    /// Recorded; tell these hosts.
+    Requested(InviteRequest, Vec<Guest>),
+    NotInvited,
+    /// Over or cancelled.
+    Closed,
+    TooMany,
+    /// That email belongs to someone already invited (their name).
+    AlreadyInvited(String),
+}
+
+/// A guest asking the hosts to invite `name` (and maybe `email`) to an
+/// event they're invited to, while it's still on and upcoming.
+pub fn request_invite(
+    c: &mut Connection,
+    event_id: i64,
+    guest_id: i64,
+    name: &str,
+    email: Option<&str>,
+    now: DateTime,
+) -> anyhow::Result<RequestInvite> {
+    let t = c.transaction()?;
+    let state: Option<(bool, bool)> = t
+        .query_row(
+            &format!(
+                "SELECT e.cancelled_at IS NOT NULL, {OVER_AT} <= CAST(? AS TIMESTAMP) \
+                 FROM invitations i JOIN events e ON e.id = i.event_id WHERE i.event_id = ? AND i.guest_id = ?"
+            ),
+            params![now.to_string(), event_id, guest_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match state {
+        None => return Ok(RequestInvite::NotInvited),
+        Some((true, _) | (_, true)) => return Ok(RequestInvite::Closed),
+        Some(_) => {}
+    }
+    if let Some(email) = email {
+        let invited: Option<String> = t
+            .query_row(
+                "SELECT g.name FROM guests g JOIN invitations i ON i.guest_id = g.id \
+                 WHERE i.event_id = ? AND lower(g.email) = lower(?)",
+                params![event_id, email],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(name) = invited {
+            return Ok(RequestInvite::AlreadyInvited(name));
+        }
+    }
+    let pending: i64 = t.query_row(
+        "SELECT count(*) FROM invite_requests WHERE event_id = ? AND requested_by = ? AND outcome IS NULL",
+        params![event_id, guest_id],
+        |r| r.get(0),
+    )?;
+    if pending >= MAX_PENDING_INVITE_REQUESTS {
+        return Ok(RequestInvite::TooMany);
+    }
+    let id: i64 = t.query_row(
+        "INSERT INTO invite_requests (event_id, requested_by, name, email, created_at) \
+         VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING id",
+        params![event_id, guest_id, name, email, utc_civil(crate::clock::now()).to_string()],
+        |r| r.get(0),
+    )?;
+    let request = invite_request(&t, event_id, id)?.expect("just inserted");
+    let hosts = event_hosts(&t, event_id)?;
+    t.commit()?;
+    Ok(RequestInvite::Requested(request, hosts))
+}
+
+/// The event's hosts, as guests.
+pub fn event_hosts(c: &Connection, event_id: i64) -> anyhow::Result<Vec<Guest>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {GUEST_COLS_G} FROM invitations i JOIN guests g ON g.id = i.guest_id \
+         WHERE i.event_id = ? AND i.host ORDER BY g.name, g.id"
+    ))?;
+    let rows = stmt.query_map([event_id], guest_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn invite_request(c: &Connection, event_id: i64, id: i64) -> anyhow::Result<Option<InviteRequest>> {
+    Ok(c
+        .query_row(
+            &format!(
+                "SELECT {INVITE_REQUEST_COLS} FROM invite_requests r LEFT JOIN guests g ON g.id = r.requested_by \
+                 WHERE r.event_id = ? AND r.id = ?"
+            ),
+            params![event_id, id],
+            invite_request_from_row,
+        )
+        .optional()?)
+}
+
+/// Requests waiting on the event's hosts, oldest first.
+pub fn pending_invite_requests(c: &Connection, event_id: i64) -> anyhow::Result<Vec<InviteRequest>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {INVITE_REQUEST_COLS} FROM invite_requests r LEFT JOIN guests g ON g.id = r.requested_by \
+         WHERE r.event_id = ? AND r.outcome IS NULL ORDER BY r.created_at, r.id"
+    ))?;
+    let rows = stmt.query_map([event_id], invite_request_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A guest's own requests for an event, newest first.
+pub fn my_invite_requests(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<Vec<InviteRequest>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {INVITE_REQUEST_COLS} FROM invite_requests r LEFT JOIN guests g ON g.id = r.requested_by \
+         WHERE r.event_id = ? AND r.requested_by = ? ORDER BY r.created_at DESC, r.id DESC"
+    ))?;
+    let rows = stmt.query_map(params![event_id, guest_id], invite_request_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Answers a pending request ("invited" or "declined"). None if it isn't
+/// pending on this event.
+pub fn resolve_invite_request(
+    c: &mut Connection,
+    event_id: i64,
+    id: i64,
+    outcome: &str,
+) -> anyhow::Result<Option<InviteRequest>> {
+    let changed = c.execute(
+        "UPDATE invite_requests SET outcome = ?, resolved_at = CAST(? AS TIMESTAMP) \
+         WHERE event_id = ? AND id = ? AND outcome IS NULL",
+        params![outcome, utc_civil(crate::clock::now()).to_string(), event_id, id],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    invite_request(c, event_id, id)
+}
+
+/// Requests made on events the guest hosts, newest first, with the event's
+/// title, for their feed.
+pub fn feed_invite_requests(c: &Connection, host_id: i64, limit: usize) -> anyhow::Result<Vec<(InviteRequest, String)>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {INVITE_REQUEST_COLS}, e.title FROM invite_requests r \
+         LEFT JOIN guests g ON g.id = r.requested_by \
+         JOIN events e ON e.id = r.event_id \
+         JOIN invitations hi ON hi.event_id = r.event_id AND hi.guest_id = ? AND hi.host \
+         ORDER BY r.created_at DESC, r.id DESC LIMIT ?"
+    ))?;
+    let rows = stmt.query_map(params![host_id, limit as i64], |r| Ok((invite_request_from_row(r)?, r.get(8)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// How long an emailed sign-in link works.
 pub const SIGN_IN_VALID: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 /// How often one guest can be sent one.
@@ -1846,6 +2096,10 @@ pub struct EventEdit {
     pub clear_ends: bool,
     pub location: Option<String>,
     pub description: Option<String>,
+    /// How many people each guest may bring. Lowering it keeps RSVPs that
+    /// already bring more (hosts see them as over).
+    #[serde(default)]
+    pub plus_one_limit: Option<i64>,
     #[serde(default)]
     pub note: String,
 }
@@ -1904,8 +2158,14 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
     }
     let description = edit.description.clone().unwrap_or_else(|| old.description.clone());
     before.description_changed = description != old.description;
+    // Not something guests get a banner about, so not part of `before`.
+    if let Some(limit) = edit.plus_one_limit.map(|l| l.clamp(0, MAX_PLUS_ONES)).filter(|&l| l != old.plus_one_limit) {
+        t.execute("UPDATE events SET plus_one_limit = ? WHERE id = ?", params![limit, event_id])?;
+    }
     if before.is_empty() {
-        return Ok(EditOutcome::Edited(old, None));
+        let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
+        t.commit()?;
+        return Ok(EditOutcome::Edited(event, None));
     }
     t.execute(
         "UPDATE events SET title = ?, starts_at = CAST(? AS TIMESTAMP), ends_at = CAST(? AS TIMESTAMP), \
@@ -2065,6 +2325,8 @@ pub struct CalendarInvite {
     /// Edits, cancellations and restores so far.
     pub changes: i64,
     pub last_change: Option<Timestamp>,
+    pub plus_ones: i64,
+    pub plus_one_names: String,
 }
 
 /// Every event the guest is invited to or hosts, soonest first.
@@ -2072,7 +2334,8 @@ pub fn calendar_invitations(c: &mut Connection, guest_id: i64) -> anyhow::Result
     let mut stmt = c.prepare(&format!(
         "SELECT {}, i.response, coalesce(i.host, false), strftime(i.invited_at, {SQL_ISO}), \
                 (SELECT count(*) FROM event_changes ch WHERE ch.event_id = e.id), \
-                (SELECT strftime(max(ch.changed_at), {SQL_ISO}) FROM event_changes ch WHERE ch.event_id = e.id) \
+                (SELECT strftime(max(ch.changed_at), {SQL_ISO}) FROM event_changes ch WHERE ch.event_id = e.id), \
+                CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, '') \
          FROM invitations i JOIN events e ON e.id = i.event_id \
          WHERE i.guest_id = ? ORDER BY e.starts_at, e.id",
         event_cols()
@@ -2088,6 +2351,8 @@ pub fn calendar_invitations(c: &mut Connection, guest_id: i64) -> anyhow::Result
             invited_at: utc(r, EVENT_COL_COUNT + 2)?,
             changes: r.get(EVENT_COL_COUNT + 3)?,
             last_change: utc(r, EVENT_COL_COUNT + 4)?,
+            plus_ones: r.get(EVENT_COL_COUNT + 5)?,
+            plus_one_names: r.get(EVENT_COL_COUNT + 6)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -2480,5 +2745,99 @@ mod sign_in_tests {
         let (g, claimed) = use_sign_in_link(&mut c, &token).unwrap().unwrap();
         assert!(claimed);
         assert_ne!(g.token, "link", "the link the host saw stops working");
+    }
+}
+
+#[cfg(test)]
+mod plus_one_tests {
+    use super::*;
+
+    fn db() -> (Connection, i64) {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        for (id, name, email) in [(1, "Ines", "ines@example.test"), (2, "Ben", "ben@example.test")] {
+            c.execute(
+                "INSERT INTO guests (id, name, email, token, feed_token) VALUES (?, ?, ?, ?, ?)",
+                params![id, name, email, new_token(), new_token()],
+            )
+            .unwrap();
+        }
+        let new = NewEventRow {
+            title: "Dinner",
+            starts_at: "2099-05-15T18:00".parse().unwrap(),
+            ends_at: None,
+            location: "Ines's",
+            description: "",
+            plus_one_limit: 2,
+            host_ids: &[1],
+            created_by: None,
+        };
+        let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else { panic!() };
+        invite_in(&c, e.id, 2).unwrap();
+        (c, e.id)
+    }
+
+    fn rsvp(c: &mut Connection, event: i64, response: &str, n: i64, names: &str) -> RsvpOutcome {
+        let now: DateTime = "2099-01-01T00:00".parse().unwrap();
+        let answer = RsvpAnswer { response, plus_ones: n, plus_one_names: names };
+        set_rsvp(c, event, 2, &answer, now, jiff::SignedDuration::ZERO).unwrap()
+    }
+
+    #[test]
+    fn plus_ones_count_up_to_the_limit() {
+        let (mut c, ev) = db();
+        assert!(matches!(rsvp(&mut c, ev, "yes", 3, ""), RsvpOutcome::TooManyPlusOnes(2)));
+        assert!(matches!(rsvp(&mut c, ev, "yes", 2, " Carmen, Luis "), RsvpOutcome::Saved));
+        let i = guest_invitation(&mut c, 2, ev).unwrap().unwrap();
+        assert_eq!((i.plus_ones, i.plus_one_names.as_str()), (2, "Carmen, Luis"));
+        assert_eq!((i.counts.yes, i.counts.plus_ones), (2, 2), "host + Ben going, Ben bringing 2");
+        let rows = rsvps_for_event(&mut c, ev).unwrap();
+        assert_eq!(rows.iter().map(|r| r.plus_ones).sum::<i64>(), 2);
+
+        // Only a yes brings anyone.
+        assert!(matches!(rsvp(&mut c, ev, "maybe", 2, "Carmen"), RsvpOutcome::Saved));
+        let i = guest_invitation(&mut c, 2, ev).unwrap().unwrap();
+        assert_eq!((i.plus_ones, i.plus_one_names.as_str(), i.counts.plus_ones), (0, "", 0));
+    }
+
+    #[test]
+    fn lowering_the_limit_keeps_rsvps() {
+        let (mut c, ev) = db();
+        rsvp(&mut c, ev, "yes", 2, "");
+        let edit = EventEdit { plus_one_limit: Some(0), ..Default::default() };
+        let EditOutcome::Edited(e, change) = edit_event(&mut c, ev, &edit).unwrap() else { panic!() };
+        assert_eq!(e.plus_one_limit, 0);
+        assert!(change.is_none(), "no banner for guests");
+        assert_eq!(guest_invitation(&mut c, 2, ev).unwrap().unwrap().plus_ones, 2);
+        assert!(matches!(rsvp(&mut c, ev, "yes", 1, ""), RsvpOutcome::TooManyPlusOnes(0)));
+    }
+
+    #[test]
+    fn asking_the_host_to_invite_someone() {
+        let (mut c, ev) = db();
+        let now: DateTime = "2099-01-01T00:00".parse().unwrap();
+        let RequestInvite::Requested(r, hosts) = request_invite(&mut c, ev, 2, "Carmen", None, now).unwrap() else {
+            panic!()
+        };
+        assert_eq!(hosts.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(r.requested_by_name, "Ben");
+        assert!(matches!(
+            request_invite(&mut c, ev, 2, "Ines again", Some("INES@example.test"), now).unwrap(),
+            RequestInvite::AlreadyInvited(n) if n == "Ines"
+        ));
+        assert!(matches!(request_invite(&mut c, ev, 99, "X", None, now).unwrap(), RequestInvite::NotInvited));
+        let later: DateTime = "2099-06-01T00:00".parse().unwrap();
+        assert!(matches!(request_invite(&mut c, ev, 2, "X", None, later).unwrap(), RequestInvite::Closed));
+        for i in 1..MAX_PENDING_INVITE_REQUESTS {
+            assert!(matches!(request_invite(&mut c, ev, 2, &format!("P{i}"), None, now).unwrap(), RequestInvite::Requested(..)));
+        }
+        assert!(matches!(request_invite(&mut c, ev, 2, "One more", None, now).unwrap(), RequestInvite::TooMany));
+
+        assert_eq!(pending_invite_requests(&c, ev).unwrap().len() as i64, MAX_PENDING_INVITE_REQUESTS);
+        assert!(resolve_invite_request(&mut c, ev, r.id, "declined").unwrap().is_some());
+        assert!(resolve_invite_request(&mut c, ev, r.id, "invited").unwrap().is_none(), "answered once");
+        assert_eq!(my_invite_requests(&c, ev, 2).unwrap().iter().find(|m| m.id == r.id).unwrap().outcome.as_deref(), Some("declined"));
+        assert_eq!(feed_invite_requests(&c, 1, 50).unwrap().len() as i64, MAX_PENDING_INVITE_REQUESTS);
+        assert!(feed_invite_requests(&c, 2, 50).unwrap().is_empty(), "only hosts get them in their feed");
     }
 }

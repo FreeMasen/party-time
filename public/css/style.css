@@ -308,6 +308,19 @@ html[data-fw="nes"][data-effective="dark"] body {
     display: block;
     margin-bottom: 0.25rem;
 }
+.email-prefs > label,
+.email-prefs .digest label {
+    display: flex;
+    gap: 0.5rem;
+    align-items: baseline;
+    margin: 0.35rem 0;
+}
+.email-prefs .digest {
+    border: 1px solid var(--border, rgba(127, 127, 127, 0.4));
+    border-radius: 4px;
+    margin: 0.75rem 0;
+    padding: 0.25rem 0.75rem 0.5rem;
+}
 
 /* "✓ Saved: you're going, bringing Ana. 19 going now." after an RSVP. */
 .rsvp-saved {

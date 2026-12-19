@@ -461,7 +461,7 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
         .db(move |c| {
             Ok((
                 data::host_request(c, guest_id)?,
-                data::email_notifications(c, guest_id)?,
+                data::email_prefs(c, guest_id)?,
                 data::link_expires(c, guest_id, link_days)?,
             ))
         })
@@ -486,7 +486,7 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             max_name => MAX_NAME_CHARS,
             email_confirms => state.mailer.is_some(),
             ask_to_host => ask_enabled && !guest.can_create_events,
-            notifications => notifications,
+            notifications => Serde(notifications),
             link_days => link_days,
             link_expires => link_expires,
             link_expired => link_expired,
@@ -544,12 +544,21 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
 
 #[derive(Deserialize)]
 struct NotificationsForm {
-    /// The checkbox: present when ticked.
+    /// The checkboxes: present when ticked.
     #[serde(default)]
-    on: Option<String>,
+    invites: Option<String>,
+    #[serde(default)]
+    changes: Option<String>,
+    #[serde(default)]
+    reminders: Option<String>,
+    #[serde(default)]
+    requests: Option<String>,
+    /// "off", "daily" or "weekly".
+    #[serde(default)]
+    digest: Option<String>,
 }
 
-/// "Email me about my parties" on /me.
+/// The email choices on /me.
 async fn me_notifications(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -558,8 +567,15 @@ async fn me_notifications(
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
-    let (guest_id, on) = (guest.id, form.on.is_some());
-    state.db(move |c| data::set_email_notifications(c, guest_id, on)).await?;
+    let guest_id = guest.id;
+    let prefs = data::EmailPrefs {
+        invites: form.invites.is_some(),
+        changes: form.changes.is_some(),
+        reminders: form.reminders.is_some(),
+        requests: form.requests.is_some(),
+        digest: form.digest.unwrap_or_else(|| "off".into()),
+    };
+    state.db(move |c| data::set_email_prefs(c, guest_id, &prefs)).await?;
     Ok(Redirect::to("/me?notifications=1#notifications").into_response())
 }
 

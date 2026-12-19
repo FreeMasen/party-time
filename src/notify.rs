@@ -38,8 +38,8 @@ fn send_later(state: &AppState, mails: Vec<Mail>) {
 /// The block under every notification: why they got it and how to stop.
 fn footer(state: &AppState) -> String {
     format!(
-        "\n--\nYou get these because you're invited to parties on {site}. To stop them, untick \
-         \"Email me about my parties\" at {url}/me\n",
+        "\n--\nYou get these because you're invited to parties on {site}. Choose which emails you get, \
+         or stop them, at {url}/me#notifications\n",
         site = state.site_name(),
         url = state.public_url,
     )
@@ -85,7 +85,7 @@ pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<
     let state = state.clone();
     tokio::spawn(async move {
         let found = state
-            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&guest_ids))?)))
+            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&guest_ids), data::EmailKind::Invites)?)))
             .await;
         let (Some(event), recipients) = (match found {
             Ok(f) => f,
@@ -161,7 +161,7 @@ async fn send_change(state: AppState, event: data::Event, change: data::EventCha
         let found = state
             .db(move |c| {
                 let admin = data::default_host(c)?.map(|h| h.id);
-                Ok((data::recipients(c, event_id, None)?, admin))
+                Ok((data::recipients(c, event_id, None, data::EmailKind::Changes)?, admin))
             })
             .await;
         let (recipients, actor) = match found {
@@ -203,7 +203,7 @@ pub fn request_invited(state: &AppState, request: data::InviteRequest, host_name
     tokio::spawn(async move {
         let (event_id, guest_id) = (request.event_id, request.requested_by);
         let found = state
-            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&[guest_id]))?)))
+            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&[guest_id]), data::EmailKind::Requests)?)))
             .await;
         let Ok((Some(event), recipients)) = found else { return };
         let mails = recipients
@@ -248,6 +248,9 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
     if let Err(e) = send_due_changes(state).await {
         tracing::error!("change emails: {e:#}");
     }
+    if let Err(e) = send_digests(state).await {
+        tracing::error!("comment digests: {e:#}");
+    }
     let now = state.now().datetime();
     let now_utc = crate::clock::now();
     let due = state.db(move |c| data::take_due_reminders(c, now, now_utc)).await?;
@@ -282,6 +285,53 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
         .collect();
     if count > 0 {
         tracing::info!("sending {count} reminders");
+    }
+    send_later(state, mails);
+    Ok(count)
+}
+
+/// Sends the daily and weekly comment digests that are due: one email per
+/// guest with the new comments on their parties, grouped by party.
+pub async fn send_digests(state: &AppState) -> anyhow::Result<usize> {
+    let (now_utc, tz) = (crate::clock::now(), state.tz.clone());
+    let due = state.db(move |c| data::take_due_digests(c, now_utc, &tz)).await?;
+    let count = due.len();
+    let mails = due
+        .into_iter()
+        .map(|(guest, period, comments)| {
+            let mut body = format!(
+                "Hi {},\n\n{} on your parties {}:\n",
+                guest.name,
+                if comments.len() == 1 { "One new comment".to_string() } else { format!("{} new comments", comments.len()) },
+                if period == "daily" { "since yesterday" } else { "this week" },
+            );
+            let mut parties = 0;
+            let mut last = None;
+            for c in &comments {
+                if last != Some(c.event_id) {
+                    parties += 1;
+                    last = Some(c.event_id);
+                    body += &format!("\n{}\n{}/events/{}\n", c.event_title, state.public_url, c.event_id);
+                }
+                let text: String = c.content.chars().take(500).collect();
+                let more = if c.content.chars().count() > 500 { "…" } else { "" };
+                let private = if c.private { " (to the hosts only)" } else { "" };
+                body += &format!("  {}{private}: {}{more}\n", c.author, text.replace('\n', "\n    "));
+            }
+            body += &footer(state);
+            Mail {
+                to: guest.email.clone().unwrap_or_default(),
+                subject: if parties == 1 {
+                    format!("New comments: {}", comments[0].event_title)
+                } else {
+                    format!("New comments on {parties} parties")
+                },
+                body,
+            }
+        })
+        .collect();
+    if count > 0 {
+        tracing::info!("sending {count} comment digests");
     }
     send_later(state, mails);
     Ok(count)

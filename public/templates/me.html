@@ -38,7 +38,7 @@
     {% if guest.email %}Hosts who invite {{ guest.email }} will reach you.{% else %}You have no email address on file now.{% endif %}</p></div>
 {% elif notice == "notifications" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong>
-    {% if notifications %}We'll email you about your parties.{% else %}No more emails about your parties; your
+    {% if notifications.invites or notifications.changes or notifications.reminders or notifications.requests or notifications.digest != "off" %}Your email choices are saved.{% else %}No more emails about your parties; your
     calendar and feed still keep up.{% endif %}</p></div>
 {% elif notice == "asked" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Asked.</strong> Whoever runs this site
@@ -117,12 +117,30 @@
 {% if email_confirms %}
 <section class="me-notifications" id="notifications">
     <h2>Email about your parties</h2>
-    <form method="post" action="/me/notifications">
+    <p class="{{ cls.muted }}">Pick what's worth an email. Your calendar and feed get everything either way.</p>
+    <form method="post" action="/me/notifications" class="email-prefs">
         <label>
-            <input type="checkbox" class="{{ cls.checkbox }}" name="on" {% if notifications %}checked{% endif %} />
-            <span>Email me about my parties: new invitations, a change of time or place, cancellations, and a
-                reminder the day before ones I'm going to.</span>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="invites" {% if notifications.invites %}checked{% endif %} />
+            <span>New invitations</span>
         </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="changes" {% if notifications.changes %}checked{% endif %} />
+            <span>A new time or place, or a party called off</span>
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="reminders" {% if notifications.reminders %}checked{% endif %} />
+            <span>A reminder the day before parties I'm going to</span>
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="requests" {% if notifications.requests %}checked{% endif %} />
+            <span>When a host invites someone I asked them to</span>
+        </label>
+        <fieldset class="digest">
+            <legend>New comments on my parties, in one email</legend>
+            <label><input type="radio" name="digest" value="off" {% if notifications.digest == "off" %}checked{% endif %} /> <span>No</span></label>
+            <label><input type="radio" name="digest" value="daily" {% if notifications.digest == "daily" %}checked{% endif %} /> <span>Once a day</span></label>
+            <label><input type="radio" name="digest" value="weekly" {% if notifications.digest == "weekly" %}checked{% endif %} /> <span>Once a week (Mondays)</span></label>
+        </fieldset>
         {% if not guest.email %}<p class="{{ cls.muted }}">Add your email above to get these.</p>{% endif %}
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Save</button>
     </form>

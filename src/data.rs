@@ -142,6 +142,19 @@ ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_one_names VARCHAR DEFAULT 
 -- Email about their parties (invitations, changes, reminders), when the
 -- site has outgoing email. On unless the guest turns it off on /me.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_notifications BOOLEAN DEFAULT true;
+-- Which emails a guest gets, by kind (`EmailKind`). Invitations and changes
+-- are on unless they turn them off; reminders and request updates only if
+-- they turn them on. A daily or weekly digest of comments is opt-in too.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_invites BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_changes BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_reminders BOOLEAN DEFAULT false;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_requests BOOLEAN DEFAULT false;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS comment_digest VARCHAR DEFAULT 'off';
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMP;
+-- `email_notifications` was one switch for everything: whoever turned it
+-- off gets every kind off (once; the old column is then left alone).
+UPDATE guests SET email_invites = false, email_changes = false, email_reminders = false, email_requests = false,
+    email_notifications = true WHERE email_notifications = false;
 -- When the day-before reminder went out (UTC). Cleared when the time moves.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP;
 
@@ -1879,17 +1892,171 @@ pub fn feed_invite_requests(c: &Connection, host_id: i64, limit: usize) -> anyho
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Whether the guest gets email about their parties (when email is on).
-pub fn email_notifications(c: &Connection, guest_id: i64) -> anyhow::Result<bool> {
-    Ok(c
-        .query_row("SELECT coalesce(email_notifications, true) FROM guests WHERE id = ?", [guest_id], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
+/// The kinds of email the site sends about parties, each with its own
+/// switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailKind {
+    /// "You're invited" (on unless turned off).
+    Invites,
+    /// A new time or place, a cancellation, a restore, a host's announcement
+    /// (on unless turned off).
+    Changes,
+    /// The day before a party they said yes or maybe to (off unless on).
+    Reminders,
+    /// "The host invited the person you asked for" (off unless on).
+    Requests,
 }
 
-pub fn set_email_notifications(c: &Connection, guest_id: i64, on: bool) -> anyhow::Result<()> {
-    c.execute("UPDATE guests SET email_notifications = ? WHERE id = ?", params![on, guest_id])?;
+impl EmailKind {
+    fn column(self) -> &'static str {
+        match self {
+            EmailKind::Invites => "coalesce(g.email_invites, true)",
+            EmailKind::Changes => "coalesce(g.email_changes, true)",
+            EmailKind::Reminders => "coalesce(g.email_reminders, false)",
+            EmailKind::Requests => "coalesce(g.email_requests, false)",
+        }
+    }
+}
+
+/// How often a guest gets a summary of new comments on their parties.
+pub const DIGESTS: [&str; 3] = ["off", "daily", "weekly"];
+
+/// A guest's email choices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmailPrefs {
+    pub invites: bool,
+    pub changes: bool,
+    pub reminders: bool,
+    pub requests: bool,
+    /// One of `DIGESTS`.
+    pub digest: String,
+}
+
+pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> {
+    Ok(c
+        .query_row(
+            "SELECT coalesce(g.email_invites, true), coalesce(g.email_changes, true), \
+                    coalesce(g.email_reminders, false), coalesce(g.email_requests, false), \
+                    coalesce(g.comment_digest, 'off') FROM guests g WHERE g.id = ?",
+            [guest_id],
+            |r| {
+                Ok(EmailPrefs {
+                    invites: r.get(0)?,
+                    changes: r.get(1)?,
+                    reminders: r.get(2)?,
+                    requests: r.get(3)?,
+                    digest: r.get(4)?,
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or(EmailPrefs {
+            invites: false,
+            changes: false,
+            reminders: false,
+            requests: false,
+            digest: "off".into(),
+        }))
+}
+
+pub fn set_email_prefs(c: &Connection, guest_id: i64, p: &EmailPrefs) -> anyhow::Result<()> {
+    let digest = if DIGESTS.contains(&p.digest.as_str()) { p.digest.as_str() } else { "off" };
+    c.execute(
+        "UPDATE guests SET email_invites = ?, email_changes = ?, email_reminders = ?, email_requests = ?, \
+         digest_sent_at = CASE WHEN coalesce(comment_digest, 'off') = ? THEN digest_sent_at END, \
+         comment_digest = ? WHERE id = ?",
+        params![p.invites, p.changes, p.reminders, p.requests, digest, digest, guest_id],
+    )?;
     Ok(())
+}
+
+/// A comment for someone's digest.
+#[derive(Debug, Clone)]
+pub struct DigestComment {
+    pub event_id: i64,
+    pub event_title: String,
+    pub author: String,
+    pub content: String,
+    pub private: bool,
+}
+
+/// Digests due now (local time `now` in `tz`): daily ones once a day from
+/// 8am, weekly ones every seven days from 8am (the first on a Monday). Each
+/// due guest is marked sent; those with new comments on their parties since
+/// their last digest come back with them (comments they can see, not their
+/// own). The first digest covers the last day or week.
+pub fn take_due_digests(
+    c: &mut Connection,
+    now_utc: Timestamp,
+    tz: &TimeZone,
+) -> anyhow::Result<Vec<(Guest, &'static str, Vec<DigestComment>)>> {
+    let now = now_utc.to_zoned_datetime(tz.clone());
+    if now.hour() < 8 {
+        return Ok(Vec::new());
+    }
+    let t = c.transaction()?;
+    let rows: Vec<(i64, String, Option<String>)> = {
+        let mut stmt = t.prepare(&format!(
+            "SELECT id, comment_digest, strftime(digest_sent_at, {SQL_ISO}) FROM guests \
+             WHERE coalesce(comment_digest, 'off') IN ('daily', 'weekly') AND email IS NOT NULL"
+        ))?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    let today = now.date();
+    let mut out = Vec::new();
+    for (guest_id, kind, sent) in rows {
+        let sent = sent
+            .and_then(|s| s.parse::<DateTime>().ok())
+            .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|z| z.timestamp());
+        let sent_day = sent.map(|s| s.to_zoned_datetime(tz.clone()).date());
+        let (due, period, span) = match kind.as_str() {
+            "daily" => (sent_day.is_none_or(|d| d < today), "daily", 1),
+            _ => (
+                match sent_day {
+                    None => now.weekday() == jiff::civil::Weekday::Monday,
+                    Some(d) => today.since(d).map(|s| s.get_days() >= 7).unwrap_or(false),
+                },
+                "weekly",
+                7,
+            ),
+        };
+        if !due {
+            continue;
+        }
+        let since = sent.unwrap_or(now_utc.checked_sub(jiff::SignedDuration::from_hours(24 * span))?);
+        t.execute(
+            "UPDATE guests SET digest_sent_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+            params![utc_civil(now_utc).to_string(), guest_id],
+        )?;
+        let comments: Vec<DigestComment> = {
+            let mut stmt = t.prepare(
+                "SELECT e.id, e.title, a.name, cm.content, cm.private \
+                 FROM comments cm JOIN events e ON e.id = cm.event_id JOIN guests a ON a.id = cm.guest_id \
+                 JOIN invitations i ON i.event_id = cm.event_id AND i.guest_id = ? \
+                 WHERE cm.created_at > CAST(? AS TIMESTAMP) AND cm.guest_id <> ? \
+                   AND (NOT cm.private OR coalesce(i.host, false)) \
+                 ORDER BY e.starts_at, e.id, cm.created_at, cm.id",
+            )?;
+            stmt.query_map(params![guest_id, utc_civil(since).to_string(), guest_id], |r| {
+                Ok(DigestComment {
+                    event_id: r.get(0)?,
+                    event_title: r.get(1)?,
+                    author: r.get(2)?,
+                    content: r.get(3)?,
+                    private: r.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        if !comments.is_empty()
+            && let Some(guest) = get_guest(&t, guest_id)?
+        {
+            out.push((guest, period, comments));
+        }
+    }
+    t.commit()?;
+    Ok(out)
 }
 
 /// Someone to email about an event: they have an address and haven't
@@ -1902,12 +2069,18 @@ pub struct Recipient {
 }
 
 /// Everyone invited to the event who wants email, or just `only` of them.
-pub fn recipients(c: &Connection, event_id: i64, only: Option<&[i64]>) -> anyhow::Result<Vec<Recipient>> {
+pub fn recipients(
+    c: &Connection,
+    event_id: i64,
+    only: Option<&[i64]>,
+    kind: EmailKind,
+) -> anyhow::Result<Vec<Recipient>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false) \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
-         WHERE i.event_id = ? AND g.email IS NOT NULL AND coalesce(g.email_notifications, true) \
-         ORDER BY g.id"
+         WHERE i.event_id = ? AND g.email IS NOT NULL AND {} \
+         ORDER BY g.id",
+        kind.column()
     ))?;
     let rows = stmt.query_map([event_id], |r| {
         Ok(Recipient {
@@ -1950,7 +2123,7 @@ pub fn take_due_reminders(
            AND e.starts_at > CAST(? AS TIMESTAMP) AND e.starts_at <= CAST(? AS TIMESTAMP) \
            AND (i.invited_at IS NULL OR i.invited_at <= CAST(? AS TIMESTAMP)) \
            AND (i.responded_at IS NULL OR epoch_us(i.responded_at) <= ?) \
-           AND g.email IS NOT NULL AND coalesce(g.email_notifications, true) \
+           AND g.email IS NOT NULL AND coalesce(g.email_reminders, false) \
          ORDER BY e.starts_at, g.id"
     ))?;
     // Someone who answered within the quiet time has the party in mind.
@@ -3254,6 +3427,8 @@ mod notification_tests {
         };
         let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else { panic!() };
         invite_in(&c, e.id, 2).unwrap();
+        // Reminders are opt-in; these two opted in.
+        c.execute("UPDATE guests SET email_reminders = true", []).unwrap();
         c.execute(
             &format!(
                 "UPDATE invitations SET response = 'yes', invited_at = invited_at - INTERVAL {invited_hours_ago} HOUR \
@@ -3299,13 +3474,101 @@ mod notification_tests {
     #[test]
     fn a_new_day_gets_a_new_reminder_and_email_can_be_turned_off() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
-        set_email_notifications(&c, 1, false).unwrap();
-        assert!(!email_notifications(&c, 1).unwrap());
+        let mut prefs = email_prefs(&c, 1).unwrap();
+        prefs.changes = false;
+        set_email_prefs(&c, 1, &prefs).unwrap();
+        assert!(!email_prefs(&c, 1).unwrap().changes);
         assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ben"]);
         let edit = EventEdit { starts_at: Some("2099-05-22T18:00".parse().unwrap()), ..Default::default() };
         edit_event(&mut c, ev, &edit).unwrap();
         assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
-        assert_eq!(recipients(&c, ev, None).unwrap().len(), 1, "Ines turned email off");
+        assert_eq!(recipients(&c, ev, None, EmailKind::Changes).unwrap().len(), 1, "Ines turned changes off");
+        assert_eq!(recipients(&c, ev, None, EmailKind::Invites).unwrap().len(), 2, "but not invitations");
+    }
+
+    #[test]
+    fn reminders_and_request_emails_are_opt_in() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        c.execute("UPDATE guests SET email_reminders = NULL", []).unwrap(); // as a new guest
+        let fresh = email_prefs(&c, 2).unwrap();
+        assert!(fresh.invites && fresh.changes && !fresh.reminders && !fresh.requests);
+        assert_eq!(fresh.digest, "off");
+        assert!(due(&mut c, "2099-05-14T19:00").is_empty(), "Ben never asked for reminders");
+        assert!(recipients(&c, ev, None, EmailKind::Requests).unwrap().is_empty());
+        set_email_prefs(&c, 2, &EmailPrefs { reminders: true, requests: true, ..fresh }).unwrap();
+        assert_eq!(recipients(&c, ev, None, EmailKind::Requests).unwrap().len(), 1);
+        let edit = EventEdit { starts_at: Some("2099-05-22T18:00".parse().unwrap()), ..Default::default() };
+        edit_event(&mut c, ev, &edit).unwrap();
+        assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
+    }
+
+    #[test]
+    fn turning_everything_off_before_carries_over() {
+        let (mut c, _) = db("2099-05-15T18:00", 48);
+        c.execute("UPDATE guests SET email_notifications = false WHERE id = 2", []).unwrap();
+        init(&mut c).unwrap();
+        let p = email_prefs(&c, 2).unwrap();
+        assert!(!p.invites && !p.changes && !p.reminders && !p.requests);
+        assert!(email_prefs(&c, 1).unwrap().invites, "Ines never turned it off");
+        // Only once: turning invitations back on sticks after the next start.
+        set_email_prefs(&c, 2, &EmailPrefs { invites: true, ..p }).unwrap();
+        init(&mut c).unwrap();
+        assert!(email_prefs(&c, 2).unwrap().invites);
+    }
+
+    fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {
+        let at: Timestamp = format!("{at}Z").parse().unwrap();
+        assert!(add_comment(c, ev, guest, text, private, at).unwrap());
+    }
+
+    fn digests(c: &mut Connection, at: &str) -> Vec<(String, &'static str, Vec<String>)> {
+        let at: Timestamp = format!("{at}Z").parse().unwrap();
+        take_due_digests(c, at, &TimeZone::UTC)
+            .unwrap()
+            .into_iter()
+            .map(|(g, p, cs)| (g.name, p, cs.into_iter().map(|c| format!("{}: {}", c.author, c.content)).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn daily_digest_has_the_days_comments_others_wrote() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let mut p = email_prefs(&c, 2).unwrap();
+        p.digest = "daily".into();
+        set_email_prefs(&c, 2, &p).unwrap();
+        comment_at(&mut c, ev, 1, "Bring chairs?", false, "2099-05-01T10:00");
+        comment_at(&mut c, ev, 2, "Will do", false, "2099-05-01T11:00");
+        comment_at(&mut c, ev, 1, "Note to self", true, "2099-05-01T12:00");
+        assert!(digests(&mut c, "2099-05-02T07:00").is_empty(), "not before 8am");
+        let d = digests(&mut c, "2099-05-02T08:00");
+        assert_eq!(d, vec![("Ben".into(), "daily", vec!["Ines: Bring chairs?".into()])],
+                   "not his own comment, nor Ines's private one");
+        assert!(digests(&mut c, "2099-05-02T20:00").is_empty(), "once a day");
+        assert!(digests(&mut c, "2099-05-03T09:00").is_empty(), "nothing new, no email");
+        comment_at(&mut c, ev, 1, "Parking's out back", false, "2099-05-03T12:00");
+        assert!(digests(&mut c, "2099-05-03T13:00").is_empty(), "already done today");
+        assert_eq!(digests(&mut c, "2099-05-04T08:30")[0].2, vec!["Ines: Parking's out back".to_string()]);
+    }
+
+    #[test]
+    fn weekly_digest_goes_on_mondays_and_hosts_see_private_comments() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let mut p = email_prefs(&c, 1).unwrap();
+        p.digest = "weekly".into();
+        set_email_prefs(&c, 1, &p).unwrap();
+        comment_at(&mut c, ev, 2, "I'm allergic to nuts", true, "2099-05-01T10:00");
+        // 2099-05-04 is a Monday.
+        assert!(digests(&mut c, "2099-05-03T09:00").is_empty(), "Sunday");
+        assert_eq!(digests(&mut c, "2099-05-04T09:00")[0].2, vec!["Ben: I'm allergic to nuts".to_string()]);
+        comment_at(&mut c, ev, 2, "Running late", false, "2099-05-05T10:00");
+        assert!(digests(&mut c, "2099-05-08T09:00").is_empty(), "a week apart");
+        assert_eq!(digests(&mut c, "2099-05-11T09:00")[0].1, "weekly");
+        // Switching off and on again doesn't send a backlog.
+        comment_at(&mut c, ev, 2, "Old news", false, "2099-05-12T10:00");
+        set_email_prefs(&c, 1, &EmailPrefs { digest: "off".into(), ..p.clone() }).unwrap();
+        set_email_prefs(&c, 1, &EmailPrefs { digest: "daily".into(), ..p }).unwrap();
+        comment_at(&mut c, ev, 2, "Fresh", false, "2099-05-30T10:00");
+        assert_eq!(digests(&mut c, "2099-05-30T12:00")[0].2, vec!["Ben: Fresh".to_string()]);
     }
 
     #[test]

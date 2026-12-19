@@ -335,3 +335,71 @@ html[data-fw="nes"][data-effective="dark"] body {
 .rsvp-by {
     margin: 0.5rem 0;
 }
+
+/* "New since you looked" on the list and the party page. */
+.event-unseen a,
+.whats-new p {
+    font-weight: 600;
+}
+.whats-new {
+    margin: 0 0 1rem;
+    padding: 0.5rem 0.75rem;
+    border-left: 4px solid #3b6fb6;
+    background: color-mix(in srgb, #3b6fb6 10%, transparent);
+}
+.comment-new {
+    border-left: 3px solid #3b6fb6;
+    padding-left: 0.5rem;
+}
+
+/* A host's pinned announcement. */
+.announcement {
+    margin: 0.75rem 0;
+    padding: 0.5rem 0.75rem;
+    border: 2px solid #c98a00;
+    border-radius: 4px;
+    background: color-mix(in srgb, #c98a00 10%, transparent);
+}
+.announcement .comment-content {
+    white-space: pre-wrap;
+}
+.comments-older summary {
+    cursor: pointer;
+    margin: 0.5rem 0;
+}
+
+/* Who's bringing what. */
+.bring-list ul {
+    list-style: none;
+    padding: 0;
+}
+.bring-item {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+    align-items: center;
+    padding: 0.35rem 0;
+    border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+.bring-what {
+    font-weight: 600;
+    min-width: 8rem;
+}
+.bring-who {
+    flex: 1;
+}
+.bring-action {
+    margin: 0;
+}
+.bring-add input[type="text"],
+.rsvp-note textarea {
+    width: 100%;
+    box-sizing: border-box;
+}
+.rsvp-note > span {
+    display: block;
+}
+.guest-note {
+    font-size: 0.9em;
+    max-width: 18rem;
+}

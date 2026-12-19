@@ -114,6 +114,46 @@ pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<
     });
 }
 
+/// Emails a host's announcement to the party's guests who get change
+/// emails, except the host who posted it.
+pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String, text: String) {
+    if state.mailer.is_none() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let found = state
+            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, None, data::EmailKind::Changes)?)))
+            .await;
+        let (Some(event), recipients) = (match found {
+            Ok(f) => f,
+            Err(e) => return tracing::error!("couldn't look up announcement emails for event {event_id}: {e:#}"),
+        }) else {
+            return;
+        };
+        if event.cancelled {
+            return;
+        }
+        let mails = recipients
+            .into_iter()
+            .filter(|r| r.guest.id != author_id)
+            .map(|r| Mail {
+                to: r.guest.email.clone().unwrap_or_default(),
+                subject: format!("{}: news from {author}", event.title),
+                body: format!(
+                    "Hi {name},\n\n{author} posted this about {title}:\n\n{text}\n\n{details}\n{link}\n{footer}",
+                    name = r.guest.name,
+                    title = event.title,
+                    details = details(&event),
+                    link = link(&state, &r.guest, event.id),
+                    footer = footer(&state),
+                ),
+            })
+            .collect();
+        send_later(&state, mails);
+    });
+}
+
 /// Emails the people a change affects: a new time or place, a cancellation
 /// or a restore. Not plain edits (a new description or title), and not
 /// `actor`, who made the change (None: the admin, who is the default host).

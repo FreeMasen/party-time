@@ -13,8 +13,21 @@
 {% endblock %}
 
 {% block content %}
+{% if whats_new %}
+<section class="whats-new" role="status">
+    <p><strong>Since you last looked</strong> <span class="{{ cls.muted }}">({{ whats_new.since }})</span>:
+        {{ whats_new.parts | join("; ") }}.{% if whats_new.comments %} <a href="#comments">Read them</a>{% endif %}</p>
+</section>
+{% endif %}
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     {{ banner(invite, full=true) }}
+    {% for a in announcements | reverse %}
+    <aside class="announcement{% if a.new %} comment-new{% endif %}">
+        <p class="comment-meta"><strong>📌 From {% if a.mine %}you{% else %}{{ a.author }}{% endif %}</strong>
+            <span class="{{ cls.muted }}">· {{ a.submitted }}</span>{% if a.new %} <mark>New</mark>{% endif %}</p>
+        <p class="comment-content">{{ a.content }}</p>
+    </aside>
+    {% endfor %}
     <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
     {% if invite.is_host and not invite.over %}
     {% if invite.cancelled %}
@@ -35,6 +48,57 @@
     {% endif %}
 </article>
 
+{% if bring or not (invite.over or invite.cancelled) %}
+<section id="bring" class="bring-list">
+    <h2>Who's bringing what</h2>
+    {% if bring %}
+    <ul>
+        {% for b in bring %}
+        <li class="bring-item{% if not b.bringer %} bring-needed{% endif %}">
+            <span class="bring-what">{{ b.what }}</span>
+            <span class="bring-who">{% if b.mine %}<strong>You're bringing it</strong>{% elif b.bringer %}{{ b.bringer }}{% else %}<em>Still needed</em>{% endif %}</span>
+            {% if not (invite.over or invite.cancelled) %}
+            {% if not b.bringer %}
+            <form method="post" action="/events/{{ invite.id }}/bring/{{ b.id }}" class="bring-action">
+                <input type="hidden" name="action" value="claim" />
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">I'll bring it</button>
+            </form>
+            {% elif b.mine %}
+            <form method="post" action="/events/{{ invite.id }}/bring/{{ b.id }}" class="bring-action">
+                <input type="hidden" name="action" value="unclaim" />
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">I can't anymore</button>
+            </form>
+            {% endif %}
+            {% if b.removable %}
+            <form method="post" action="/events/{{ invite.id }}/bring/{{ b.id }}" class="bring-action">
+                <input type="hidden" name="action" value="remove" />
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">Remove</button>
+            </form>
+            {% endif %}
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p class="{{ cls.muted }}">Nothing on the list yet. Add what the party needs, or what you're bringing, so
+        nobody shows up with the fourth bag of ice.</p>
+    {% endif %}
+    {% if not (invite.over or invite.cancelled) %}
+    <form method="post" action="/events/{{ invite.id }}/bring" class="bring-add">
+        <label>
+            <span>Add to the list</span>
+            <input type="text" name="what" required maxlength="{{ max_bring }}" placeholder="Ice, chairs, a salad…" />
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="bringing" checked />
+            <span>I'm bringing it (untick if it's just needed)</span>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Add</button>
+    </form>
+    {% endif %}
+</section>
+{% endif %}
+
 {% if invite.is_host %}
 {#- Hosts only: everyone invited and how they answered. -#}
 <section id="guest-list" class="guest-list">
@@ -52,7 +116,7 @@
     <div class="guest-list-table">
         <table>
             <thead>
-                <tr><th scope="col">Guest</th><th scope="col">Answer</th><th scope="col">Answered</th></tr>
+                <tr><th scope="col">Guest</th><th scope="col">Answer</th><th scope="col">Answered</th><th scope="col">Note to you</th></tr>
             </thead>
             <tbody>
                 {% for row in guest_list.rows %}
@@ -67,6 +131,7 @@
                         {%- else %}<span class="{{ cls.muted }}">No reply</span>{% endif -%}
                     </td>
                     <td>{{ row.responded }}</td>
+                    <td class="guest-note">{{ row.note }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -110,6 +175,24 @@
         </label>
         <button type="submit" class="{{ cls.button }}">Invite</button>
     </form>
+    {% if hosted %}
+    <form id="invite-from" method="post" action="/events/{{ invite.id }}/invite-from" class="invite-form">
+        <h3>Invite the guests from another party you hosted</h3>
+        <label>
+            <span>Party</span>
+            <select name="from_event" required>
+                {% for h in hosted %}
+                <option value="{{ h.id }}">{{ h.title }} ({{ h.when }}): {{ h.to_invite }} not invited yet</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="only_yes" />
+            <span>Only the people who said yes</span>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Invite them</button>
+    </form>
+    {% endif %}
     {% endif %}
 </section>
 {% endif %}
@@ -147,11 +230,20 @@
 
 <section id="comments" class="comments">
     <h2>Comments</h2>
+    {% if folded %}
+    <details class="comments-older">
+        <summary>Show {{ folded }} older {{ "comment" if folded == 1 else "comments" }}</summary>
+    {% endif %}
     {% for comment in comments %}
-    <div class="comment{% if comment.private %} comment-private{% endif %}">
+    {% if folded and loop.index0 == folded %}
+    </details>
+    {% endif %}
+    <div class="comment{% if comment.private %} comment-private{% endif %}{% if comment.announcement %} comment-announcement{% endif %}{% if comment.new %} comment-new{% endif %}">
         <p class="comment-meta">
             <strong>{% if comment.mine %}You{% else %}{{ comment.author }}{% endif %}</strong>
             <span class="{{ cls.muted }}">· {{ comment.submitted }}</span>
+            {% if comment.announcement %}<mark>📌 Announcement</mark>{% endif %}
+            {% if comment.new %}<mark>New</mark>{% endif %}
             {% if comment.private %}
             <mark>Private: only {% if comment.mine %}you{% else %}{{ comment.author }}{% endif %} and the hosts can see this</mark>
             {% endif %}
@@ -170,6 +262,12 @@
             <input type="checkbox" class="{{ cls.checkbox }}" name="private" />
             <span>Private (only the hosts will see it)</span>
         </label>
+        {% if invite.is_host %}
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="announce" />
+            <span>Announcement: pin it to the top of the party and email it to everyone invited</span>
+        </label>
+        {% endif %}
         <button type="submit" class="{{ cls.button }}">Post comment</button>
     </form>
 </section>

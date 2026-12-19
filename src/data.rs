@@ -155,6 +155,25 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMP;
 -- off gets every kind off (once; the old column is then left alone).
 UPDATE guests SET email_invites = false, email_changes = false, email_reminders = false, email_requests = false,
     email_notifications = true WHERE email_notifications = false;
+
+-- A host's comment can be an announcement: pinned at the top of the party
+-- and emailed to the guests.
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS announcement BOOLEAN DEFAULT false;
+-- A note to the hosts with an RSVP ('no nuts, please'); only hosts see it.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
+-- When the guest last opened the party's page, for 'new since you looked'.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS seen_at TIMESTAMP;
+-- Who's bringing what: things the party needs, and who said they'd bring
+-- them (NULL: nobody yet).
+CREATE SEQUENCE IF NOT EXISTS bring_items_id_seq;
+CREATE TABLE IF NOT EXISTS bring_items (
+    id         BIGINT PRIMARY KEY DEFAULT nextval('bring_items_id_seq'),
+    event_id   BIGINT NOT NULL,
+    what       VARCHAR NOT NULL,
+    added_by   BIGINT NOT NULL,
+    bringer    BIGINT,
+    created_at TIMESTAMP NOT NULL
+);
 -- When the day-before reminder went out (UTC). Cleared when the time moves.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP;
 
@@ -622,6 +641,8 @@ pub struct GuestInvite {
     pub counts: RsvpCounts,
     /// This guest is one of the event's hosts.
     pub is_host: bool,
+    /// Their note to the hosts with their RSVP.
+    pub host_note: String,
 }
 
 /// How many invitees have answered each way.
@@ -645,6 +666,8 @@ pub struct Rsvp {
     /// Who they're bringing (only when they said yes).
     pub plus_ones: i64,
     pub plus_one_names: String,
+    /// Their note to the hosts.
+    pub host_note: String,
 }
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
@@ -925,6 +948,105 @@ pub fn host_invite(
     Ok(HostInviteOutcome::Done(done))
 }
 
+/// Another party this host hosted, to invite its guests from.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostedParty {
+    pub id: i64,
+    pub title: String,
+    pub starts_at: DateTime,
+    /// Its guests (not hosts) who aren't invited to the party at hand yet.
+    pub to_invite: i64,
+}
+
+/// The other parties `host_id` hosted, newest first, that have guests not
+/// yet invited to `event_id`.
+pub fn hosted_parties(c: &Connection, host_id: i64, event_id: i64) -> anyhow::Result<Vec<HostedParty>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT e.id, e.title, strftime(e.starts_at, {SQL_ISO}), \
+            (SELECT count(*) FROM invitations g WHERE g.event_id = e.id AND NOT coalesce(g.host, false) \
+               AND g.guest_id NOT IN (SELECT guest_id FROM invitations WHERE event_id = ?)) AS n \
+         FROM invitations h JOIN events e ON e.id = h.event_id \
+         WHERE h.guest_id = ? AND coalesce(h.host, false) AND e.id <> ? AND n > 0 \
+         ORDER BY e.starts_at DESC, e.id DESC LIMIT 30"
+    ))?;
+    let rows = stmt.query_map(params![event_id, host_id, event_id], |r| {
+        Ok(HostedParty {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            starts_at: parse_datetime(r, 2)?.unwrap_or(DateTime::MIN),
+            to_invite: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Invites the guests of another party `host_id` hosted (only those who
+/// said yes, with `only_yes`) to `event_id`, which they also host.
+pub fn host_invite_from(
+    c: &mut Connection,
+    event_id: i64,
+    host_id: i64,
+    from_event: i64,
+    only_yes: bool,
+    now: DateTime,
+) -> anyhow::Result<HostInviteOutcome> {
+    let hosted: bool = c.query_row(
+        "SELECT count(*) > 0 FROM invitations WHERE event_id = ? AND guest_id = ? AND coalesce(host, false)",
+        [from_event, host_id],
+        |r| r.get(0),
+    )?;
+    if !hosted {
+        return Ok(HostInviteOutcome::NotHost);
+    }
+    let ids: Vec<i64> = {
+        let mut stmt = c.prepare(
+            "SELECT guest_id FROM invitations WHERE event_id = ? AND NOT coalesce(host, false) \
+               AND (NOT ? OR response = 'yes') ORDER BY guest_id",
+        )?;
+        stmt.query_map(params![from_event, only_yes], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    host_invite_ids(c, event_id, host_id, &ids, now)
+}
+
+/// Invites existing guests by ID on behalf of one of the event's hosts.
+fn host_invite_ids(
+    c: &mut Connection,
+    event_id: i64,
+    host_id: i64,
+    ids: &[i64],
+    now: DateTime,
+) -> anyhow::Result<HostInviteOutcome> {
+    let t = c.transaction()?;
+    let state: Option<(bool, bool, bool)> = t
+        .query_row(
+            &format!(
+                "SELECT coalesce(i.host, false), e.cancelled_at IS NOT NULL, {OVER_AT} <= CAST(? AS TIMESTAMP) \
+                 FROM invitations i JOIN events e ON e.id = i.event_id \
+                 WHERE i.event_id = ? AND i.guest_id = ?"
+            ),
+            params![now.to_string(), event_id, host_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match state {
+        None | Some((false, _, _)) => return Ok(HostInviteOutcome::NotHost),
+        Some((true, cancelled, over)) if cancelled || over => return Ok(HostInviteOutcome::Closed),
+        Some(_) => {}
+    }
+    let mut done = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Some(guest) = get_guest(&t, id)? else { continue };
+        let inserted = t.execute(
+            "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at, invited_by) \
+             VALUES (?, ?, CAST(? AS TIMESTAMP), ?)",
+            params![event_id, guest.id, utc_civil(crate::clock::now()).to_string(), host_id],
+        )?;
+        done.push(HostInvited { guest, created: false, already_invited: inserted == 0 });
+    }
+    t.commit()?;
+    Ok(HostInviteOutcome::Done(done))
+}
+
 /// One guest to import: matched by ID, then email, then (unique) name, and
 /// created when nothing matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1085,6 +1207,7 @@ fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
         is_host: r.get(EVENT_COL_COUNT + 4)?,
         plus_ones: r.get(EVENT_COL_COUNT + 6)?,
         plus_one_names: r.get(EVENT_COL_COUNT + 7)?,
+        host_note: r.get(EVENT_COL_COUNT + 8)?,
     })
 }
 
@@ -1103,7 +1226,7 @@ fn guest_invite_cols() -> String {
         "{}, i.response, {}, {}, {}, coalesce(i.host, false), \
          (SELECT CAST(coalesce(sum(x.plus_ones), 0) AS BIGINT) FROM invitations x \
            WHERE x.event_id = e.id AND x.response = 'yes'), \
-         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, '')",
+         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, ''), coalesce(i.host_note, '')",
         event_cols(),
         count("yes"),
         count("no"),
@@ -1193,7 +1316,12 @@ pub struct RsvpAnswer<'a> {
     pub response: &'a str,
     pub plus_ones: i64,
     pub plus_one_names: &'a str,
+    /// A note to the hosts (whatever the answer); `None` leaves it as it is.
+    pub host_note: Option<&'a str>,
 }
+
+/// The longest note to the hosts with an RSVP.
+pub const MAX_HOST_NOTE_CHARS: usize = 500;
 
 /// Records a guest's answer, unless the event is cancelled or has been
 /// over for longer than `grace` at `now`.
@@ -1230,8 +1358,17 @@ pub fn set_rsvp(
         Some((false, false, _)) => {
             t.execute(
                 "UPDATE invitations SET response = ?, responded_at = CAST(? AS TIMESTAMPTZ), \
-                 plus_ones = ?, plus_one_names = ? WHERE event_id = ? AND guest_id = ?",
-                params![answer.response, crate::clock::now().to_string(), plus_ones, names, event_id, guest_id],
+                 plus_ones = ?, plus_one_names = ?, host_note = coalesce(?, host_note) \
+                 WHERE event_id = ? AND guest_id = ?",
+                params![
+                    answer.response,
+                    crate::clock::now().to_string(),
+                    plus_ones,
+                    names,
+                    answer.host_note.map(str::trim),
+                    event_id,
+                    guest_id
+                ],
             )?;
             RsvpOutcome::Saved
         }
@@ -1243,7 +1380,7 @@ pub fn set_rsvp(
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
         &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), epoch_us(i.responded_at), \
-         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, '') \
+         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, ''), coalesce(i.host_note, '') \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
          WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name, g.id"),
     )?;
@@ -1256,6 +1393,7 @@ pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<
             responded_at: micros.and_then(|us| Timestamp::from_microsecond(us).ok()),
             plus_ones: r.get(GUEST_COL_COUNT + 3)?,
             plus_one_names: r.get(GUEST_COL_COUNT + 4)?,
+            host_note: r.get(GUEST_COL_COUNT + 5)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -1272,12 +1410,14 @@ pub struct Comment {
     pub content: String,
     /// Visible only to the author and the host.
     pub private: bool,
+    /// A host's announcement, pinned at the top of the party.
+    pub announcement: bool,
 }
 
 fn comment_select() -> String {
     format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
-                c.content, c.private \
+                c.content, c.private, coalesce(c.announcement, false) \
          FROM comments c JOIN guests g ON g.id = c.guest_id"
     )
 }
@@ -1297,35 +1437,221 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
         created_at,
         content: r.get(5)?,
         private: r.get(6)?,
+        announcement: r.get(7)?,
     })
 }
 
 /// Adds a comment from an invited guest. Returns false if they aren't
 /// invited to the event.
+/// What `add_comment` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentAdded {
+    /// Not invited: nothing added.
+    NotInvited,
+    /// Added; `announcement` if it went up as one (only hosts' do).
+    Added { id: i64, announcement: bool },
+}
+
+/// Adds a comment. `announce` makes a host's comment an announcement
+/// (ignored for anyone else, and for private comments).
 pub fn add_comment(
     c: &mut Connection,
     event_id: i64,
     guest_id: i64,
     content: &str,
     private: bool,
+    announce: bool,
+    now: Timestamp,
+) -> anyhow::Result<CommentAdded> {
+    let t = c.transaction()?;
+    let invite: Option<bool> = t
+        .query_row(
+            "SELECT coalesce(host, false) FROM invitations WHERE event_id = ? AND guest_id = ?",
+            [event_id, guest_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(is_host) = invite else {
+        return Ok(CommentAdded::NotInvited);
+    };
+    let announcement = announce && is_host && !private;
+    let id: i64 = t.query_row(
+        "INSERT INTO comments (event_id, guest_id, created_at, content, private, announcement) \
+         VALUES (?, ?, CAST(? AS TIMESTAMP), ?, ?, ?) RETURNING id",
+        params![event_id, guest_id, utc_civil(now).to_string(), content, private, announcement],
+        |r| r.get(0),
+    )?;
+    t.commit()?;
+    Ok(CommentAdded::Added { id, announcement })
+}
+
+/// Announcements on these events, oldest first, for calendars.
+pub fn announcements(c: &Connection, event_ids: &[i64]) -> anyhow::Result<Vec<Comment>> {
+    if event_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; event_ids.len()].join(", ");
+    let mut stmt = c.prepare(&format!(
+        "{} WHERE c.event_id IN ({placeholders}) AND coalesce(c.announcement, false) ORDER BY c.created_at, c.id",
+        comment_select()
+    ))?;
+    let rows = stmt.query_map(duckdb::params_from_iter(event_ids.iter()), comment_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Something on a party's "who's bringing what" list.
+#[derive(Debug, Clone, Serialize)]
+pub struct BringItem {
+    pub id: i64,
+    pub what: String,
+    pub added_by: i64,
+    /// Who said they'd bring it, if anyone has.
+    pub bringer: Option<i64>,
+    pub bringer_name: Option<String>,
+    pub created_at: Timestamp,
+}
+
+/// The longest item on a bring list, and the most items one party can have.
+pub const MAX_BRING_CHARS: usize = 100;
+pub const MAX_BRING_ITEMS: i64 = 60;
+
+pub fn bring_items(c: &Connection, event_id: i64) -> anyhow::Result<Vec<BringItem>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT b.id, b.what, b.added_by, b.bringer, g.name, strftime(b.created_at, {SQL_ISO}) \
+         FROM bring_items b LEFT JOIN guests g ON g.id = b.bringer \
+         WHERE b.event_id = ? ORDER BY b.id"
+    ))?;
+    let rows = stmt.query_map([event_id], |r| {
+        let created = parse_datetime(r, 5)?
+            .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|z| z.timestamp())
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        Ok(BringItem {
+            id: r.get(0)?,
+            what: r.get(1)?,
+            added_by: r.get(2)?,
+            bringer: r.get(3)?,
+            bringer_name: r.get(4)?,
+            created_at: created,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A change to a party's bring list.
+pub enum BringAction<'a> {
+    /// Add something; `bringing` if the guest is bringing it themselves.
+    Add { what: &'a str, bringing: bool },
+    /// "I'll bring it" (only if nobody has said so yet).
+    Claim(i64),
+    /// "Not anymore" (only their own).
+    Unclaim(i64),
+    /// Take it off the list (whoever added it, or a host).
+    Remove(i64),
+}
+
+/// Changes a bring list. False when the guest isn't invited, the party is
+/// cancelled, the list is full, or the action isn't theirs to take.
+pub fn bring(
+    c: &mut Connection,
+    event_id: i64,
+    guest_id: i64,
+    action: BringAction<'_>,
     now: Timestamp,
 ) -> anyhow::Result<bool> {
     let t = c.transaction()?;
-    let invited: bool = t.query_row(
-        "SELECT count(*) > 0 FROM invitations WHERE event_id = ? AND guest_id = ?",
-        [event_id, guest_id],
-        |r| r.get(0),
-    )?;
-    if !invited {
+    let state: Option<(bool, bool)> = t
+        .query_row(
+            "SELECT coalesce(i.host, false), e.cancelled_at IS NOT NULL \
+             FROM invitations i JOIN events e ON e.id = i.event_id WHERE i.event_id = ? AND i.guest_id = ?",
+            [event_id, guest_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((is_host, false)) = state else {
         return Ok(false);
-    }
+    };
+    let changed = match action {
+        BringAction::Add { what, bringing } => {
+            let what = what.trim();
+            let count: i64 =
+                t.query_row("SELECT count(*) FROM bring_items WHERE event_id = ?", [event_id], |r| r.get(0))?;
+            if what.is_empty() || what.chars().count() > MAX_BRING_CHARS || count >= MAX_BRING_ITEMS {
+                false
+            } else {
+                t.execute(
+                    "INSERT INTO bring_items (event_id, what, added_by, bringer, created_at) \
+                     VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP))",
+                    params![event_id, what, guest_id, bringing.then_some(guest_id), utc_civil(now).to_string()],
+                )? == 1
+            }
+        }
+        BringAction::Claim(id) => {
+            t.execute(
+                "UPDATE bring_items SET bringer = ? WHERE id = ? AND event_id = ? AND bringer IS NULL",
+                params![guest_id, id, event_id],
+            )? == 1
+        }
+        BringAction::Unclaim(id) => {
+            t.execute(
+                "UPDATE bring_items SET bringer = NULL WHERE id = ? AND event_id = ? AND bringer = ?",
+                params![id, event_id, guest_id],
+            )? == 1
+        }
+        BringAction::Remove(id) => {
+            t.execute(
+                "DELETE FROM bring_items WHERE id = ? AND event_id = ? AND (added_by = ? OR ?)",
+                params![id, event_id, guest_id, is_host],
+            )? == 1
+        }
+    };
+    t.commit()?;
+    Ok(changed)
+}
+
+/// Records that the guest opened the party's page at `now`, and returns
+/// when they last had (None: never).
+pub fn mark_seen(c: &mut Connection, guest_id: i64, event_id: i64, now: Timestamp) -> anyhow::Result<Option<Timestamp>> {
+    let t = c.transaction()?;
+    let before: Option<String> = t
+        .query_row(
+            &format!("SELECT strftime(seen_at, {SQL_ISO}) FROM invitations WHERE guest_id = ? AND event_id = ?"),
+            [guest_id, event_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     t.execute(
-        "INSERT INTO comments (event_id, guest_id, created_at, content, private) \
-         VALUES (?, ?, CAST(? AS TIMESTAMP), ?, ?)",
-        params![event_id, guest_id, utc_civil(now).to_string(), content, private],
+        "UPDATE invitations SET seen_at = CAST(? AS TIMESTAMP) WHERE guest_id = ? AND event_id = ?",
+        params![utc_civil(now).to_string(), guest_id, event_id],
     )?;
     t.commit()?;
-    Ok(true)
+    Ok(before
+        .and_then(|s| s.parse::<DateTime>().ok())
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+        .map(|z| z.timestamp()))
+}
+
+/// For the party list: per event, how many comments the guest can see that
+/// others wrote since they last opened it (all of them if they never have),
+/// and whether the party changed (time, place, cancelled) since then.
+pub fn unseen(c: &Connection, guest_id: i64, event_ids: &[i64]) -> anyhow::Result<std::collections::HashMap<i64, (i64, bool)>> {
+    if event_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = vec!["?"; event_ids.len()].join(", ");
+    let mut stmt = c.prepare(&format!(
+        "SELECT i.event_id, \
+            (SELECT count(*) FROM comments cm WHERE cm.event_id = i.event_id AND cm.guest_id <> i.guest_id \
+               AND cm.created_at > coalesce(i.seen_at, TIMESTAMP '1970-01-01') \
+               AND (NOT cm.private OR coalesce(i.host, false))), \
+            i.seen_at IS NOT NULL AND EXISTS (SELECT 1 FROM event_changes ch WHERE ch.event_id = i.event_id \
+               AND ch.changed_at > i.seen_at) \
+         FROM invitations i WHERE i.guest_id = ? AND i.event_id IN ({placeholders})"
+    ))?;
+    let args = std::iter::once(guest_id).chain(event_ids.iter().copied());
+    let rows = stmt.query_map(duckdb::params_from_iter(args), |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Comments on `event_ids` that `guest_id` may see: every public comment,
@@ -2920,26 +3246,27 @@ pub struct FeedComment {
     pub event_title: String,
 }
 
-/// The most recent comments the guest may see, on any event they're invited
-/// to: public ones, their own private ones, and all private ones on events
-/// they host (the same rule as `comments_visible_to`). Newest first.
+/// The most recent comments by others the guest may see, on any event
+/// they're invited to: public ones, and private ones on events they host.
+/// Not their own: a feed is for news, and they know what they said. Newest
+/// first.
 pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<FeedComment>> {
     // Same leading columns as `comment_select`, so `comment_from_row` reads them.
     let mut stmt = c.prepare(&format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
-                c.content, c.private, e.title \
+                c.content, c.private, coalesce(c.announcement, false), e.title \
          FROM comments c \
          JOIN guests g ON g.id = c.guest_id \
          JOIN events e ON e.id = c.event_id \
          WHERE c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
+           AND c.guest_id <> ? \
            AND (NOT c.private \
-                OR c.guest_id = ? \
                 OR EXISTS (SELECT 1 FROM invitations h \
                            WHERE h.event_id = c.event_id AND h.guest_id = ? AND h.host)) \
          ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
     ))?;
     let rows = stmt.query_map(params![guest_id, guest_id, guest_id, limit], |r| {
-        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(7)? })
+        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(8)? })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -3336,7 +3663,7 @@ mod plus_one_tests {
 
     fn rsvp(c: &mut Connection, event: i64, response: &str, n: i64, names: &str) -> RsvpOutcome {
         let now: DateTime = "2099-01-01T00:00".parse().unwrap();
-        let answer = RsvpAnswer { response, plus_ones: n, plus_one_names: names };
+        let answer = RsvpAnswer { response, plus_ones: n, plus_one_names: names, host_note: None };
         set_rsvp(c, event, 2, &answer, now, jiff::SignedDuration::ZERO).unwrap()
     }
 
@@ -3516,9 +3843,126 @@ mod notification_tests {
         assert!(email_prefs(&c, 2).unwrap().invites);
     }
 
+    fn now() -> Timestamp {
+        "2099-05-01T12:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn only_hosts_announce() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let ben = add_comment(&mut c, ev, 2, "Hear ye", false, true, now()).unwrap();
+        assert!(matches!(ben, CommentAdded::Added { announcement: false, .. }), "Ben isn't a host");
+        let ines = add_comment(&mut c, ev, 1, "Bring a coat", false, true, now()).unwrap();
+        assert!(matches!(ines, CommentAdded::Added { announcement: true, .. }));
+        let private = add_comment(&mut c, ev, 1, "Secret", true, true, now()).unwrap();
+        assert!(matches!(private, CommentAdded::Added { announcement: false, .. }), "private isn't announced");
+        let a = announcements(&c, &[ev]).unwrap();
+        assert_eq!(a.iter().map(|x| x.content.as_str()).collect::<Vec<_>>(), vec!["Bring a coat"]);
+        assert_eq!(add_comment(&mut c, ev, 99, "Hi", false, false, now()).unwrap(), CommentAdded::NotInvited);
+    }
+
+    #[test]
+    fn host_note_rides_the_rsvp() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
+        let grace = jiff::SignedDuration::from_hours(1);
+        let answer = RsvpAnswer { response: "yes", plus_ones: 0, plus_one_names: "", host_note: Some(" No nuts ") };
+        set_rsvp(&mut c, ev, 2, &answer, at, grace).unwrap();
+        // The list's form doesn't carry the note, and leaves it alone.
+        let answer = RsvpAnswer { response: "maybe", plus_ones: 0, plus_one_names: "", host_note: None };
+        set_rsvp(&mut c, ev, 2, &answer, at, grace).unwrap();
+        assert_eq!(guest_invitation(&mut c, 2, ev).unwrap().unwrap().host_note, "No nuts");
+        let rows = rsvps_for_event(&mut c, ev).unwrap();
+        assert_eq!(rows.iter().find(|r| r.guest.id == 2).unwrap().host_note, "No nuts");
+    }
+
+    #[test]
+    fn bring_list_rules() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let add = |c: &mut Connection, who, what, bringing| {
+            bring(c, ev, who, BringAction::Add { what, bringing }, now()).unwrap()
+        };
+        assert!(add(&mut c, 2, "Ice", false));
+        assert!(add(&mut c, 2, "Chips", true));
+        assert!(!add(&mut c, 2, "  ", true), "nothing to add");
+        assert!(!add(&mut c, 99, "Cake", true), "not invited");
+        let items = bring_items(&c, ev).unwrap();
+        let (ice, chips) = (items[0].id, items[1].id);
+        assert_eq!(items[1].bringer_name.as_deref(), Some("Ben"));
+        assert!(bring(&mut c, ev, 1, BringAction::Claim(ice), now()).unwrap());
+        assert!(!bring(&mut c, ev, 2, BringAction::Claim(ice), now()).unwrap(), "Ines has it");
+        assert!(!bring(&mut c, ev, 2, BringAction::Unclaim(ice), now()).unwrap(), "not Ben's to drop");
+        assert!(bring(&mut c, ev, 1, BringAction::Unclaim(ice), now()).unwrap());
+        assert!(bring(&mut c, ev, 1, BringAction::Remove(chips), now()).unwrap(), "hosts can remove anything");
+        assert!(!bring(&mut c, ev, 2, BringAction::Remove(chips), now()).unwrap(), "already gone");
+        set_cancelled(&mut c, ev, true, "").unwrap();
+        assert!(!add(&mut c, 2, "Cups", true), "cancelled");
+    }
+
+    #[test]
+    fn seen_and_unseen() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        comment_at(&mut c, ev, 1, "First", false, "2099-05-01T10:00");
+        comment_at(&mut c, ev, 1, "Hosts only", true, "2099-05-01T10:30");
+        comment_at(&mut c, ev, 2, "Mine", false, "2099-05-01T10:45");
+        assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev], (1, false), "never opened: Ines's public one");
+        let t = |s: &str| format!("{s}Z").parse::<Timestamp>().unwrap();
+        assert_eq!(mark_seen(&mut c, 2, ev, t("2099-05-01T11:00")).unwrap(), None);
+        assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev], (0, false));
+        comment_at(&mut c, ev, 1, "Second", false, "2099-05-01T12:00");
+        let edit = EventEdit { location: Some("The park".into()), ..Default::default() };
+        edit_event(&mut c, ev, &edit).unwrap();
+        // Changes are stamped with the real clock; put this one in the test's time.
+        c.execute("UPDATE event_changes SET changed_at = TIMESTAMP '2099-05-01 12:30:00'", []).unwrap();
+        assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev], (1, true));
+        assert_eq!(mark_seen(&mut c, 2, ev, t("2099-05-01T13:00")).unwrap(), Some(t("2099-05-01T11:00")));
+    }
+
+    #[test]
+    fn invite_the_guests_of_another_party_you_hosted() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        c.execute(
+            "INSERT INTO guests (id, name, email, token, feed_token) VALUES (3, 'Sam', 'sam@example.test', 'a', 'b')",
+            [],
+        )
+        .unwrap();
+        invite_in(&c, ev, 3).unwrap();
+        c.execute("UPDATE invitations SET response = 'no' WHERE guest_id = 3", []).unwrap();
+        let new = NewEventRow {
+            title: "Picnic",
+            starts_at: "2099-06-01T12:00".parse().unwrap(),
+            ends_at: None,
+            location: "",
+            description: "",
+            plus_one_limit: 0,
+            rsvp_by: None,
+            host_ids: &[1],
+            created_by: None,
+        };
+        let CreateEvent::Created(picnic) = create_event(&mut c, new).unwrap() else { panic!() };
+        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
+        let hosted = hosted_parties(&c, 1, picnic.id).unwrap();
+        assert_eq!((hosted.len(), hosted[0].id, hosted[0].to_invite), (1, ev, 2));
+        assert!(matches!(host_invite_from(&mut c, picnic.id, 2, ev, false, at).unwrap(), HostInviteOutcome::NotHost));
+        let HostInviteOutcome::Done(done) = host_invite_from(&mut c, picnic.id, 1, ev, true, at).unwrap() else {
+            panic!()
+        };
+        assert_eq!(done.iter().map(|d| d.guest.name.as_str()).collect::<Vec<_>>(), vec!["Ben"], "only the yes");
+        assert_eq!(hosted_parties(&c, 1, picnic.id).unwrap()[0].to_invite, 1, "Sam's left");
+    }
+
+    #[test]
+    fn feed_leaves_out_your_own_comments() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        comment_at(&mut c, ev, 1, "From Ines", false, "2099-05-01T10:00");
+        comment_at(&mut c, ev, 2, "From Ben", false, "2099-05-01T11:00");
+        let feed: Vec<String> = feed_comments(&mut c, 2, 10).unwrap().into_iter().map(|f| f.comment.content).collect();
+        assert_eq!(feed, vec!["From Ines"]);
+    }
+
     fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {
         let at: Timestamp = format!("{at}Z").parse().unwrap();
-        assert!(add_comment(c, ev, guest, text, private, at).unwrap());
+        assert!(matches!(add_comment(c, ev, guest, text, private, false, at).unwrap(), CommentAdded::Added { .. }));
     }
 
     fn digests(c: &mut Connection, at: &str) -> Vec<(String, &'static str, Vec<String>)> {

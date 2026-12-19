@@ -50,8 +50,11 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
+        .route("/events/{id}/bring", post(bring_add))
+        .route("/events/{id}/bring/{item}", post(bring_change))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
         .route("/events/{id}/invite", post(host_invite))
+        .route("/events/{id}/invite-from", post(host_invite_from))
         .route("/events/{id}/ask-invite", post(ask_invite))
         .route("/events/{id}/requests/{request}/invite", post(invite_requested))
         .route("/events/{id}/requests/{request}/decline", post(decline_requested))
@@ -794,6 +797,12 @@ struct InviteView {
     plus_one_limit: i64,
     plus_ones: i64,
     plus_one_names: String,
+    /// Their note to the hosts.
+    host_note: String,
+    /// On the list: comments by others since they last opened the party,
+    /// and whether its time or place changed since then.
+    unseen_comments: i64,
+    changed_since_seen: bool,
     over: bool,
     #[serde(skip)]
     over_at: DateTime,
@@ -945,6 +954,9 @@ impl InviteView {
             counts: invite.counts,
             plus_ones: invite.plus_ones,
             plus_one_names: invite.plus_one_names,
+            host_note: invite.host_note,
+            unseen_comments: 0,
+            changed_since_seen: false,
             just_saved: false,
             rsvp_by: e.rsvp_by.map(|d| describe_when(d, None)),
             rsvp_by_passed: e.rsvp_by.is_some_and(|d| d <= now),
@@ -961,6 +973,10 @@ struct CommentView {
     submitted: String,
     content: String,
     private: bool,
+    /// A host's announcement.
+    announcement: bool,
+    /// Written by someone else since the guest last opened the page.
+    new: bool,
 }
 
 fn invite_views(
@@ -998,8 +1014,10 @@ pub(crate) fn describe_hosts(hosts: &[String], viewer_name: &str, viewer_is_host
 }
 
 impl CommentView {
-    fn new(c: data::Comment, viewer_id: i64, tz: &TimeZone) -> Self {
+    fn new(c: data::Comment, viewer_id: i64, tz: &TimeZone, since: Option<Timestamp>) -> Self {
         Self {
+            new: c.guest_id != viewer_id && since.is_some_and(|s| c.created_at > s),
+            announcement: c.announcement,
             mine: c.guest_id == viewer_id,
             submitted: c
                 .created_at
@@ -1085,9 +1103,12 @@ async fn events(State(state): State<AppState>, jar: CookieJar, Query(q): Query<S
             // A zero-size page still reports whether any past events exist.
             let has_past = data::past_invitations(c, guest_id, cutoff, 0, 0)?.has_more;
             let changes = changes_for(c, &recent)?;
-            Ok((recent, has_past, changes))
+            let ids: Vec<i64> = recent.iter().map(|i| i.event.id).collect();
+            let unseen = data::unseen(c, guest_id, &ids)?;
+            Ok((recent, has_past, (changes, unseen)))
         })
         .await?;
+    let (changes, unseen) = changes;
     // Upcoming events go first, soonest first. Events that ended this week
     // start the "past" section, newest first, so they line up with the
     // lazily loaded older ones that follow.
@@ -1095,6 +1116,10 @@ async fn events(State(state): State<AppState>, jar: CookieJar, Query(q): Query<S
         .into_iter()
         .map(|mut i| {
             i.just_saved = q.saved == Some(i.id);
+            if let Some(&(comments, changed)) = unseen.get(&i.id) {
+                i.unseen_comments = comments;
+                i.changed_since_seen = changed;
+            }
             i
         })
         .partition(|i| i.over);
@@ -1184,11 +1209,15 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
     }
     for fc in comments {
         let c = fc.comment;
-        let who = if c.guest_id == guest.id { "You".to_string() } else { c.author.clone() };
+        let who = c.author.clone();
         let private = if c.private { " (private)" } else { "" };
         entries.push(FeedEntry {
             id: format!("{tag}:comment:{}", c.id),
-            title: format!("{who} commented on {}{private}", fc.event_title),
+            title: if c.announcement {
+                format!("{who} announced, for {}", fc.event_title)
+            } else {
+                format!("{who} commented on {}{private}", fc.event_title)
+            },
             updated: c.created_at.to_string(),
             sort_key: c.created_at,
             link: format!("{base}/events/{}#comments", c.event_id),
@@ -1305,10 +1334,12 @@ async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Re
                 return Ok(None);
             };
             let invites = data::calendar_invitations(c, guest.id)?;
-            Ok(Some((guest, invites)))
+            let ids: Vec<i64> = invites.iter().map(|i| i.event.id).collect();
+            let announcements = data::announcements(c, &ids)?;
+            Ok(Some((guest, (invites, announcements))))
         })
         .await?;
-    let Some((guest, invites)) = found else {
+    let Some((guest, (invites, announcements))) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let base = &state.public_url;
@@ -1324,6 +1355,14 @@ async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Re
             url: format!("{base}/events/{}", i.event.id),
             plus_ones: i.plus_ones,
             plus_one_names: &i.plus_one_names,
+            announcements: announcements
+                .iter()
+                .filter(|a| a.event_id == i.event.id)
+                .map(|a| {
+                    let day = a.created_at.to_zoned_datetime(state.tz.clone()).strftime("%b %-d");
+                    format!("{}, {day}: {}", a.author, a.content.replace('\n', " "))
+                })
+                .collect(),
         })
         .collect();
     let ics = crate::ical::Calendar {
@@ -1418,6 +1457,8 @@ async fn event_page(
                 return Ok(None);
             };
             let comments = data::comments_visible_to(c, guest_id, &[event_id])?;
+            let since = data::mark_seen(c, guest_id, event_id, crate::clock::now())?;
+            let bring = (data::bring_items(c, event_id)?, if invite.is_host { data::hosted_parties(c, guest_id, event_id)? } else { Vec::new() });
             // Only hosts see who else is invited and how they answered.
             let guest_list = if invite.is_host { data::rsvps_for_event(c, event_id)? } else { Vec::new() };
             let changes = data::banner_changes(c, &[event_id])?;
@@ -1427,19 +1468,33 @@ async fn event_page(
             } else {
                 data::my_invite_requests(c, event_id, guest_id)?
             };
-            Ok(Some((invite, comments, guest_list, changes, requests)))
+            Ok(Some((invite, comments, guest_list, changes, requests, since, bring)))
         })
         .await?;
-    let Some((invite, comments, guest_list, changes, requests)) = found else {
+    let Some((invite, comments, guest_list, changes, requests, since, (bring, hosted))) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
+    let hosted: Vec<_> = hosted
+        .into_iter()
+        .map(|h| minijinja::context! { id => h.id, title => h.title, when => h.starts_at.strftime("%b %-d, %Y").to_string(), to_invite => h.to_invite })
+        .collect();
     let now = state.now();
     let limit = invite.event.plus_one_limit;
     let description_html = render_markdown(&invite.event.description);
+    let is_host = invite.is_host;
+    let whats_new = since.map(|since| WhatsNew::new(since, guest_id, &comments, &changes, &guest_list, &bring, &state.tz));
     let comments: Vec<CommentView> = comments
         .into_iter()
-        .map(|c| CommentView::new(c, guest_id, &state.tz))
+        .map(|c| CommentView::new(c, guest_id, &state.tz, since))
         .collect();
+    let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
+    // A long thread shows its newest comments (and any new since they last
+    // looked); the older ones fold away.
+    let shown = comments.len().saturating_sub(
+        comments.iter().position(|c| c.new).map_or(COMMENTS_SHOWN, |first| (comments.len() - first).max(COMMENTS_SHOWN)),
+    );
+    let folded = if comments.len() > COMMENTS_FOLD_OVER { shown } else { 0 };
+    let bring: Vec<BringView> = bring.into_iter().map(|b| BringView::new(b, guest_id, is_host)).collect();
     render(
         &state,
         "event.html",
@@ -1447,7 +1502,14 @@ async fn event_page(
             guest => Serde(&guest),
             invite => Serde(InviteView { just_saved: q.saved == Some(event_id), ..InviteView::new(invite, &guest.name, now.datetime(), &changes, &state) }),
             description_html => minijinja::Value::from_safe_string(description_html),
-            comments => Serde(comments),
+            announcements => Serde(&announcements),
+            folded => folded,
+            comments => Serde(&comments),
+            whats_new => Serde(whats_new),
+            bring => Serde(bring),
+            hosted => hosted,
+            max_bring => data::MAX_BRING_CHARS,
+            max_host_note => data::MAX_HOST_NOTE_CHARS,
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
             requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
             max_name => MAX_NAME_CHARS,
@@ -1479,6 +1541,182 @@ impl RequestView {
             outcome: r.outcome.clone().unwrap_or_default(),
         }
     }
+}
+
+/// Threads longer than this fold their older comments away, leaving the
+/// newest `COMMENTS_SHOWN` (or everything new since the guest last looked).
+const COMMENTS_FOLD_OVER: usize = 8;
+const COMMENTS_SHOWN: usize = 5;
+
+/// "Since you last looked": what happened on the party since the guest last
+/// opened its page.
+#[derive(Serialize)]
+struct WhatsNew {
+    /// "Mar 3 at 6:05 PM".
+    since: String,
+    /// "the time changed", "Ben and Ana answered", "3 new comments", ...
+    parts: Vec<String>,
+    comments: usize,
+}
+
+impl WhatsNew {
+    fn new(
+        since: Timestamp,
+        viewer: i64,
+        comments: &[data::Comment],
+        changes: &[data::EventChange],
+        guest_list: &[data::Rsvp],
+        bring: &[data::BringItem],
+        tz: &TimeZone,
+    ) -> Option<Self> {
+        let mut what = Vec::new();
+        for ch in changes.iter().filter(|c| c.changed_at > since) {
+            let items: Vec<&str> = match ch.kind {
+                data::ChangeKind::Cancelled => vec!["it was called off"],
+                data::ChangeKind::Restored => vec!["it's back on"],
+                data::ChangeKind::Edited => {
+                    let mut v = Vec::new();
+                    if ch.before.starts_at.is_some() || ch.before.ends_changed {
+                        v.push("the time changed");
+                    }
+                    if ch.before.location.is_some() {
+                        v.push("the place changed");
+                    }
+                    v
+                }
+            };
+            for i in items {
+                if !what.iter().any(|w: &String| w == i) {
+                    what.push(i.to_string());
+                }
+            }
+        }
+        let answered: Vec<String> = guest_list
+            .iter()
+            .filter(|r| r.guest.id != viewer && r.response.is_some() && r.responded_at.is_some_and(|t| t > since))
+            .map(|r| r.guest.name.clone())
+            .collect();
+        if !answered.is_empty() {
+            what.push(format!("{} answered", describe_hosts(&answered, "", false)));
+        }
+        let brought = bring.iter().filter(|b| b.added_by != viewer && b.created_at > since).count();
+        if brought > 0 {
+            what.push(format!("{} added to the bring list", count_of(brought, "thing")));
+        }
+        let comments = comments.iter().filter(|c| c.guest_id != viewer && c.created_at > since).count();
+        if comments > 0 {
+            what.push(count_of(comments, "new comment"));
+        }
+        (!what.is_empty()).then(|| Self {
+            since: since.to_zoned_datetime(tz.clone()).strftime("%b %-d at %-I:%M %p").to_string(),
+            parts: what,
+            comments,
+        })
+    }
+}
+
+/// "1 thing", "3 things".
+fn count_of(n: usize, unit: &str) -> String {
+    if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
+}
+
+/// A bring-list item as the party page shows it.
+#[derive(Serialize)]
+struct BringView {
+    id: i64,
+    what: String,
+    /// Who's bringing it; empty if nobody yet.
+    bringer: String,
+    mine: bool,
+    /// The viewer may take it off the list.
+    removable: bool,
+}
+
+impl BringView {
+    fn new(b: data::BringItem, viewer: i64, is_host: bool) -> Self {
+        Self {
+            id: b.id,
+            mine: b.bringer == Some(viewer),
+            removable: is_host || b.added_by == viewer,
+            bringer: b.bringer_name.unwrap_or_default(),
+            what: b.what,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BringAddForm {
+    #[serde(default)]
+    what: String,
+    /// Checkbox: they're bringing it themselves.
+    #[serde(default)]
+    bringing: Option<String>,
+}
+
+/// Adds something to a party's bring list.
+async fn bring_add(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Form(form): Form<BringAddForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let back = format!("/events/{event_id}#bring");
+    let what = form.what.trim().to_string();
+    if what.is_empty() || what.chars().count() > data::MAX_BRING_CHARS {
+        let message = format!("Say what to bring, in up to {} characters.", data::MAX_BRING_CHARS);
+        return Ok(ErrorPage::bad_request(message, back).into_response());
+    }
+    let (guest_id, bringing, now) = (guest.id, form.bringing.is_some(), crate::clock::now());
+    let ok = state
+        .db(move |c| data::bring(c, event_id, guest_id, data::BringAction::Add { what: &what, bringing }, now))
+        .await?;
+    if !ok {
+        let message = format!(
+            "That couldn't be added: the party may be cancelled, or its list is full ({} things).",
+            data::MAX_BRING_ITEMS
+        );
+        return Ok(ErrorPage::bad_request(message, back).into_response());
+    }
+    Ok(Redirect::to(&back).into_response())
+}
+
+#[derive(Deserialize)]
+struct BringChangeForm {
+    /// "claim", "unclaim" or "remove".
+    #[serde(default)]
+    action: String,
+}
+
+/// "I'll bring it", "Not anymore" or "Remove" on a bring-list item.
+async fn bring_change(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, item)): Path<(i64, i64)>,
+    Form(form): Form<BringChangeForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let back = format!("/events/{event_id}#bring");
+    let action = match form.action.as_str() {
+        "claim" => data::BringAction::Claim(item),
+        "unclaim" => data::BringAction::Unclaim(item),
+        "remove" => data::BringAction::Remove(item),
+        _ => return Ok(ErrorPage::bad_request("Pick what to do with it.", back).into_response()),
+    };
+    let (guest_id, now) = (guest.id, crate::clock::now());
+    let ok = state.db(move |c| data::bring(c, event_id, guest_id, action, now)).await?;
+    if !ok {
+        return Ok(ErrorPage::bad_request(
+            "That didn't change anything: someone may have said they'd bring it first, or it's gone.",
+            back,
+        )
+        .into_response());
+    }
+    Ok(Redirect::to(&back).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1671,6 +1909,8 @@ struct GuestListRow {
     responded: String,
     plus_ones: i64,
     plus_one_names: String,
+    /// Their note to the hosts.
+    note: String,
     /// Bringing more than the event now allows (its limit was lowered).
     over_limit: bool,
 }
@@ -1704,6 +1944,7 @@ impl GuestListView {
                         .unwrap_or_default(),
                     plus_ones: r.plus_ones,
                     plus_one_names: r.plus_one_names.clone(),
+                    note: r.host_note.clone(),
                     over_limit: r.plus_ones > plus_one_limit,
                 })
                 .collect(),
@@ -1750,6 +1991,9 @@ struct RsvpForm {
     plus_ones: String,
     #[serde(default)]
     plus_one_names: String,
+    /// A note to the hosts; absent (the list's form) leaves it as it is.
+    #[serde(default)]
+    host_note: Option<String>,
     /// Which page the form was on: "event" for the event's own page,
     /// anything else for the list.
     #[serde(default)]
@@ -1826,6 +2070,51 @@ async fn host_invite(
         }
     };
     tracing::info!("guest {guest_id} invited {} people to event {event_id}", done.len());
+    let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
+    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
+    invite_result(&state, event_id, &title, "", None, done)
+}
+
+#[derive(Deserialize)]
+struct InviteFromForm {
+    #[serde(default)]
+    from_event: i64,
+    /// Checkbox: only the people who said yes.
+    #[serde(default)]
+    only_yes: Option<String>,
+}
+
+/// "Invite the guests from another party you hosted."
+async fn host_invite_from(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Form(form): Form<InviteFromForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    let Some(invite) = invite.filter(|i| i.is_host) else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let title = invite.event.title.clone();
+    let (from, only_yes, now) = (form.from_event, form.only_yes.is_some(), state.now().datetime());
+    let outcome = state.db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now)).await?;
+    let done = match outcome {
+        data::HostInviteOutcome::Done(done) => done,
+        data::HostInviteOutcome::NotHost => {
+            let msg = "Pick one of the parties you hosted.";
+            return invite_result(&state, event_id, &title, "", Some(msg.into()), Vec::new());
+        }
+        data::HostInviteOutcome::Closed => {
+            let msg = "This party is over or cancelled, so there's nothing to invite people to.";
+            return invite_result(&state, event_id, &title, "", Some(msg.into()), Vec::new());
+        }
+        data::HostInviteOutcome::Rejected(msg) => return invite_result(&state, event_id, &title, "", Some(msg), Vec::new()),
+    };
+    tracing::info!("guest {guest_id} invited {} people to event {event_id} from event {from}", done.len());
     let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
     crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
     invite_result(&state, event_id, &title, "", None, done)
@@ -2325,13 +2614,15 @@ async fn rsvp(
         },
     };
     let names: String = form.plus_one_names.trim().chars().take(MAX_PLUS_ONE_NAMES_CHARS).collect();
+    let note: Option<String> = form.host_note.as_deref().map(|n| n.trim().chars().take(data::MAX_HOST_NOTE_CHARS).collect());
     let guest_id = guest.id;
     let now = state.now().datetime();
     let response = form.response.clone();
     let grace = state.rsvp_grace;
     let outcome = state
         .db(move |c| {
-            let answer = data::RsvpAnswer { response: &response, plus_ones, plus_one_names: &names };
+            let answer =
+                data::RsvpAnswer { response: &response, plus_ones, plus_one_names: &names, host_note: note.as_deref() };
             data::set_rsvp(c, event_id, guest_id, &answer, now, grace)
         })
         .await?;
@@ -2356,6 +2647,9 @@ struct CommentForm {
     /// An HTML checkbox: present (as "on") when ticked, absent otherwise.
     #[serde(default)]
     private: Option<String>,
+    /// Hosts only: pin it to the top and email it to the guests.
+    #[serde(default)]
+    announce: Option<String>,
 }
 
 async fn add_comment(
@@ -2377,16 +2671,21 @@ async fn add_comment(
         let message = format!("Comments can be at most {MAX_COMMENT_CHARS} characters.");
         return Ok(ErrorPage::bad_request(message, back).into_response());
     }
-    let private = form.private.is_some();
+    let (private, announce) = (form.private.is_some(), form.announce.is_some());
     let guest_id = guest.id;
     let now = crate::clock::now();
+    let text = content.clone();
     let added = state
-        .db(move |c| data::add_comment(c, event_id, guest_id, &content, private, now))
+        .db(move |c| data::add_comment(c, event_id, guest_id, &content, private, announce, now))
         .await?;
-    if !added {
-        return Ok(ErrorPage::not_found().into_response());
+    match added {
+        data::CommentAdded::NotInvited => Ok(ErrorPage::not_found().into_response()),
+        data::CommentAdded::Added { announcement: true, .. } => {
+            crate::notify::announced(&state, event_id, guest_id, guest.name.clone(), text);
+            Ok(back_to_event_page(event_id, ""))
+        }
+        data::CommentAdded::Added { .. } => Ok(back_to_event_page(event_id, "#comments")),
     }
-    Ok(back_to_event_page(event_id, "#comments"))
 }
 
 /// Renders a full page or fragment template to an HTML response.

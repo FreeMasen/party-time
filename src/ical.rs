@@ -25,6 +25,8 @@ pub struct CalendarEntry<'a> {
     /// Who the guest said they're bringing.
     pub plus_ones: i64,
     pub plus_one_names: &'a str,
+    /// The hosts' announcements, oldest first: "Ines, Mar 3: Bring a coat".
+    pub announcements: Vec<String>,
 }
 
 pub struct Calendar<'a> {
@@ -106,6 +108,11 @@ impl Calendar<'_> {
         if !e.event.description.trim().is_empty() {
             lines.push(String::new());
             lines.push(e.event.description.trim().to_string());
+        }
+        if !e.announcements.is_empty() {
+            lines.push(String::new());
+            lines.push("From the hosts:".to_string());
+            lines.extend(e.announcements.iter().map(|a| format!("- {a}")));
         }
         lines.push(String::new());
         lines.push(format!("RSVP and comments: {}", e.url));
@@ -195,6 +202,7 @@ mod tests {
             tz: &tz,
             now: "2027-06-01T12:00:00Z".parse().unwrap(),
             entries: vec![CalendarEntry {
+                announcements: Vec::new(),
                 event: ev,
                 response,
                 is_host: false,

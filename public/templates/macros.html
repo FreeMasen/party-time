@@ -39,6 +39,7 @@
     {{ invite.counts.yes }} going{% if invite.counts.plus_ones %} + {{ invite.counts.plus_ones }} {{ "guest" if invite.counts.plus_ones == 1 else "guests" }}{% endif %} now.
     {%- elif invite.response == "maybe" %}you said maybe. Update it here when you know.
     {%- else %}you can't make it. The hosts can see that.{% endif %}
+    {%- if invite.host_note %} Your note to the host is saved.{% endif %}
 </p>
 {% endif %}
 <form method="post" action="/events/{{ invite.id }}/rsvp">
@@ -69,6 +70,12 @@
                 placeholder="Names, so the host knows" />
         </label>
     </fieldset>
+    {% endif %}
+    {% if from == "event" and not invite.is_host %}
+    <label class="rsvp-note">
+        <span>Note for the host <small class="{{ cls.muted }}">(optional; only the hosts see it: allergies, arriving late…)</small></span>
+        <textarea name="host_note" class="{{ cls.textarea }}" rows="2" maxlength="500">{{ invite.host_note }}</textarea>
+    </label>
     {% endif %}
     <button type="submit" class="{{ cls.button }}">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
 </form>
@@ -102,6 +109,11 @@
 {% macro invite_card(invite) %}
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     <h2 class="event-title"><a href="/events/{{ invite.id }}">{{ invite.title }}</a></h2>
+    {% if invite.unseen_comments or invite.changed_since_seen %}
+    <p class="event-unseen"><a href="/events/{{ invite.id }}">New since you looked:
+        {%- if invite.changed_since_seen %} the details changed{% if invite.unseen_comments %},{% endif %}{% endif %}
+        {%- if invite.unseen_comments %} {{ invite.unseen_comments }} {{ "comment" if invite.unseen_comments == 1 else "comments" }}{% endif %}</a></p>
+    {% endif %}
     {{ banner(invite) }}
     <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
     {{ when_where(invite) }}

@@ -2984,12 +2984,13 @@ async fn add_comment(
         data::CommentAdded::NoSuchComment => {
             Ok(ErrorPage::bad_request("That comment isn't here anymore, so there's nothing to reply to.", back).into_response())
         }
-        data::CommentAdded::Added { id, .. } if parent.is_some() => Ok(back_to_event_page(event_id, &format!("#comment-{id}"))),
-        data::CommentAdded::Added { announcement: true, .. } => {
-            crate::notify::announced(&state, event_id, guest_id, guest.name.clone(), text);
-            Ok(back_to_event_page(event_id, ""))
+        // Back to the comment they just posted.
+        data::CommentAdded::Added { id, announcement } => {
+            if announcement {
+                crate::notify::announced(&state, event_id, guest_id, guest.name.clone(), text);
+            }
+            Ok(back_to_event_page(event_id, &format!("#comment-{id}")))
         }
-        data::CommentAdded::Added { .. } => Ok(back_to_event_page(event_id, "#comments")),
     }
 }
 

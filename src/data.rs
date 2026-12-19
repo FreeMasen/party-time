@@ -149,6 +149,8 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_invites BOOLEAN DEFAULT true;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_changes BOOLEAN DEFAULT true;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_reminders BOOLEAN DEFAULT false;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_requests BOOLEAN DEFAULT false;
+-- Someone replied in a comment thread they're in (on unless turned off).
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_replies BOOLEAN DEFAULT true;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS comment_digest VARCHAR DEFAULT 'off';
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMP;
 -- `email_notifications` was one switch for everything: whoever turned it
@@ -1383,9 +1385,6 @@ pub struct RsvpAnswer<'a> {
     pub private: bool,
 }
 
-/// The longest note to the hosts with an RSVP.
-pub const MAX_HOST_NOTE_CHARS: usize = 500;
-
 /// Records a guest's answer, unless the event is cancelled or has been
 /// over for longer than `grace` at `now`.
 pub fn set_rsvp(
@@ -1616,8 +1615,7 @@ pub struct BringItem {
     pub created_at: Timestamp,
 }
 
-/// The longest item on a bring list, and the most items one party can have.
-pub const MAX_BRING_CHARS: usize = 200;
+/// The most items one party's bring list can have.
 pub const MAX_BRING_ITEMS: i64 = 60;
 
 pub fn bring_items(c: &Connection, event_id: i64) -> anyhow::Result<Vec<BringItem>> {
@@ -1681,7 +1679,7 @@ pub fn bring(
             let what = what.trim();
             let count: i64 =
                 t.query_row("SELECT count(*) FROM bring_items WHERE event_id = ?", [event_id], |r| r.get(0))?;
-            if what.is_empty() || what.chars().count() > MAX_BRING_CHARS || count >= MAX_BRING_ITEMS {
+            if what.is_empty() || count >= MAX_BRING_ITEMS {
                 false
             } else {
                 t.execute(
@@ -2341,6 +2339,9 @@ pub enum EmailKind {
     Reminders,
     /// "The host invited the person you asked for" (off unless on).
     Requests,
+    /// A reply in a comment thread they started or replied in (on unless
+    /// turned off).
+    Replies,
 }
 
 impl EmailKind {
@@ -2350,6 +2351,7 @@ impl EmailKind {
             EmailKind::Changes => "coalesce(g.email_changes, true)",
             EmailKind::Reminders => "coalesce(g.email_reminders, false)",
             EmailKind::Requests => "coalesce(g.email_requests, false)",
+            EmailKind::Replies => "coalesce(g.email_replies, true)",
         }
     }
 }
@@ -2364,6 +2366,7 @@ pub struct EmailPrefs {
     pub changes: bool,
     pub reminders: bool,
     pub requests: bool,
+    pub replies: bool,
     /// One of `DIGESTS`.
     pub digest: String,
 }
@@ -2373,7 +2376,7 @@ pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> 
         .query_row(
             "SELECT coalesce(g.email_invites, true), coalesce(g.email_changes, true), \
                     coalesce(g.email_reminders, false), coalesce(g.email_requests, false), \
-                    coalesce(g.comment_digest, 'off') FROM guests g WHERE g.id = ?",
+                    coalesce(g.comment_digest, 'off'), coalesce(g.email_replies, true) FROM guests g WHERE g.id = ?",
             [guest_id],
             |r| {
                 Ok(EmailPrefs {
@@ -2382,6 +2385,7 @@ pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> 
                     reminders: r.get(2)?,
                     requests: r.get(3)?,
                     digest: r.get(4)?,
+                    replies: r.get(5)?,
                 })
             },
         )
@@ -2391,6 +2395,7 @@ pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> 
             changes: false,
             reminders: false,
             requests: false,
+            replies: false,
             digest: "off".into(),
         }))
 }
@@ -2399,9 +2404,9 @@ pub fn set_email_prefs(c: &Connection, guest_id: i64, p: &EmailPrefs) -> anyhow:
     let digest = if DIGESTS.contains(&p.digest.as_str()) { p.digest.as_str() } else { "off" };
     c.execute(
         "UPDATE guests SET email_invites = ?, email_changes = ?, email_reminders = ?, email_requests = ?, \
-         digest_sent_at = CASE WHEN coalesce(comment_digest, 'off') = ? THEN digest_sent_at END, \
+         email_replies = ?, digest_sent_at = CASE WHEN coalesce(comment_digest, 'off') = ? THEN digest_sent_at END, \
          comment_digest = ? WHERE id = ?",
-        params![p.invites, p.changes, p.reminders, p.requests, digest, digest, guest_id],
+        params![p.invites, p.changes, p.reminders, p.requests, p.replies, digest, digest, guest_id],
     )?;
     Ok(())
 }
@@ -2531,6 +2536,37 @@ pub fn recipients(
         Some(ids) => all.into_iter().filter(|r| ids.contains(&r.guest.id)).collect(),
         None => all,
     })
+}
+
+/// Who to email about a new reply `reply_id`: everyone else in its thread
+/// (whoever started it, and whoever has replied) who is still invited, has
+/// an email and wants replies. A private thread only ever reaches its
+/// starter and hosts. Also returns the thread's first comment.
+pub fn reply_recipients(c: &Connection, reply_id: i64) -> anyhow::Result<Option<(Comment, Vec<Guest>)>> {
+    let root: Option<Comment> = c
+        .query_row(
+            &format!("{} WHERE c.id = (SELECT parent_id FROM comments WHERE id = ?)", comment_select()),
+            [reply_id],
+            comment_from_row,
+        )
+        .optional()?;
+    let Some(root) = root else { return Ok(None) };
+    let mut stmt = c.prepare(&format!(
+        "SELECT {GUEST_COLS_G} FROM guests g \
+         JOIN invitations i ON i.guest_id = g.id AND i.event_id = ? \
+         WHERE g.id IN (SELECT guest_id FROM comments WHERE id = ? OR parent_id = ?) \
+           AND g.id <> (SELECT guest_id FROM comments WHERE id = ?) \
+           AND g.email IS NOT NULL AND {} \
+           AND (NOT ? OR g.id = ? OR coalesce(i.host, false)) \
+         ORDER BY g.id",
+        EmailKind::Replies.column()
+    ))?;
+    let rows = stmt.query_map(
+        params![root.event_id, root.id, root.id, reply_id, root.private, root.guest_id],
+        guest_from_row,
+    )?;
+    let guests = rows.collect::<Result<_, _>>()?;
+    Ok(Some((root, guests)))
 }
 
 /// How far ahead the day-before reminder goes out.
@@ -4123,6 +4159,15 @@ mod notification_tests {
         };
         let thread = vec![("Is there parking?".to_string(), None, true), ("Out back".into(), Some(q), true), ("Thanks".into(), Some(q), true)];
         assert_eq!(seen(&mut c, 2), thread, "Ben sees the host's answer");
+        let emailed = |c: &Connection, reply| -> Vec<String> {
+            reply_recipients(c, reply).unwrap().unwrap().1.into_iter().map(|g| g.name).collect()
+        };
+        assert_eq!(emailed(&c, a), vec!["Ben"], "the answer goes to whoever asked");
+        assert_eq!(emailed(&c, thanks), vec!["Ines"], "and his thanks to the host who answered");
+        assert!(reply_recipients(&c, q).unwrap().is_none(), "not a reply");
+        c.execute("UPDATE guests SET email_replies = false WHERE id = 2", []).unwrap();
+        assert!(emailed(&c, a).is_empty(), "Ben turned reply emails off");
+        c.execute("UPDATE guests SET email_replies = true WHERE id = 2", []).unwrap();
         assert_eq!(seen(&mut c, 1), thread);
         assert!(seen(&mut c, 3).is_empty(), "Ana sees none of it");
         assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Me too", private: false, announce: false, parent: Some(q) }, at).unwrap(), CommentAdded::NoSuchComment);

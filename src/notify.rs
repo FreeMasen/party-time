@@ -154,6 +154,50 @@ pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String
     });
 }
 
+/// Emails everyone else in a comment thread about a new reply (see
+/// `data::reply_recipients`): the whole reply, never cut.
+pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
+    if state.mailer.is_none() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let found = state
+            .db(move |c| {
+                let Some((root, to)) = data::reply_recipients(c, reply_id)? else { return Ok(None) };
+                Ok(data::get_event(c, root.event_id)?.map(|e| (root, to, e)))
+            })
+            .await;
+        let (root, recipients, event) = match found {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => return tracing::error!("couldn't look up reply emails for comment {reply_id}: {e:#}"),
+        };
+        let private = if root.private { "\n(Private: only you and the hosts see this thread.)\n" } else { "" };
+        let mails = recipients
+            .into_iter()
+            .map(|g| {
+                let theirs = if g.id == root.guest_id { "your comment".to_string() } else { format!("{}'s comment", root.author) };
+                Mail {
+                    to: g.email.clone().unwrap_or_default(),
+                    subject: format!("{}: {author} replied", event.title),
+                    body: format!(
+                        "Hi {name},\n\n{author} replied to {theirs} on {title}:\n\n{text}\n{private}\n\
+                         The thread started with:\n{root_text}\n\n{url}/events/{id}#comment-{reply_id}\n{footer}",
+                        name = g.name,
+                        title = event.title,
+                        root_text = root.content,
+                        url = state.public_url,
+                        id = event.id,
+                        footer = footer(&state),
+                    ),
+                }
+            })
+            .collect();
+        send_later(&state, mails);
+    });
+}
+
 /// Emails the people a change affects: a new time or place, a cancellation
 /// or a restore. Not plain edits (a new description or title), and not
 /// `actor`, who made the change (None: the admin, who is the default host).
@@ -353,10 +397,10 @@ pub async fn send_digests(state: &AppState) -> anyhow::Result<usize> {
                     last = Some(c.event_id);
                     body += &format!("\n{}\n{}/events/{}\n", c.event_title, state.public_url, c.event_id);
                 }
-                let text: String = c.content.chars().take(500).collect();
-                let more = if c.content.chars().count() > 500 { "…" } else { "" };
+                // The whole comment, however long: never cut (the footer's
+                // opt-out comes after it).
                 let private = if c.private { " (to the hosts only)" } else { "" };
-                body += &format!("  {}{private}: {}{more}\n", c.author, text.replace('\n', "\n    "));
+                body += &format!("  {}{private}: {}\n", c.author, c.content.replace('\n', "\n    "));
             }
             body += &footer(state);
             Mail {

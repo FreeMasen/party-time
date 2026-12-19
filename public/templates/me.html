@@ -170,6 +170,10 @@
             <input type="checkbox" class="{{ cls.checkbox }}" name="requests" {% if notifications.requests %}checked{% endif %} />
             <span>When a host invites someone I asked them to</span>
         </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="replies" {% if notifications.replies %}checked{% endif %} />
+            <span>When someone replies to a comment of mine, or in a thread I replied in</span>
+        </label>
         <fieldset class="digest">
             <legend>New comments on my parties, in one email</legend>
             <label><input type="radio" name="digest" value="off" {% if notifications.digest == "off" %}checked{% endif %} /> <span>No</span></label>

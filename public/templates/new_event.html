@@ -41,7 +41,7 @@
     </label>
     <label>
         <span>Where</span>
-        <input type="text" name="location" value="{{ form.location }}" maxlength="{{ max_location }}"
+        <input type="text" name="location" value="{{ form.location }}"
             placeholder="An address, or &quot;TBD&quot;" required />
     </label>
     <label>
@@ -59,13 +59,13 @@
     </label>
     <label>
         <span>Details <small class="{{ cls.muted }}">(Markdown works: **bold**, lists, links)</small></span>
-        <textarea name="description" class="{{ cls.textarea }}" rows="6" maxlength="{{ max_description }}"
+        <textarea name="description" class="{{ cls.textarea }}" rows="6"
             placeholder="What to bring, parking, dress code…">{{ form.description }}</textarea>
     </label>
     {% if editing %}
     <label>
         <span>Message for guests <small class="{{ cls.muted }}">(optional)</small></span>
-        <input type="text" name="note" value="{{ form.note }}" maxlength="300" placeholder="Rain! Moved a week" />
+        <input type="text" name="note" value="{{ form.note }}" placeholder="Rain! Moved a week" />
         <small class="{{ cls.muted }}">A new time or place puts a notice on the party with this message, and
             guests who get email hear about it.</small>
     </label>
@@ -84,7 +84,7 @@
         back on later.</p>
     <label>
         <span>Tell guests why <small class="{{ cls.muted }}">(optional)</small></span>
-        <input type="text" name="note" maxlength="300" placeholder="Sorry, I've got the flu" />
+        <input type="text" name="note" placeholder="Sorry, I've got the flu" />
     </label>
     <button type="submit" class="{{ cls.button_secondary or cls.button }}">Cancel the party</button>
 </form>

@@ -1536,7 +1536,7 @@ pub struct BringItem {
 }
 
 /// The longest item on a bring list, and the most items one party can have.
-pub const MAX_BRING_CHARS: usize = 100;
+pub const MAX_BRING_CHARS: usize = 200;
 pub const MAX_BRING_ITEMS: i64 = 60;
 
 pub fn bring_items(c: &Connection, event_id: i64) -> anyhow::Result<Vec<BringItem>> {

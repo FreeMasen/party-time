@@ -71,11 +71,14 @@
         </label>
     </fieldset>
     {% endif %}
-    {% if from == "event" and not invite.is_host %}
+    {% if not invite.is_host %}
+    {#- On the list it's folded away, so cards stay short; open if they wrote one. -#}
+    {% if from != "event" %}<details class="rsvp-note-fold"{% if invite.host_note %} open{% endif %}><summary>Note for the host (allergies, arriving late…)</summary>{% endif %}
     <label class="rsvp-note">
         <span>Note for the host <small class="{{ cls.muted }}">(optional; only the hosts see it: allergies, arriving late…)</small></span>
         <textarea name="host_note" class="{{ cls.textarea }}" rows="2" maxlength="500">{{ invite.host_note }}</textarea>
     </label>
+    {% if from != "event" %}</details>{% endif %}
     {% endif %}
     <button type="submit" class="{{ cls.button }}">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
 </form>

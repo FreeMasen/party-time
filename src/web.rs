@@ -1,6 +1,7 @@
 //! The guest-facing site. A guest's only credential is the random token in
 //! their invite link; visiting the link stores it in an HttpOnly cookie.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::{
@@ -1068,6 +1069,8 @@ struct InviteView {
 #[derive(Deserialize, Default)]
 struct SavedQuery {
     saved: Option<i64>,
+    /// Replying to this comment: the comment form becomes a reply to it.
+    reply: Option<i64>,
 }
 
 /// The notice at the top of a changed event.
@@ -1208,6 +1211,12 @@ impl InviteView {
 /// A comment as the templates see it.
 #[derive(Serialize)]
 struct CommentView {
+    id: i64,
+    /// A reply, shown under the comment that starts its thread.
+    reply: bool,
+    /// For private comments: who besides the hosts can see it ("you", or
+    /// the name of whoever started the thread).
+    private_with: String,
     author: String,
     /// Written by the guest viewing the page.
     mine: bool,
@@ -1255,8 +1264,15 @@ pub(crate) fn describe_hosts(hosts: &[String], viewer_name: &str, viewer_is_host
 }
 
 impl CommentView {
-    fn new(c: data::Comment, viewer_id: i64, tz: &TimeZone, since: Option<Timestamp>) -> Self {
+    fn new(c: data::Comment, viewer_id: i64, tz: &TimeZone, since: Option<Timestamp>, starters: &HashMap<i64, (i64, String)>) -> Self {
+        let (starter, starter_name) = c
+            .parent_id
+            .and_then(|p| starters.get(&p).cloned())
+            .unwrap_or_else(|| (c.guest_id, c.author.clone()));
         Self {
+            id: c.id,
+            reply: c.parent_id.is_some(),
+            private_with: if starter == viewer_id { "you".to_string() } else { starter_name },
             new: c.guest_id != viewer_id && since.is_some_and(|s| c.created_at > s),
             announcement: c.announcement,
             mine: c.guest_id == viewer_id,
@@ -1727,17 +1743,45 @@ async fn event_page(
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
     let whats_new = since.map(|since| WhatsNew::new(since, guest_id, &comments, &changes, &guest_list, &bring, &state.tz));
-    let comments: Vec<CommentView> = comments
+    // Threads in the order they started, each followed by its replies.
+    let starters: HashMap<i64, (i64, String)> =
+        comments.iter().filter(|c| c.parent_id.is_none()).map(|c| (c.id, (c.guest_id, c.author.clone()))).collect();
+    let mut threaded: Vec<data::Comment> = Vec::with_capacity(comments.len());
+    let (roots, mut replies): (Vec<_>, Vec<_>) = comments.into_iter().partition(|c| c.parent_id.is_none());
+    for root in roots {
+        let id = root.id;
+        threaded.push(root);
+        let (mine, rest): (Vec<_>, Vec<_>) = replies.into_iter().partition(|r| r.parent_id == Some(id));
+        threaded.extend(mine);
+        replies = rest;
+    }
+    let comments: Vec<CommentView> = threaded
         .into_iter()
-        .map(|c| CommentView::new(c, guest_id, &state.tz, since))
+        .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
         .collect();
     let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
     // A long thread shows its newest comments (and any new since they last
-    // looked); the older ones fold away.
-    let shown = comments.len().saturating_sub(
+    // looked); the older ones fold away, a whole thread at a time.
+    let mut shown = comments.len().saturating_sub(
         comments.iter().position(|c| c.new).map_or(COMMENTS_SHOWN, |first| (comments.len() - first).max(COMMENTS_SHOWN)),
     );
+    while shown > 0 && comments[shown].reply {
+        shown -= 1;
+    }
     let folded = if comments.len() > COMMENTS_FOLD_OVER { shown } else { 0 };
+    // "Reply" on a comment: the comment form answers its thread.
+    let replying_to = q.reply.and_then(|id| {
+        let c = comments.iter().find(|c| c.id == id)?;
+        let root = if c.reply { comments[..comments.iter().position(|x| x.id == id)?].iter().rev().find(|x| !x.reply)? } else { c };
+        let excerpt: String = root.content.chars().take(120).collect();
+        Some(minijinja::context! {
+            id => root.id,
+            author => if root.mine { "you".to_string() } else { root.author.clone() },
+            excerpt => if excerpt.len() < root.content.len() { format!("{excerpt}…") } else { excerpt },
+            private => root.private,
+            private_with => root.private_with.clone(),
+        })
+    });
     let bring: Vec<BringView> = bring.into_iter().map(|b| BringView::new(b, guest_id, is_host)).collect();
     render(
         &state,
@@ -1749,6 +1793,7 @@ async fn event_page(
             announcements => Serde(&announcements),
             folded => folded,
             comments => Serde(&comments),
+            replying_to => replying_to,
             whats_new => Serde(whats_new),
             bring => Serde(bring),
             hosted => hosted,
@@ -2902,6 +2947,9 @@ struct CommentForm {
     /// Hosts only: pin it to the top and email it to the guests.
     #[serde(default)]
     announce: Option<String>,
+    /// A reply: the comment it answers (from `?reply=`); empty for none.
+    #[serde(default)]
+    parent: String,
 }
 
 async fn add_comment(
@@ -2924,14 +2972,19 @@ async fn add_comment(
         return Ok(ErrorPage::bad_request(message, back).into_response());
     }
     let (private, announce) = (form.private.is_some(), form.announce.is_some());
+    let parent = form.parent.trim().parse::<i64>().ok();
     let guest_id = guest.id;
     let now = crate::clock::now();
     let text = content.clone();
     let added = state
-        .db(move |c| data::add_comment(c, event_id, guest_id, &content, private, announce, now))
+        .db(move |c| data::add_comment(c, event_id, guest_id, data::NewComment { content: &content, private, announce, parent }, now))
         .await?;
     match added {
         data::CommentAdded::NotInvited => Ok(ErrorPage::not_found().into_response()),
+        data::CommentAdded::NoSuchComment => {
+            Ok(ErrorPage::bad_request("That comment isn't here anymore, so there's nothing to reply to.", back).into_response())
+        }
+        data::CommentAdded::Added { id, .. } if parent.is_some() => Ok(back_to_event_page(event_id, &format!("#comment-{id}"))),
         data::CommentAdded::Added { announcement: true, .. } => {
             crate::notify::announced(&state, event_id, guest_id, guest.name.clone(), text);
             Ok(back_to_event_page(event_id, ""))

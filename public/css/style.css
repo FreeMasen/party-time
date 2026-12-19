@@ -428,3 +428,19 @@ html[data-fw="nes"][data-effective="dark"] body {
 .passkey-list form {
     margin: 0;
 }
+
+/* Replies sit under the comment that starts their thread. */
+.comment-reply {
+    margin-left: 1.5rem;
+    padding-left: 0.75rem;
+    border-left: 3px solid currentColor;
+    border-left-color: color-mix(in srgb, currentColor 25%, transparent);
+}
+.comment-reply-link {
+    margin: 0.25rem 0 0;
+    font-size: 0.9em;
+}
+.replying-to {
+    padding: 0.5rem 0.75rem;
+    border-left: 3px solid color-mix(in srgb, currentColor 40%, transparent);
+}

@@ -239,29 +239,45 @@
     {% if folded and loop.index0 == folded %}
     </details>
     {% endif %}
-    <div class="comment{% if comment.private %} comment-private{% endif %}{% if comment.announcement %} comment-announcement{% endif %}{% if comment.new %} comment-new{% endif %}">
+    <div id="comment-{{ comment.id }}" class="comment{% if comment.reply %} comment-reply{% endif %}{% if comment.private %} comment-private{% endif %}{% if comment.announcement %} comment-announcement{% endif %}{% if comment.new %} comment-new{% endif %}">
         <p class="comment-meta">
-            <strong>{% if comment.mine %}You{% else %}{{ comment.author }}{% endif %}</strong>
+            {% if comment.reply %}<span class="comment-reply-mark">↳ </span>{% endif %}<strong>{% if comment.mine %}You{% else %}{{ comment.author }}{% endif %}</strong>{% if comment.reply %} replied{% endif %}
             <span class="{{ cls.muted }}">· {{ comment.submitted }}</span>
             {% if comment.announcement %}<mark>📌 Announcement</mark>{% endif %}
             {% if comment.new %}<mark>New</mark>{% endif %}
             {% if comment.private %}
-            <mark>Private: only {% if comment.mine %}you{% else %}{{ comment.author }}{% endif %} and the hosts can see this</mark>
+            {% if not comment.reply %}<mark>Private: only {{ comment.private_with }} and the hosts can see this</mark>{% endif %}
             {% endif %}
         </p>
         <p class="comment-content">{{ comment.content }}</p>
+        {#- One Reply per thread, after its last reply: replies answer the thread. -#}
+        {% if loop.last or not loop.nextitem.reply %}
+        <p class="comment-reply-link"><a href="/events/{{ invite.id }}?reply={{ comment.id }}#comment-form">Reply{% if comment.reply %} to this thread{% endif %}</a></p>
+        {% endif %}
     </div>
     {% else %}
     <p class="comment-empty">No comments yet.</p>
     {% endfor %}
-    <form method="post" action="/events/{{ invite.id }}/comments">
+    <form method="post" action="/events/{{ invite.id }}/comments" id="comment-form">
+        {% if replying_to %}
+        <input type="hidden" name="parent" value="{{ replying_to.id }}" />
+        <p class="replying-to">Replying to {{ replying_to.author }}: “{{ replying_to.excerpt }}”
+            {%- if replying_to.private %}<br /><small>Private, like the comment you're answering: only
+            {{ replying_to.private_with }} and the hosts will see it.</small>{% endif %}
+            <a href="/events/{{ invite.id }}#comments">Cancel</a></p>
+        <label>
+            Your reply
+            <textarea name="content" class="{{ cls.textarea }}" maxlength="2000" required></textarea>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Post reply</button>
+        {% else %}
         <label>
             Add a comment
             <textarea name="content" class="{{ cls.textarea }}" maxlength="2000" required></textarea>
         </label>
         <label>
             <input type="checkbox" class="{{ cls.checkbox }}" name="private" />
-            <span>Private (only the hosts will see it)</span>
+            <span>Private (only the hosts will see it, and they can reply just to you)</span>
         </label>
         {% if invite.is_host %}
         <label>
@@ -270,6 +286,7 @@
         </label>
         {% endif %}
         <button type="submit" class="{{ cls.button }}">Post comment</button>
+        {% endif %}
     </form>
 </section>
 {% endblock %}

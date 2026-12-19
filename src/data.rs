@@ -159,6 +159,8 @@ UPDATE guests SET email_invites = false, email_changes = false, email_reminders 
 -- A host's comment can be an announcement: pinned at the top of the party
 -- and emailed to the guests.
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS announcement BOOLEAN DEFAULT false;
+-- A reply: the comment that starts its thread (threads are one level deep).
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS parent_id BIGINT;
 -- A note to the hosts with an RSVP ('no nuts, please'); only hosts see it.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 -- Keep my answer private: other guests don't see my name among who's going.
@@ -1472,16 +1474,19 @@ pub struct Comment {
     pub author: String,
     pub created_at: Timestamp,
     pub content: String,
-    /// Visible only to the author and the host.
+    /// Visible only to the author, the hosts and (in a reply) whoever
+    /// started the thread.
     pub private: bool,
     /// A host's announcement, pinned at the top of the party.
     pub announcement: bool,
+    /// A reply: the comment that starts its thread.
+    pub parent_id: Option<i64>,
 }
 
 fn comment_select() -> String {
     format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
-                c.content, c.private, coalesce(c.announcement, false) \
+                c.content, c.private, coalesce(c.announcement, false), c.parent_id \
          FROM comments c JOIN guests g ON g.id = c.guest_id"
     )
 }
@@ -1502,6 +1507,7 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
         content: r.get(5)?,
         private: r.get(6)?,
         announcement: r.get(7)?,
+        parent_id: r.get(8)?,
     })
 }
 
@@ -1512,8 +1518,21 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
 pub enum CommentAdded {
     /// Not invited: nothing added.
     NotInvited,
+    /// A reply to a comment that isn't on this party, or that they can't see.
+    NoSuchComment,
     /// Added; `announcement` if it went up as one (only hosts' do).
     Added { id: i64, announcement: bool },
+}
+
+/// A comment to add: what it says, whether only the hosts (and the thread's
+/// starter) see it, whether a host wants it as an announcement, and the
+/// comment it replies to.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewComment<'a> {
+    pub content: &'a str,
+    pub private: bool,
+    pub announce: bool,
+    pub parent: Option<i64>,
 }
 
 /// Adds a comment. `announce` makes a host's comment an announcement
@@ -1522,11 +1541,10 @@ pub fn add_comment(
     c: &mut Connection,
     event_id: i64,
     guest_id: i64,
-    content: &str,
-    private: bool,
-    announce: bool,
+    new: NewComment<'_>,
     now: Timestamp,
 ) -> anyhow::Result<CommentAdded> {
+    let NewComment { content, private, announce, parent } = new;
     let t = c.transaction()?;
     let invite: Option<bool> = t
         .query_row(
@@ -1538,11 +1556,34 @@ pub fn add_comment(
     let Some(is_host) = invite else {
         return Ok(CommentAdded::NotInvited);
     };
-    let announcement = announce && is_host && !private;
+    // A reply joins its thread (a reply to a reply joins the same one), and
+    // is as private as the thread: in a private one, only its starter and
+    // the hosts can reply, and see the replies.
+    let (parent, private) = match parent {
+        None => (None, private),
+        Some(id) => {
+            let thread: Option<(i64, i64, bool)> = t
+                .query_row(
+                    "SELECT coalesce(r.id, c.id), coalesce(r.guest_id, c.guest_id), coalesce(r.private, c.private) \
+                     FROM comments c LEFT JOIN comments r ON r.id = c.parent_id \
+                     WHERE c.id = ? AND c.event_id = ?",
+                    [id, event_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match thread {
+                Some((root, starter, thread_private)) if !thread_private || is_host || starter == guest_id => {
+                    (Some(root), thread_private)
+                }
+                _ => return Ok(CommentAdded::NoSuchComment),
+            }
+        }
+    };
+    let announcement = announce && is_host && !private && parent.is_none();
     let id: i64 = t.query_row(
-        "INSERT INTO comments (event_id, guest_id, created_at, content, private, announcement) \
-         VALUES (?, ?, CAST(? AS TIMESTAMP), ?, ?, ?) RETURNING id",
-        params![event_id, guest_id, utc_civil(now).to_string(), content, private, announcement],
+        "INSERT INTO comments (event_id, guest_id, created_at, content, private, announcement, parent_id) \
+         VALUES (?, ?, CAST(? AS TIMESTAMP), ?, ?, ?, ?) RETURNING id",
+        params![event_id, guest_id, utc_civil(now).to_string(), content, private, announcement, parent],
         |r| r.get(0),
     )?;
     t.commit()?;
@@ -1708,7 +1749,8 @@ pub fn unseen(c: &Connection, guest_id: i64, event_ids: &[i64]) -> anyhow::Resul
         "SELECT i.event_id, \
             (SELECT count(*) FROM comments cm WHERE cm.event_id = i.event_id AND cm.guest_id <> i.guest_id \
                AND cm.created_at > coalesce(i.seen_at, TIMESTAMP '1970-01-01') \
-               AND (NOT cm.private OR coalesce(i.host, false))), \
+               AND (NOT cm.private OR coalesce(i.host, false) \
+                    OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id))), \
             i.seen_at IS NOT NULL AND EXISTS (SELECT 1 FROM event_changes ch WHERE ch.event_id = i.event_id \
                AND ch.changed_at > i.seen_at) \
          FROM invitations i WHERE i.guest_id = ? AND i.event_id IN ({placeholders})"
@@ -1719,7 +1761,8 @@ pub fn unseen(c: &Connection, guest_id: i64, event_ids: &[i64]) -> anyhow::Resul
 }
 
 /// Comments on `event_ids` that `guest_id` may see: every public comment,
-/// their own private ones, and all private ones on events they host. Only
+/// their own private ones, private replies in threads they started, and all
+/// private ones on events they host. Only
 /// for events they're invited to (hosts always are). Oldest first.
 pub fn comments_visible_to(
     c: &mut Connection,
@@ -1735,12 +1778,13 @@ pub fn comments_visible_to(
            AND c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
            AND (NOT c.private \
                 OR c.guest_id = ? \
+                OR EXISTS (SELECT 1 FROM comments root WHERE root.id = c.parent_id AND root.guest_id = ?) \
                 OR EXISTS (SELECT 1 FROM invitations h \
                            WHERE h.event_id = c.event_id AND h.guest_id = ? AND h.host)) \
          ORDER BY c.created_at, c.id",
         comment_select()
     ))?;
-    let args = event_ids.iter().copied().chain([guest_id, guest_id, guest_id]);
+    let args = event_ids.iter().copied().chain([guest_id, guest_id, guest_id, guest_id]);
     let rows = stmt.query_map(duckdb::params_from_iter(args), comment_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -2427,7 +2471,8 @@ pub fn take_due_digests(
                  FROM comments cm JOIN events e ON e.id = cm.event_id JOIN guests a ON a.id = cm.guest_id \
                  JOIN invitations i ON i.event_id = cm.event_id AND i.guest_id = ? \
                  WHERE cm.created_at > CAST(? AS TIMESTAMP) AND cm.guest_id <> ? \
-                   AND (NOT cm.private OR coalesce(i.host, false)) \
+                   AND (NOT cm.private OR coalesce(i.host, false) \
+                        OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id)) \
                  ORDER BY e.starts_at, e.id, cm.created_at, cm.id",
             )?;
             stmt.query_map(params![guest_id, utc_civil(since).to_string(), guest_id], |r| {
@@ -3322,19 +3367,20 @@ pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::R
     // Same leading columns as `comment_select`, so `comment_from_row` reads them.
     let mut stmt = c.prepare(&format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
-                c.content, c.private, coalesce(c.announcement, false), e.title \
+                c.content, c.private, coalesce(c.announcement, false), c.parent_id, e.title \
          FROM comments c \
          JOIN guests g ON g.id = c.guest_id \
          JOIN events e ON e.id = c.event_id \
          WHERE c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
            AND c.guest_id <> ? \
            AND (NOT c.private \
+                OR EXISTS (SELECT 1 FROM comments root WHERE root.id = c.parent_id AND root.guest_id = ?) \
                 OR EXISTS (SELECT 1 FROM invitations h \
                            WHERE h.event_id = c.event_id AND h.guest_id = ? AND h.host)) \
          ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
     ))?;
-    let rows = stmt.query_map(params![guest_id, guest_id, guest_id, limit], |r| {
-        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(8)? })
+    let rows = stmt.query_map(params![guest_id, guest_id, guest_id, guest_id, limit], |r| {
+        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(9)? })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -3918,15 +3964,15 @@ mod notification_tests {
     #[test]
     fn only_hosts_announce() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
-        let ben = add_comment(&mut c, ev, 2, "Hear ye", false, true, now()).unwrap();
+        let ben = add_comment(&mut c, ev, 2, NewComment { content: "Hear ye", private: false, announce: true, parent: None }, now()).unwrap();
         assert!(matches!(ben, CommentAdded::Added { announcement: false, .. }), "Ben isn't a host");
-        let ines = add_comment(&mut c, ev, 1, "Bring a coat", false, true, now()).unwrap();
+        let ines = add_comment(&mut c, ev, 1, NewComment { content: "Bring a coat", private: false, announce: true, parent: None }, now()).unwrap();
         assert!(matches!(ines, CommentAdded::Added { announcement: true, .. }));
-        let private = add_comment(&mut c, ev, 1, "Secret", true, true, now()).unwrap();
+        let private = add_comment(&mut c, ev, 1, NewComment { content: "Secret", private: true, announce: true, parent: None }, now()).unwrap();
         assert!(matches!(private, CommentAdded::Added { announcement: false, .. }), "private isn't announced");
         let a = announcements(&c, &[ev]).unwrap();
         assert_eq!(a.iter().map(|x| x.content.as_str()).collect::<Vec<_>>(), vec!["Bring a coat"]);
-        assert_eq!(add_comment(&mut c, ev, 99, "Hi", false, false, now()).unwrap(), CommentAdded::NotInvited);
+        assert_eq!(add_comment(&mut c, ev, 99, NewComment { content: "Hi", private: false, announce: false, parent: None }, now()).unwrap(), CommentAdded::NotInvited);
     }
 
     #[test]
@@ -4056,9 +4102,42 @@ mod notification_tests {
         assert_eq!(feed, vec!["From Ines"]);
     }
 
+    #[test]
+    fn a_private_question_gets_a_private_answer() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        c.execute("INSERT INTO guests (id, name, token, feed_token) VALUES (3, 'Ana', ?, ?)", params![new_token(), new_token()])
+            .unwrap();
+        invite_in(&c, ev, 3).unwrap();
+        let at = now();
+        let CommentAdded::Added { id: q, .. } = add_comment(&mut c, ev, 2, NewComment { content: "Is there parking?", private: true, announce: false, parent: None }, at).unwrap()
+        else { panic!() };
+        // Ines (host) answers in the thread: private, like the question; not an announcement.
+        let answer = add_comment(&mut c, ev, 1, NewComment { content: "Out back", private: false, announce: true, parent: Some(q) }, at).unwrap();
+        assert!(matches!(answer, CommentAdded::Added { announcement: false, .. }));
+        let CommentAdded::Added { id: a, .. } = answer else { panic!() };
+        // A reply to the reply joins the same thread.
+        let CommentAdded::Added { id: thanks, .. } = add_comment(&mut c, ev, 2, NewComment { content: "Thanks", private: false, announce: false, parent: Some(a) }, at).unwrap()
+        else { panic!() };
+        let seen = |c: &mut Connection, who| -> Vec<(String, Option<i64>, bool)> {
+            comments_visible_to(c, who, &[ev]).unwrap().into_iter().map(|x| (x.content, x.parent_id, x.private)).collect()
+        };
+        let thread = vec![("Is there parking?".to_string(), None, true), ("Out back".into(), Some(q), true), ("Thanks".into(), Some(q), true)];
+        assert_eq!(seen(&mut c, 2), thread, "Ben sees the host's answer");
+        assert_eq!(seen(&mut c, 1), thread);
+        assert!(seen(&mut c, 3).is_empty(), "Ana sees none of it");
+        assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Me too", private: false, announce: false, parent: Some(q) }, at).unwrap(), CommentAdded::NoSuchComment);
+        assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev].0, 1, "the answer counts as new for Ben");
+        assert_eq!(feed_comments(&mut c, 2, 10).unwrap().len(), 1);
+        // Public threads take anyone's replies; a comment on another party can't be replied to here.
+        let CommentAdded::Added { id: open, .. } = add_comment(&mut c, ev, 1, NewComment { content: "Bring chairs?", private: false, announce: false, parent: None }, at).unwrap()
+        else { panic!() };
+        assert!(matches!(add_comment(&mut c, ev, 3, NewComment { content: "I've got two", private: false, announce: false, parent: Some(open) }, at).unwrap(), CommentAdded::Added { .. }));
+        assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Hm", private: false, announce: false, parent: Some(thanks + 1000) }, at).unwrap(), CommentAdded::NoSuchComment);
+    }
+
     fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {
         let at: Timestamp = format!("{at}Z").parse().unwrap();
-        assert!(matches!(add_comment(c, ev, guest, text, private, false, at).unwrap(), CommentAdded::Added { .. }));
+        assert!(matches!(add_comment(c, ev, guest, NewComment { content: text, private, announce: false, parent: None }, at).unwrap(), CommentAdded::Added { .. }));
     }
 
     fn digests(c: &mut Connection, at: &str) -> Vec<(String, &'static str, Vec<String>)> {

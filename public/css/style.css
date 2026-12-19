@@ -399,6 +399,13 @@ html[data-fw="nes"][data-effective="dark"] body {
 .rsvp-note > span {
     display: block;
 }
+.rsvp-private {
+    display: block;
+    margin: 0.5rem 0;
+}
+.event-going {
+    line-height: 1.6;
+}
 .guest-note {
     font-size: 0.9em;
     max-width: 18rem;

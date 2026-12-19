@@ -40,7 +40,7 @@
     {% endif %}
     {% endif %}
     {{ when_where(invite) }}
-    {{ rsvp(invite, from="event") }}
+    {{ rsvp(invite, from="event", going=going) }}
     {% if description_html %}
     <section class="event-description">
         {{ description_html }}
@@ -121,7 +121,8 @@
             <tbody>
                 {% for row in guest_list.rows %}
                 <tr class="rsvp-{{ row.response or 'none' }}">
-                    <td>{{ row.name }}{% if row.is_you %} (you){% endif %}{% if row.is_host %} <small class="{{ cls.muted }}">host</small>{% endif %}</td>
+                    <td>{{ row.name }}{% if row.is_you %} (you){% endif %}{% if row.is_host %} <small class="{{ cls.muted }}">host</small>{% endif %}
+                        {%- if row.private and row.response %} <small class="{{ cls.muted }}" title="Other guests don't see this answer">private</small>{% endif %}</td>
                     <td>
                         {%- if row.response == "yes" %}Going{% if row.plus_ones %} <strong>+{{ row.plus_ones }}</strong>{% endif %}
                         {%- if row.plus_one_names %}<br /><small>{{ row.plus_one_names }}</small>{% endif %}

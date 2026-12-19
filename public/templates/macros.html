@@ -5,8 +5,21 @@
 {#- An event's RSVP counts plus the guest's own RSVP: a form until
     RSVPs close (a grace period after the event), then their answer. `from` tells the
     server which page to return to ("list" or "event"). -#}
-{% macro rsvp(invite, from="list") %}
-{% if not invite.cancelled %}
+{% macro rsvp(invite, from="list", going=none) %}
+{% if not invite.cancelled and going is not none and (going.names or going.more) %}
+{#- The party page names who's going, except anyone who kept their answer
+    private; they and everyone's plus-ones are "more". -#}
+<p class="event-going">
+    <strong>Going:</strong>
+    {% for name in going.names -%}
+    {{ name }}{% if not loop.last %}{% if loop.revindex == 2 and not going.more %} and {% else %}, {% endif %}{% endif %}
+    {%- endfor %}
+    {%- if going.more %}{% if going.names %}, and {{ going.more }} more{% else %}{{ going.more }} {{ "person" if going.more == 1 else "people" }}{% endif %}
+    <small class="{{ cls.muted }}">(plus-ones, and anyone who kept their answer private)</small>{% endif %}.
+    <br /><strong>{{ invite.counts.maybe }}</strong> maybe ·
+    <strong>{{ invite.counts.no }}</strong> can't make it
+</p>
+{% elif not invite.cancelled %}
 <p class="event-counts">
     <strong>{{ invite.counts.yes }}</strong> going{% if invite.counts.plus_ones %} + {{ invite.counts.plus_ones }} {{ "guest" if invite.counts.plus_ones == 1 else "guests" }}{% endif %} ·
     <strong>{{ invite.counts.maybe }}</strong> maybe ·
@@ -72,6 +85,11 @@
     </fieldset>
     {% endif %}
     {% if not invite.is_host %}
+    <label class="rsvp-private">
+        <input type="checkbox" class="{{ cls.checkbox }}" name="private" {% if invite.rsvp_private %}checked{% endif %} />
+        <span>Keep my answer private <small class="{{ cls.muted }}">(other guests won't see your name among who's
+            going; the hosts still do)</small></span>
+    </label>
     {#- On the list it's folded away, so cards stay short; open if they wrote one. -#}
     {% if from != "event" %}<details class="rsvp-note-fold"{% if invite.host_note %} open{% endif %}><summary>Note for the host (allergies, arriving late…)</summary>{% endif %}
     <label class="rsvp-note">

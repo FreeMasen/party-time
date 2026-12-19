@@ -161,6 +161,8 @@ UPDATE guests SET email_invites = false, email_changes = false, email_reminders 
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS announcement BOOLEAN DEFAULT false;
 -- A note to the hosts with an RSVP ('no nuts, please'); only hosts see it.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
+-- Keep my answer private: other guests don't see my name among who's going.
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS rsvp_private BOOLEAN DEFAULT false;
 -- When the guest last opened the party's page, for 'new since you looked'.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS seen_at TIMESTAMP;
 -- Who's bringing what: things the party needs, and who said they'd bring
@@ -667,6 +669,8 @@ pub struct GuestInvite {
     pub is_host: bool,
     /// Their note to the hosts with their RSVP.
     pub host_note: String,
+    /// They asked that other guests not see their name among who's going.
+    pub rsvp_private: bool,
 }
 
 /// How many invitees have answered each way.
@@ -677,6 +681,33 @@ pub struct RsvpCounts {
     pub maybe: i64,
     /// People the "yes" guests are bringing.
     pub plus_ones: i64,
+}
+
+/// Who's going, as a guest (not a host) sees it: the names of those who
+/// said yes and didn't keep it private, and how many more people are
+/// coming (their plus-ones, and everyone who kept their answer private).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Going {
+    pub names: Vec<String>,
+    pub more: i64,
+}
+
+impl Going {
+    /// `viewer` counts as named ("you") whatever they chose: it's their own answer.
+    pub fn from_rsvps(rsvps: &[Rsvp], viewer: i64) -> Self {
+        let mut going = Going::default();
+        for r in rsvps.iter().filter(|r| r.response.as_deref() == Some("yes")) {
+            going.more += r.plus_ones.max(0);
+            if r.guest.id == viewer {
+                going.names.insert(0, "you".to_string());
+            } else if r.private {
+                going.more += 1;
+            } else {
+                going.names.push(r.guest.name.clone());
+            }
+        }
+        going
+    }
 }
 
 /// One guest's answer for an event, for the host.
@@ -692,6 +723,8 @@ pub struct Rsvp {
     pub plus_one_names: String,
     /// Their note to the hosts.
     pub host_note: String,
+    /// Other guests don't see their name among who's going.
+    pub private: bool,
 }
 
 pub const RESPONSES: [&str; 3] = ["yes", "no", "maybe"];
@@ -1232,6 +1265,7 @@ fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
         plus_ones: r.get(EVENT_COL_COUNT + 6)?,
         plus_one_names: r.get(EVENT_COL_COUNT + 7)?,
         host_note: r.get(EVENT_COL_COUNT + 8)?,
+        rsvp_private: r.get(EVENT_COL_COUNT + 9)?,
     })
 }
 
@@ -1250,7 +1284,8 @@ fn guest_invite_cols() -> String {
         "{}, i.response, {}, {}, {}, coalesce(i.host, false), \
          (SELECT CAST(coalesce(sum(x.plus_ones), 0) AS BIGINT) FROM invitations x \
            WHERE x.event_id = e.id AND x.response = 'yes'), \
-         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, ''), coalesce(i.host_note, '')",
+         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, ''), coalesce(i.host_note, ''), \
+         coalesce(i.rsvp_private, false)",
         event_cols(),
         count("yes"),
         count("no"),
@@ -1342,6 +1377,8 @@ pub struct RsvpAnswer<'a> {
     pub plus_one_names: &'a str,
     /// A note to the hosts (whatever the answer); `None` leaves it as it is.
     pub host_note: Option<&'a str>,
+    /// Keep their name off the list of who's going that other guests see.
+    pub private: bool,
 }
 
 /// The longest note to the hosts with an RSVP.
@@ -1382,7 +1419,7 @@ pub fn set_rsvp(
         Some((false, false, _)) => {
             t.execute(
                 "UPDATE invitations SET response = ?, responded_at = CAST(? AS TIMESTAMPTZ), \
-                 plus_ones = ?, plus_one_names = ?, host_note = coalesce(?, host_note) \
+                 plus_ones = ?, plus_one_names = ?, host_note = coalesce(?, host_note), rsvp_private = ? \
                  WHERE event_id = ? AND guest_id = ?",
                 params![
                     answer.response,
@@ -1390,6 +1427,7 @@ pub fn set_rsvp(
                     plus_ones,
                     names,
                     answer.host_note.map(str::trim),
+                    answer.private,
                     event_id,
                     guest_id
                 ],
@@ -1404,7 +1442,8 @@ pub fn set_rsvp(
 pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<Rsvp>> {
     let mut stmt = c.prepare(
         &format!("SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), epoch_us(i.responded_at), \
-         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, ''), coalesce(i.host_note, '') \
+         CAST(coalesce(i.plus_ones, 0) AS BIGINT), coalesce(i.plus_one_names, ''), coalesce(i.host_note, ''), \
+         coalesce(i.rsvp_private, false) \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
          WHERE i.event_id = ? ORDER BY coalesce(i.host, false) DESC, g.name, g.id"),
     )?;
@@ -1418,6 +1457,7 @@ pub fn rsvps_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<Vec<
             plus_ones: r.get(GUEST_COL_COUNT + 3)?,
             plus_one_names: r.get(GUEST_COL_COUNT + 4)?,
             host_note: r.get(GUEST_COL_COUNT + 5)?,
+            private: r.get(GUEST_COL_COUNT + 6)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -3691,7 +3731,7 @@ mod plus_one_tests {
 
     fn rsvp(c: &mut Connection, event: i64, response: &str, n: i64, names: &str) -> RsvpOutcome {
         let now: DateTime = "2099-01-01T00:00".parse().unwrap();
-        let answer = RsvpAnswer { response, plus_ones: n, plus_one_names: names, host_note: None };
+        let answer = RsvpAnswer { response, plus_ones: n, plus_one_names: names, host_note: None, private: false };
         set_rsvp(c, event, 2, &answer, now, jiff::SignedDuration::ZERO).unwrap()
     }
 
@@ -3894,14 +3934,42 @@ mod notification_tests {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
         let at: DateTime = "2099-05-01T12:00".parse().unwrap();
         let grace = jiff::SignedDuration::from_hours(1);
-        let answer = RsvpAnswer { response: "yes", plus_ones: 0, plus_one_names: "", host_note: Some(" No nuts ") };
+        let answer = RsvpAnswer { response: "yes", plus_ones: 0, plus_one_names: "", host_note: Some(" No nuts "), private: false };
         set_rsvp(&mut c, ev, 2, &answer, at, grace).unwrap();
         // The list's form doesn't carry the note, and leaves it alone.
-        let answer = RsvpAnswer { response: "maybe", plus_ones: 0, plus_one_names: "", host_note: None };
+        let answer = RsvpAnswer { response: "maybe", plus_ones: 0, plus_one_names: "", host_note: None, private: false };
         set_rsvp(&mut c, ev, 2, &answer, at, grace).unwrap();
         assert_eq!(guest_invitation(&mut c, 2, ev).unwrap().unwrap().host_note, "No nuts");
         let rows = rsvps_for_event(&mut c, ev).unwrap();
         assert_eq!(rows.iter().find(|r| r.guest.id == 2).unwrap().host_note, "No nuts");
+    }
+
+    #[test]
+    fn private_answers_hide_names_not_numbers() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        for (id, name) in [(3, "Ana"), (4, "Dev")] {
+            c.execute(
+                "INSERT INTO guests (id, name, token, feed_token) VALUES (?, ?, ?, ?)",
+                params![id, name, new_token(), new_token()],
+            )
+            .unwrap();
+            invite_in(&c, ev, id).unwrap();
+        }
+        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
+        let grace = jiff::SignedDuration::from_hours(1);
+        let yes = |plus_ones, private| RsvpAnswer { response: "yes", plus_ones, plus_one_names: "", host_note: None, private };
+        set_rsvp(&mut c, ev, 2, &yes(1, false), at, grace).unwrap();
+        set_rsvp(&mut c, ev, 3, &yes(0, true), at, grace).unwrap();
+        let no = RsvpAnswer { response: "no", plus_ones: 0, plus_one_names: "", host_note: None, private: false };
+        set_rsvp(&mut c, ev, 4, &no, at, grace).unwrap();
+        let rows = rsvps_for_event(&mut c, ev).unwrap();
+        // Dev sees Ines (the host) and Ben by name, and Ben's plus-one and Ana as "more".
+        assert_eq!(Going::from_rsvps(&rows, 4), Going { names: vec!["Ines".into(), "Ben".into()], more: 2 });
+        // Ana sees herself, though she kept it private from everyone else.
+        assert_eq!(Going::from_rsvps(&rows, 3), Going { names: vec!["you".into(), "Ines".into(), "Ben".into()], more: 1 });
+        assert!(guest_invitation(&mut c, 3, ev).unwrap().unwrap().rsvp_private);
+        // Hosts still see it all.
+        assert!(rows.iter().find(|r| r.guest.id == 3).unwrap().private);
     }
 
     #[test]

@@ -187,9 +187,9 @@ mod tests {
     #[test]
     fn host_export_omits_emails_and_round_trips() {
         let rows = vec![
-            Rsvp { guest: guest(1, "Maya", Some("maya@example.test")), response: Some("yes".into()), is_host: true, responded_at: None, plus_ones: 2, plus_one_names: "Ana, Luis".into(), host_note: String::new() },
-            Rsvp { guest: guest(7, "=HYPERLINK(\"x\")", None), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new() },
-            Rsvp { guest: guest(9, "O'Brien, Pat", Some("pat@example.test")), response: Some("maybe".into()), is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new() },
+            Rsvp { guest: guest(1, "Maya", Some("maya@example.test")), response: Some("yes".into()), is_host: true, responded_at: None, plus_ones: 2, plus_one_names: "Ana, Luis".into(), host_note: String::new(), private: false },
+            Rsvp { guest: guest(7, "=HYPERLINK(\"x\")", None), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new(), private: false },
+            Rsvp { guest: guest(9, "O'Brien, Pat", Some("pat@example.test")), response: Some("maybe".into()), is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new(), private: false },
         ];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Host);
         assert!(!csv.contains("maya@example.test"));
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn admin_export_has_mail_merge_columns_and_round_trips() {
         let link = |g: &Guest| format!("https://party.example/i/{}", g.token);
-        let rows = vec![Rsvp { guest: guest(3, "Theo", Some("theo@example.test")), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new() }];
+        let rows = vec![Rsvp { guest: guest(3, "Theo", Some("theo@example.test")), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new(), private: false }];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Admin { link: &link });
         assert!(csv.starts_with("guest_id,name,email,link,response,plus_ones,plus_one_names,host,responded_at,note\r\n"), "{csv}");
         assert!(csv.contains("theo@example.test,https://party.example/i/t,"), "{csv}");

@@ -1037,6 +1037,8 @@ struct InviteView {
     plus_one_names: String,
     /// Their note to the hosts.
     host_note: String,
+    /// They kept their answer off the list other guests see.
+    rsvp_private: bool,
     /// On the list: comments by others since they last opened the party,
     /// and whether its time or place changed since then.
     unseen_comments: i64,
@@ -1193,6 +1195,7 @@ impl InviteView {
             plus_ones: invite.plus_ones,
             plus_one_names: invite.plus_one_names,
             host_note: invite.host_note,
+            rsvp_private: invite.rsvp_private,
             unseen_comments: 0,
             changed_since_seen: false,
             just_saved: false,
@@ -1697,8 +1700,11 @@ async fn event_page(
             let comments = data::comments_visible_to(c, guest_id, &[event_id])?;
             let since = data::mark_seen(c, guest_id, event_id, crate::clock::now())?;
             let bring = (data::bring_items(c, event_id)?, if invite.is_host { data::hosted_parties(c, guest_id, event_id)? } else { Vec::new() });
-            // Only hosts see who else is invited and how they answered.
-            let guest_list = if invite.is_host { data::rsvps_for_event(c, event_id)? } else { Vec::new() };
+            // Hosts see who's invited and how they all answered; guests see
+            // who's going, except those who kept their answer private.
+            let rsvps = data::rsvps_for_event(c, event_id)?;
+            let going = data::Going::from_rsvps(&rsvps, guest_id);
+            let guest_list = if invite.is_host { rsvps } else { Vec::new() };
             let changes = data::banner_changes(c, &[event_id])?;
             // Hosts answer requests; guests see the ones they made.
             let requests = if invite.is_host {
@@ -1706,10 +1712,10 @@ async fn event_page(
             } else {
                 data::my_invite_requests(c, event_id, guest_id)?
             };
-            Ok(Some((invite, comments, guest_list, changes, requests, since, bring)))
+            Ok(Some((invite, comments, (guest_list, going), changes, requests, since, bring)))
         })
         .await?;
-    let Some((invite, comments, guest_list, changes, requests, since, (bring, hosted))) = found else {
+    let Some((invite, comments, (guest_list, going), changes, requests, since, (bring, hosted))) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let hosted: Vec<_> = hosted
@@ -1749,6 +1755,7 @@ async fn event_page(
             max_bring => data::MAX_BRING_CHARS,
             max_host_note => data::MAX_HOST_NOTE_CHARS,
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
+            going => Serde(going),
             requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
             max_name => MAX_NAME_CHARS,
         },
@@ -2149,6 +2156,8 @@ struct GuestListRow {
     plus_one_names: String,
     /// Their note to the hosts.
     note: String,
+    /// They asked that other guests not see their answer.
+    private: bool,
     /// Bringing more than the event now allows (its limit was lowered).
     over_limit: bool,
 }
@@ -2183,6 +2192,7 @@ impl GuestListView {
                     plus_ones: r.plus_ones,
                     plus_one_names: r.plus_one_names.clone(),
                     note: r.host_note.clone(),
+                    private: r.private,
                     over_limit: r.plus_ones > plus_one_limit,
                 })
                 .collect(),
@@ -2232,6 +2242,9 @@ struct RsvpForm {
     /// A note to the hosts; absent (the list's form) leaves it as it is.
     #[serde(default)]
     host_note: Option<String>,
+    /// "Keep my answer private": present when ticked.
+    #[serde(default)]
+    private: Option<String>,
     /// Which page the form was on: "event" for the event's own page,
     /// anything else for the list.
     #[serde(default)]
@@ -2856,11 +2869,12 @@ async fn rsvp(
     let guest_id = guest.id;
     let now = state.now().datetime();
     let response = form.response.clone();
+    let private = form.private.is_some();
     let grace = state.rsvp_grace;
     let outcome = state
         .db(move |c| {
             let answer =
-                data::RsvpAnswer { response: &response, plus_ones, plus_one_names: &names, host_note: note.as_deref() };
+                data::RsvpAnswer { response: &response, plus_ones, plus_one_names: &names, host_note: note.as_deref(), private };
             data::set_rsvp(c, event_id, guest_id, &answer, now, grace)
         })
         .await?;

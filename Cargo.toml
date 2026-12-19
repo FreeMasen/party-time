@@ -1,6 +1,6 @@
 [package]
 name = "party"
-version = "0.1.0-rc2"
+version = "0.1.0-rc3"
 edition = "2024"
 description = "Invite-only party planning: a small self-hosted events site"
 repository = "https://github.com/FreeMasen/party-time"

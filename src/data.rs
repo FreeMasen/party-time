@@ -234,6 +234,30 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_used_at TIMESTAMP NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_guest_idx ON sessions (guest_id);
+
+-- Passkeys (see passkey.rs): the public half of each, by credential ID.
+-- `passkey_handle` is the random user ID devices file a guest's passkeys
+-- under (never their guest ID or email).
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS passkey_handle VARCHAR;
+CREATE SEQUENCE IF NOT EXISTS passkeys_id_seq;
+CREATE TABLE IF NOT EXISTS passkeys (
+    id            BIGINT PRIMARY KEY DEFAULT nextval('passkeys_id_seq'),
+    guest_id      BIGINT NOT NULL,
+    credential_id VARCHAR NOT NULL UNIQUE,
+    public_key    VARCHAR NOT NULL,
+    sign_count    BIGINT NOT NULL DEFAULT 0,
+    name          VARCHAR NOT NULL DEFAULT '',
+    created_at    TIMESTAMP NOT NULL,
+    last_used_at  TIMESTAMP
+);
+-- Each passkey ceremony's challenge, used once, within PASSKEY_CHALLENGE_LIFE.
+-- guest_id is set when adding a passkey, NULL when signing in.
+CREATE TABLE IF NOT EXISTS passkey_challenges (
+    id         VARCHAR PRIMARY KEY,
+    guest_id   BIGINT,
+    challenge  VARCHAR NOT NULL,
+    created_at TIMESTAMP NOT NULL
+);
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
@@ -1874,7 +1898,9 @@ pub fn self_rotate(c: &mut Connection, guest_id: i64, what: Rotate) -> anyhow::R
         t.execute("UPDATE guests SET token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ?", params![now_utc, guest_id])?;
     }
     if what == Rotate::Link {
+        // "Lost your phone?": sign out everywhere, and forget its passkeys.
         t.execute("DELETE FROM sessions WHERE guest_id = ?", [guest_id])?;
+        t.execute("DELETE FROM passkeys WHERE guest_id = ?", [guest_id])?;
     }
     t.commit()?;
     Ok(Some(SelfRotate::Done(guest)))
@@ -2642,6 +2668,7 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
     t.execute("DELETE FROM email_changes WHERE guest_id = ?", [other])?;
     // Browsers signed in as either stay signed in, as the kept guest.
     t.execute("UPDATE sessions SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
+    t.execute("UPDATE passkeys SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
     t.execute("UPDATE invite_requests SET requested_by = ? WHERE requested_by = ?", params![keep, other])?;
     t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [other])?;
     t.execute("DELETE FROM guests WHERE id = ?", [other])?;
@@ -2687,6 +2714,7 @@ pub fn rotate_token(c: &mut Connection, guest_id: i64, feed: bool, keep_sessions
         .optional()?;
     if guest.is_some() && !keep_sessions {
         t.execute("DELETE FROM sessions WHERE guest_id = ?", [guest_id])?;
+        t.execute("DELETE FROM passkeys WHERE guest_id = ?", [guest_id])?;
     }
     t.commit()?;
     Ok(guest)
@@ -4177,5 +4205,222 @@ mod session_tests {
         age_link(&c, 8);
         assert!(upgrade_legacy_cookie(&mut c, &token, Some(7)).unwrap().is_none(), "an expired link can't sign in");
         assert!(upgrade_legacy_cookie(&mut c, &token, None).unwrap().is_some());
+    }
+}
+
+// ---- passkeys ----------------------------------------------------------------
+
+/// How long a passkey ceremony has to finish, and how many may be waiting
+/// at once (signing in needs no account, so this bounds what strangers can
+/// make the site store).
+pub const PASSKEY_CHALLENGE_LIFE: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
+const PASSKEY_CHALLENGES_MAX: i64 = 1000;
+/// The most passkeys one guest can have.
+pub const PASSKEYS_MAX: i64 = 20;
+
+/// The random ID a guest's passkeys are filed under on their devices.
+pub fn passkey_handle(c: &Connection, guest_id: i64) -> anyhow::Result<String> {
+    let existing: Option<String> =
+        c.query_row("SELECT passkey_handle FROM guests WHERE id = ?", [guest_id], |r| r.get(0)).optional()?.flatten();
+    if let Some(h) = existing {
+        return Ok(h);
+    }
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).expect("OS random number generator unavailable");
+    let handle = crate::passkey::b64url(&raw);
+    c.execute("UPDATE guests SET passkey_handle = ? WHERE id = ?", params![handle, guest_id])?;
+    Ok(handle)
+}
+
+/// Starts a ceremony: a fresh challenge, returned with its ID. `None` when
+/// too many are already waiting.
+pub fn new_passkey_challenge(c: &Connection, guest_id: Option<i64>) -> anyhow::Result<Option<(String, Vec<u8>)>> {
+    let now = crate::clock::now();
+    let cutoff = utc_civil(now.checked_sub(PASSKEY_CHALLENGE_LIFE)?).to_string();
+    c.execute("DELETE FROM passkey_challenges WHERE created_at < CAST(? AS TIMESTAMP)", [&cutoff])?;
+    let waiting: i64 = c.query_row("SELECT count(*) FROM passkey_challenges", [], |r| r.get(0))?;
+    if waiting >= PASSKEY_CHALLENGES_MAX {
+        return Ok(None);
+    }
+    let mut challenge = [0u8; 32];
+    getrandom::fill(&mut challenge).expect("OS random number generator unavailable");
+    let id = new_token();
+    c.execute(
+        "INSERT INTO passkey_challenges (id, guest_id, challenge, created_at) VALUES (?, ?, ?, CAST(? AS TIMESTAMP))",
+        params![id, guest_id, crate::passkey::b64url(&challenge), utc_civil(now).to_string()],
+    )?;
+    Ok(Some((id, challenge.to_vec())))
+}
+
+/// Uses up a ceremony's challenge: (who started it, the challenge), if it
+/// exists and is still fresh.
+pub fn take_passkey_challenge(c: &Connection, id: &str) -> anyhow::Result<Option<(Option<i64>, Vec<u8>)>> {
+    let cutoff = utc_civil(crate::clock::now().checked_sub(PASSKEY_CHALLENGE_LIFE)?).to_string();
+    let row: Option<(Option<i64>, String, bool)> = c
+        .query_row(
+            "SELECT guest_id, challenge, created_at >= CAST(? AS TIMESTAMP) FROM passkey_challenges WHERE id = ?",
+            params![cutoff, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    // Gone either way; only one taker gets it.
+    if c.execute("DELETE FROM passkey_challenges WHERE id = ?", [id])? == 0 {
+        return Ok(None);
+    }
+    Ok(row.filter(|r| r.2).and_then(|(g, ch, _)| crate::passkey::from_b64url(&ch).map(|ch| (g, ch))))
+}
+
+/// A guest's passkey, as /me lists it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyInfo {
+    pub id: i64,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
+}
+
+pub enum AddPasskey {
+    Added,
+    /// This device's passkey is already saved.
+    Duplicate,
+    TooMany,
+}
+
+pub fn add_passkey(c: &mut Connection, guest_id: i64, key: &crate::passkey::NewPasskey, name: &str) -> anyhow::Result<AddPasskey> {
+    let t = c.transaction()?;
+    let id = crate::passkey::b64url(&key.credential_id);
+    let exists: bool = t.query_row("SELECT count(*) > 0 FROM passkeys WHERE credential_id = ?", [&id], |r| r.get(0))?;
+    if exists {
+        return Ok(AddPasskey::Duplicate);
+    }
+    let count: i64 = t.query_row("SELECT count(*) FROM passkeys WHERE guest_id = ?", [guest_id], |r| r.get(0))?;
+    if count >= PASSKEYS_MAX {
+        return Ok(AddPasskey::TooMany);
+    }
+    t.execute(
+        "INSERT INTO passkeys (guest_id, credential_id, public_key, sign_count, name, created_at) \
+         VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP))",
+        params![
+            guest_id,
+            id,
+            crate::passkey::b64url(&key.public_key),
+            key.sign_count as i64,
+            name,
+            utc_civil(crate::clock::now()).to_string()
+        ],
+    )?;
+    t.commit()?;
+    Ok(AddPasskey::Added)
+}
+
+/// A stored passkey, to check a sign-in against.
+pub struct StoredPasskey {
+    pub id: i64,
+    pub guest_id: i64,
+    pub public_key: Vec<u8>,
+    pub sign_count: u32,
+}
+
+pub fn passkey_by_credential(c: &Connection, credential_id: &[u8]) -> anyhow::Result<Option<StoredPasskey>> {
+    let row: Option<(i64, i64, String, i64)> = c
+        .query_row(
+            "SELECT id, guest_id, public_key, sign_count FROM passkeys WHERE credential_id = ?",
+            [crate::passkey::b64url(credential_id)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(id, guest_id, key, count)| {
+        Some(StoredPasskey {
+            id,
+            guest_id,
+            public_key: crate::passkey::from_b64url(&key)?,
+            sign_count: u32::try_from(count).unwrap_or(0),
+        })
+    }))
+}
+
+/// Notes a sign-in with a passkey: its new signature count.
+pub fn passkey_used(c: &Connection, id: i64, sign_count: u32) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE passkeys SET sign_count = ?, last_used_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+        params![sign_count as i64, utc_civil(crate::clock::now()).to_string(), id],
+    )?;
+    Ok(())
+}
+
+pub fn passkeys_for(c: &Connection, guest_id: i64) -> anyhow::Result<Vec<PasskeyInfo>> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT id, name, strftime(created_at, {SQL_ISO}), strftime(last_used_at, {SQL_ISO}) \
+         FROM passkeys WHERE guest_id = ? ORDER BY id"
+    ))?;
+    let ts = |d: Option<DateTime>| d.and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()).map(|z| z.timestamp());
+    let rows = stmt.query_map([guest_id], |r| {
+        Ok(PasskeyInfo {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            created_at: ts(parse_datetime(r, 2)?).unwrap_or(Timestamp::UNIX_EPOCH),
+            last_used_at: ts(parse_datetime(r, 3)?),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The credential IDs a guest already has, so a device doesn't save a second.
+pub fn passkey_credentials(c: &Connection, guest_id: i64) -> anyhow::Result<Vec<String>> {
+    let mut stmt = c.prepare("SELECT credential_id FROM passkeys WHERE guest_id = ? ORDER BY id")?;
+    let rows = stmt.query_map([guest_id], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn delete_passkey(c: &Connection, guest_id: i64, id: i64) -> anyhow::Result<bool> {
+    Ok(c.execute("DELETE FROM passkeys WHERE id = ? AND guest_id = ?", [id, guest_id])? == 1)
+}
+
+#[cfg(test)]
+mod passkey_tests {
+    use super::*;
+    use crate::passkey::{RelyingParty, tests::Device, verify_assertion, verify_registration};
+
+    #[test]
+    fn a_passkey_from_start_to_lost_phone() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        let CreateGuest::Created(g) = create_guest(&mut c, "Rosa", Some("rosa@example.test")).unwrap() else { panic!() };
+        let handle = passkey_handle(&c, g.id).unwrap();
+        assert_eq!(passkey_handle(&c, g.id).unwrap(), handle, "stable");
+        let rp = RelyingParty::from_public_url("https://party.example", "P").unwrap();
+        let mut d = Device::new();
+
+        let (id, challenge) = new_passkey_challenge(&c, Some(g.id)).unwrap().unwrap();
+        let (client, obj) = d.register(&rp, &challenge);
+        let key = verify_registration(&rp, &challenge, &client, &obj).unwrap();
+        assert_eq!(take_passkey_challenge(&c, &id).unwrap(), Some((Some(g.id), challenge.clone())));
+        assert_eq!(take_passkey_challenge(&c, &id).unwrap(), None, "used once");
+        assert!(matches!(add_passkey(&mut c, g.id, &key, "phone").unwrap(), AddPasskey::Added));
+        assert!(matches!(add_passkey(&mut c, g.id, &key, "phone").unwrap(), AddPasskey::Duplicate));
+        assert_eq!(passkey_credentials(&c, g.id).unwrap(), vec![crate::passkey::b64url(&d.credential_id)]);
+
+        let (id, challenge) = new_passkey_challenge(&c, None).unwrap().unwrap();
+        let (client, auth, sig) = d.sign_in(&rp, &challenge);
+        let (_, ch) = take_passkey_challenge(&c, &id).unwrap().unwrap();
+        let stored = passkey_by_credential(&c, &d.credential_id).unwrap().unwrap();
+        assert_eq!(stored.guest_id, g.id);
+        let count = verify_assertion(&rp, &ch, &client, &auth, &sig, &stored.public_key, stored.sign_count).unwrap();
+        passkey_used(&c, stored.id, count).unwrap();
+        assert!(passkeys_for(&c, g.id).unwrap()[0].last_used_at.is_some());
+
+        // Lost phone: a new link signs out everywhere and forgets passkeys.
+        self_rotate(&mut c, g.id, Rotate::Link).unwrap();
+        assert!(passkey_by_credential(&c, &d.credential_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_challenges_dont_count() {
+        let c = Connection::open_in_memory().unwrap();
+        let mut c = c;
+        init(&mut c).unwrap();
+        let (id, _) = new_passkey_challenge(&c, None).unwrap().unwrap();
+        c.execute("UPDATE passkey_challenges SET created_at = created_at - INTERVAL 6 MINUTE", []).unwrap();
+        assert_eq!(take_passkey_challenge(&c, &id).unwrap(), None);
     }
 }

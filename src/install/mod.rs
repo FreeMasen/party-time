@@ -58,6 +58,13 @@ pub struct Answers {
     /// from before this keep permanent links until the admin says otherwise.
     #[serde(default)]
     pub link_days: u32,
+    /// Guests can add passkeys and sign in with them (PARTY_PASSKEYS).
+    #[serde(default = "yes")]
+    pub passkeys: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Outgoing email settings. The SMTP password isn't here: it lives in
@@ -328,6 +335,15 @@ impl Form<'_> {
             .default(d.host_requests)
             .interact()?;
 
+        let passkeys = Confirm::with_theme(self.theme)
+            .with_prompt(if public_url.starts_with("https://") {
+                "Let guests add passkeys, to sign in with Face ID, a fingerprint or their device PIN?"
+            } else {
+                "Let guests add passkeys? (Browsers only offer them over HTTPS, which this address isn't.)"
+            })
+            .default(d.passkeys && public_url.starts_with("https://"))
+            .interact()?;
+
         // A proxy reaches party-time on loopback; without one guests do.
         let listen_default = match (d.listen.parse::<SocketAddr>(), proxy) {
             (Ok(a), Proxy::None) if a.ip().is_loopback() => format!("0.0.0.0:{}", a.port()),
@@ -349,6 +365,7 @@ impl Form<'_> {
             timezone: Some(timezone.trim().to_string()),
             rsvp_grace: rsvp_grace.trim().to_string(),
             host_requests,
+            passkeys,
             listen: listen.trim().to_string(),
             ..d.clone()
         };
@@ -698,6 +715,7 @@ fn print_summary(plan: &Plan) {
         ("Time zone", a.timezone.clone().unwrap_or_default()),
         ("RSVPs stay open", format!("{} after a party", a.rsvp_grace)),
         ("Guests can ask to host", if a.host_requests { "yes" } else { "no" }.to_string()),
+        ("Passkeys", if a.passkeys { "on" } else { "off" }.to_string()),
         ("Personal links work", match (a.email.transport, a.link_days) {
             (Transport::Off, _) | (_, 0) => "forever".to_string(),
             (_, 1) => "until unused for 1 day".to_string(),
@@ -944,6 +962,7 @@ fn env_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
         ("PARTY_TZ", a.timezone.clone()),
         ("PARTY_RSVP_GRACE", Some(a.rsvp_grace.clone())),
         ("PARTY_HOST_REQUESTS", Some(if a.host_requests { "on" } else { "off" }.to_string())),
+        ("PARTY_PASSKEYS", Some(if a.passkeys { "on" } else { "off" }.to_string())),
         // What applies: links can't expire without email to sign in by.
         ("PARTY_LINK_DAYS", Some(if a.email.transport == Transport::Off { 0 } else { a.link_days }.to_string())),
         ("PARTY_LISTEN", Some(a.listen.clone())),
@@ -1017,6 +1036,7 @@ fn fresh_answers() -> Answers {
         service_user: "party".into(),
         email: EmailAnswers::default(),
         host_requests: false,
+        passkeys: true,
         // Only asked once email is on; a new install suggests 90 days unused.
         link_days: 90,
     }
@@ -1065,6 +1085,12 @@ fn previous_answers(config_dir: &Path, target: &files::Target) -> (Option<Answer
     if let Some(v) = env.get("PARTY_HOST_REQUESTS") {
         a.host_requests = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1");
     }
+    // Before PARTY_PASSKEYS existed the server didn't have them; they're on
+    // by default now, where browsers allow them.
+    a.passkeys = match env.get("PARTY_PASSKEYS") {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1"),
+        None => a.public_url.starts_with("https://"),
+    };
     if let Some(v) = env.get("PARTY_LISTEN") {
         a.listen = v.clone();
     }

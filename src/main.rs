@@ -108,6 +108,12 @@ enum Command {
         #[arg(long, env = "PARTY_HOST_REQUESTS", default_value = "off",
               value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         host_requests: bool,
+        /// Let guests add passkeys (Face ID, fingerprint or PIN on their
+        /// device) and sign in with them, beside links and email ("on" or
+        /// "off"). Browsers only offer passkeys over HTTPS (or on localhost).
+        #[arg(long, env = "PARTY_PASSKEYS", default_value = "on",
+              value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        passkeys: bool,
         #[command(flatten)]
         email: party::email::EmailConfig,
     },
@@ -418,7 +424,7 @@ fn main() -> anyhow::Result<()> {
             println!("Start the server with `party-time serve`.");
             Ok(())
         }
-        Command::Serve { listen, admin_listen, timezone, rsvp_grace, link_days, host_requests, email } => {
+        Command::Serve { listen, admin_listen, timezone, rsvp_grace, link_days, host_requests, passkeys, email } => {
             let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
                 Some(name) => TimeZone::get(&name)
@@ -434,6 +440,7 @@ fn main() -> anyhow::Result<()> {
                 rsvp_grace,
                 link_days,
                 host_requests,
+                passkeys,
                 &email,
                 &cli.admin_token_file,
             ))
@@ -505,6 +512,7 @@ async fn serve(
     rsvp_grace: SignedDuration,
     link_days: u32,
     host_requests: bool,
+    passkeys: bool,
     email: &party::email::EmailConfig,
     token_file: &Path,
 ) -> anyhow::Result<()> {
@@ -542,7 +550,15 @@ async fn serve(
         .with_context(|| format!("opening database {}", db.display()))?
         .with_mailer(mailer)
         .with_host_requests(host_requests)
+        .with_passkeys(passkeys)
         .with_link_days(link_days);
+    match &state.passkeys {
+        Some(rp) if !rp.origin.starts_with("https://") && rp.id != "localhost" => {
+            tracing::warn!("passkeys are on, but browsers only offer them over HTTPS; {} isn't", rp.origin)
+        }
+        Some(rp) => tracing::info!("guests can sign in with passkeys for {}", rp.id),
+        None => tracing::info!("passkeys are off"),
+    }
     match state.link_days {
         Some(days) => tracing::info!("guests' links stop working after {days} days unused"),
         None if link_days > 0 => tracing::warn!("PARTY_LINK_DAYS is set but outgoing email is off, so links stay permanent"),

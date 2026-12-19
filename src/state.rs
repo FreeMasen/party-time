@@ -40,6 +40,8 @@ pub struct AppState {
     /// Days unused after which a guest's link stops working
     /// (`PARTY_LINK_DAYS`); None for never. Only with email on, since email is how they sign in after.
     pub link_days: Option<u32>,
+    /// Who passkeys are for, when they're on (`PARTY_PASSKEYS`).
+    pub passkeys: Option<Arc<crate::passkey::RelyingParty>>,
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
     sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
@@ -73,6 +75,7 @@ impl AppState {
             rsvp_grace,
             host_requests: false,
             link_days: None,
+            passkeys: None,
             sign_in_ips: Arc::default(),
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
             mailer: None,
@@ -118,6 +121,15 @@ impl AppState {
     /// without email there'd be no way back in, so links stay permanent.
     pub fn with_link_days(mut self, days: u32) -> Self {
         self.link_days = Some(days).filter(|&d| d > 0 && self.mailer.is_some());
+        self
+    }
+
+    /// Lets guests add passkeys and sign in with them.
+    pub fn with_passkeys(mut self, on: bool) -> Self {
+        self.passkeys = on
+            .then(|| crate::passkey::RelyingParty::from_public_url(&self.public_url, "Party Party Party"))
+            .flatten()
+            .map(Arc::new);
         self
     }
 

@@ -43,6 +43,12 @@
 {% elif notice == "asked" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Asked.</strong> Whoever runs this site
     will let you know. Until they answer, you can't ask again.</p></div>
+{% elif notice == "passkey-added" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Passkey saved.</strong> Next time this
+    device asks who you are, choose "Sign in with a passkey".</p></div>
+{% elif notice == "passkey-removed" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Passkey removed.</strong> It can't sign
+    you in here anymore. (Your device may still list it; you can delete it there too.)</p></div>
 {% elif notice == "email-sent" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>Check your inbox.</strong> We sent a link to the new address. Open it within a day to finish;
@@ -68,13 +74,39 @@
     <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
     <form method="post" action="/me/rotate" id="lost-phone">
         <h3>Lost a phone, or think someone else has your link?</h3>
-        <p class="{{ cls.muted }}">Get a new one. The old link stops working and every other phone and computer
-            is signed out. Your calendar and feed subscriptions keep working (they can't sign anyone in; reset
+        <p class="{{ cls.muted }}">Get a new one. The old link stops working, every other phone and computer
+            is signed out{% if passkeys_on %}, and your passkeys are removed{% endif %}. Your calendar and feed subscriptions keep working (they can't sign anyone in; reset
             them below if you want). You can do this once every {{ rotate_minutes }} minutes.</p>
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get a new link</button>
     </form>
 </section>
 
+{% if passkeys_on %}
+<section class="me-passkeys {{ cls.card }}" id="passkeys">
+    <h2>Passkeys</h2>
+    <p>A passkey lets this phone or computer sign you in with Face ID, a fingerprint or its PIN, even after it
+        forgets you (in a private window, or months later). Your link and email sign-in keep working too.</p>
+    {% if passkeys %}
+    <ul class="passkey-list">
+        {% for p in passkeys %}
+        <li>
+            <span><strong>{{ p.name }}</strong> <small class="{{ cls.muted }}">added {{ p.added }}{% if p.used %}, last used {{ p.used }}{% endif %}</small></span>
+            <form method="post" action="/me/passkeys/{{ p.id }}/delete">
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">Remove</button>
+            </form>
+        </li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    <form method="post" action="/me#passkeys" data-passkey="register" class="passkey-form">
+        <button type="submit" class="{{ cls.button }}">Add a passkey on this device</button>
+        <p class="passkey-status form-error" role="alert" hidden></p>
+    </form>
+    <p class="passkey-unsupported {{ cls.muted }}" hidden>This browser can't make passkeys.</p>
+    <noscript><p class="{{ cls.muted }}">Adding a passkey needs JavaScript, which is off in this browser.</p></noscript>
+</section>
+
+{% endif %}
 {% if ask_to_host %}
 <section class="me-host" id="host">
     <h2>Host parties</h2>
@@ -175,3 +207,5 @@
     </form>
 </section>
 {% endblock %}
+
+{% block scripts %}{% if passkeys_on %}<script src="/js/passkeys.js" defer></script>{% endif %}{% endblock %}

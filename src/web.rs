@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
@@ -58,11 +58,17 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/ask-invite", post(ask_invite))
         .route("/events/{id}/requests/{request}/invite", post(invite_requested))
         .route("/events/{id}/requests/{request}/decline", post(decline_requested))
+        .route("/passkeys/register/start", post(passkey_register_start))
+        .route("/passkeys/register/finish", post(passkey_register_finish))
+        .route("/passkeys/login/start", post(passkey_login_start))
+        .route("/passkeys/login/finish", post(passkey_login_finish))
+        .route("/me/passkeys/{id}/delete", post(passkey_delete))
         .route("/feed/{token}", get(feed))
         .route("/calendar/{file}", get(calendar))
         // Only stylesheets are served from disk, so nothing else in
         // `public/` is exposed by accident.
         .nest_service("/css", ServeDir::new("public/css"))
+        .nest_service("/js", ServeDir::new("public/js"))
         .fallback(|| async { ErrorPage::not_found() })
         .method_not_allowed_fallback(|| async { ErrorPage::not_found() })
         .layer(middleware::map_response_with_state(state.clone(), render_error_pages))
@@ -157,6 +163,7 @@ fn signed_out(state: &AppState, jar: CookieJar, notice: Option<&str>, error: Opt
             error => error,
             next => next,
             email_sign_in => state.mailer.is_some(),
+            passkeys_on => state.passkeys.is_some(),
             valid_for => data::SIGN_IN_VALID_TEXT,
         },
     )?;
@@ -411,6 +418,224 @@ async fn signed_in(state: &AppState, jar: CookieJar, guest_id: i64, to: &str) ->
         .into_response())
 }
 
+// ---- passkeys ----------------------------------------------------------------
+//
+// The page's script (public/js/passkeys.js) runs each ceremony: it asks for
+// a challenge (`start`), has the browser make or use a passkey, and sends
+// the result back (`finish`). These are JSON-only: a cross-site form can't
+// send JSON, and SameSite=Lax keeps the cookie off cross-site requests, so
+// that's the CSRF story. See passkey.rs for the checks.
+
+/// A passkey request the site can't go on with, as JSON for the script.
+fn passkey_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+fn passkeys_off() -> Response {
+    passkey_error(StatusCode::NOT_FOUND, "Passkeys aren't turned on for this site.")
+}
+
+fn too_busy() -> Response {
+    passkey_error(StatusCode::SERVICE_UNAVAILABLE, "Too many people are doing this at once. Try again in a few minutes.")
+}
+
+/// How long the browser gives the guest to answer their device.
+const PASSKEY_TIMEOUT_MS: u64 = 300_000;
+
+/// Starts adding a passkey for the signed-in guest.
+async fn passkey_register_start(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(passkey_error(StatusCode::UNAUTHORIZED, "You're not signed in here anymore. Reload the page."));
+    };
+    let guest_id = guest.id;
+    let found = state
+        .db(move |c| {
+            Ok((data::new_passkey_challenge(c, Some(guest_id))?, data::passkey_handle(c, guest_id)?, data::passkey_credentials(c, guest_id)?))
+        })
+        .await?;
+    let (Some((id, challenge)), handle, existing) = found else { return Ok(too_busy()) };
+    let algorithms: Vec<_> = crate::passkey::ALGORITHMS.iter().map(|alg| serde_json::json!({ "type": "public-key", "alg": alg })).collect();
+    let exclude: Vec<_> = existing.iter().map(|id| serde_json::json!({ "type": "public-key", "id": id })).collect();
+    Ok(Json(serde_json::json!({
+        "challengeId": id,
+        "publicKey": {
+            "challenge": crate::passkey::b64url(&challenge),
+            "rp": { "id": rp.id, "name": rp.name },
+            "user": {
+                "id": handle,
+                "name": guest.email.clone().unwrap_or_else(|| guest.name.clone()),
+                "displayName": guest.name,
+            },
+            "pubKeyCredParams": algorithms,
+            "timeout": PASSKEY_TIMEOUT_MS,
+            "attestation": "none",
+            "authenticatorSelection": { "residentKey": "required", "requireResidentKey": true, "userVerification": "required" },
+            "excludeCredentials": exclude,
+        },
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeyRegistration {
+    challenge_id: String,
+    /// The credential ID, base64url (rawId).
+    id: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    attestation_object: String,
+    /// What to call it on /me ("iPhone"); optional.
+    #[serde(default)]
+    name: String,
+}
+
+/// Finishes adding a passkey.
+async fn passkey_register_finish(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PasskeyRegistration>,
+) -> Result<Response, WebError> {
+    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(passkey_error(StatusCode::UNAUTHORIZED, "You're not signed in here anymore. Reload the page."));
+    };
+    let guest_id = guest.id;
+    let challenge_id = body.challenge_id.clone();
+    let taken = state.db(move |c| data::take_passkey_challenge(c, &challenge_id)).await?;
+    // Only a challenge this guest started can add a passkey to their account.
+    let Some((_, challenge)) = taken.filter(|(by, _)| *by == Some(guest_id)) else {
+        return Ok(passkey_error(StatusCode::BAD_REQUEST, "That took too long, or was already used. Try again."));
+    };
+    let (Some(client), Some(object)) = (crate::passkey::from_b64url(&body.client_data_json), crate::passkey::from_b64url(&body.attestation_object)) else {
+        return Ok(passkey_error(StatusCode::BAD_REQUEST, "Your browser sent something the site couldn't read."));
+    };
+    let key = match crate::passkey::verify_registration(&rp, &challenge, &client, &object) {
+        Ok(key) if crate::passkey::from_b64url(&body.id).as_deref() == Some(&key.credential_id[..]) => key,
+        Ok(_) => return Ok(passkey_error(StatusCode::BAD_REQUEST, "Your browser sent something the site couldn't read.")),
+        Err(why) => {
+            tracing::info!("guest {guest_id}'s passkey refused: {why}");
+            return Ok(passkey_error(StatusCode::BAD_REQUEST, "That passkey couldn't be checked, so it wasn't saved. Try again?"));
+        }
+    };
+    let name: String = Some(body.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Passkey").chars().take(60).collect();
+    let added = state.db(move |c| data::add_passkey(c, guest_id, &key, &name)).await?;
+    Ok(match added {
+        data::AddPasskey::Added => {
+            tracing::info!("guest {guest_id} added a passkey");
+            Json(serde_json::json!({ "redirect": "/me?passkey=added#passkeys" })).into_response()
+        }
+        data::AddPasskey::Duplicate => passkey_error(StatusCode::CONFLICT, "This device's passkey is already saved."),
+        data::AddPasskey::TooMany => {
+            passkey_error(StatusCode::CONFLICT, &format!("You have {} passkeys already. Remove one first.", data::PASSKEYS_MAX))
+        }
+    })
+}
+
+/// Starts signing in with a passkey. Anyone can; the passkey says who.
+async fn passkey_login_start(State(state): State<AppState>) -> Result<Response, WebError> {
+    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
+    let Some((id, challenge)) = state.db(|c| data::new_passkey_challenge(c, None)).await? else { return Ok(too_busy()) };
+    Ok(Json(serde_json::json!({
+        "challengeId": id,
+        "publicKey": {
+            "challenge": crate::passkey::b64url(&challenge),
+            "rpId": rp.id,
+            "timeout": PASSKEY_TIMEOUT_MS,
+            "userVerification": "required",
+            "allowCredentials": [],
+        },
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeySignIn {
+    challenge_id: String,
+    id: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    authenticator_data: String,
+    signature: String,
+    /// Where they were headed (the sign-in page's `next`).
+    #[serde(default)]
+    next: String,
+}
+
+/// Finishes signing in with a passkey: a new session, like a link's.
+async fn passkey_login_finish(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PasskeySignIn>,
+) -> Result<Response, WebError> {
+    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
+    let refused = || passkey_error(StatusCode::BAD_REQUEST, "That passkey didn't work here. Sign in with your link or by email instead.");
+    let (Some(credential), Some(client), Some(auth), Some(sig)) = (
+        crate::passkey::from_b64url(&body.id),
+        crate::passkey::from_b64url(&body.client_data_json),
+        crate::passkey::from_b64url(&body.authenticator_data),
+        crate::passkey::from_b64url(&body.signature),
+    ) else {
+        return Ok(refused());
+    };
+    let challenge_id = body.challenge_id.clone();
+    let lookup = credential.clone();
+    let (taken, stored) = state
+        .db(move |c| Ok((data::take_passkey_challenge(c, &challenge_id)?, data::passkey_by_credential(c, &lookup)?)))
+        .await?;
+    let Some((None, challenge)) = taken else {
+        return Ok(passkey_error(StatusCode::BAD_REQUEST, "That took too long, or was already used. Try again."));
+    };
+    let Some(stored) = stored else {
+        // A passkey the site doesn't have: removed, or from before a new link.
+        return Ok(passkey_error(
+            StatusCode::BAD_REQUEST,
+            "This site doesn't know that passkey anymore (it may have been removed). Sign in with your link or by email, then add it again.",
+        ));
+    };
+    let count = match crate::passkey::verify_assertion(&rp, &challenge, &client, &auth, &sig, &stored.public_key, stored.sign_count) {
+        Ok(count) => count,
+        Err(why) => {
+            tracing::warn!("passkey sign-in for guest {} refused: {why}", stored.guest_id);
+            return Ok(refused());
+        }
+    };
+    let (passkey_id, guest_id) = (stored.id, stored.guest_id);
+    let session = state
+        .db(move |c| {
+            data::passkey_used(c, passkey_id, count)?;
+            data::create_session(c, guest_id)
+        })
+        .await?;
+    tracing::info!("guest {guest_id} signed in with a passkey");
+    let to = next_page(&jar, Some(&body.next));
+    let jar = jar.remove(Cookie::build(NEXT_COOKIE).path("/")).add(session_cookie(&state, session));
+    Ok((jar, Json(serde_json::json!({ "redirect": to }))).into_response())
+}
+
+/// Removes one of the guest's passkeys.
+async fn passkey_delete(State(state): State<AppState>, jar: CookieJar, Path(id): Path<i64>) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    state.db(move |c| data::delete_passkey(c, guest_id, id)).await?;
+    Ok(Redirect::to("/me?passkey=removed#passkeys").into_response())
+}
+
+/// A passkey on /me.
+#[derive(Serialize)]
+struct PasskeyView {
+    id: i64,
+    name: String,
+    /// "Mar 3, 2027".
+    added: String,
+    /// "Mar 9, 2027", or empty if never.
+    used: String,
+}
+
 // ---- the guest's own link and name -------------------------------------------
 
 #[derive(Deserialize, Default)]
@@ -425,6 +650,7 @@ struct MeQuery {
     email_sent: Option<String>,
     asked: Option<String>,
     notifications: Option<String>,
+    passkey: Option<String>,
 }
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
@@ -447,6 +673,10 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("asked")
     } else if q.notifications.is_some() {
         Some("notifications")
+    } else if q.passkey.as_deref() == Some("added") {
+        Some("passkey-added")
+    } else if q.passkey.as_deref() == Some("removed") {
+        Some("passkey-removed")
     } else {
         None
     };
@@ -460,15 +690,21 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     let guest_id = guest.id;
     let ask_enabled = state.host_requests;
     let link_days = state.link_days;
-    let (asked, notifications, link_expires) = state
+    let (asked, notifications, link_expires, passkeys) = state
         .db(move |c| {
             Ok((
                 data::host_request(c, guest_id)?,
                 data::email_prefs(c, guest_id)?,
                 data::link_expires(c, guest_id, link_days)?,
+                data::passkeys_for(c, guest_id)?,
             ))
         })
         .await?;
+    let day = |t: Timestamp| t.to_zoned_datetime(state.tz.clone()).strftime("%b %-d, %Y").to_string();
+    let passkeys: Vec<PasskeyView> = passkeys
+        .into_iter()
+        .map(|p| PasskeyView { id: p.id, name: p.name, added: day(p.created_at), used: p.last_used_at.map(day).unwrap_or_default() })
+        .collect();
     let link_expired = link_expires.is_some_and(|at| at <= crate::clock::now());
     let link_expires = link_expires.map(|at| at.to_zoned_datetime(state.tz.clone()).strftime("%B %-d").to_string());
     let tz = state.tz.clone();
@@ -494,6 +730,8 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             link_expires => link_expires,
             link_expired => link_expired,
             asked_to_host => asked,
+            passkeys_on => state.passkeys.is_some(),
+            passkeys => Serde(passkeys),
         },
     )?;
     if failed {

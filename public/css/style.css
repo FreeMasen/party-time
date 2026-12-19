@@ -403,3 +403,21 @@ html[data-fw="nes"][data-effective="dark"] body {
     font-size: 0.9em;
     max-width: 18rem;
 }
+
+/* Passkeys on /me and the sign-in page. */
+.passkey-list {
+    list-style: none;
+    padding: 0;
+}
+.passkey-list li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.35rem 0;
+    border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+.passkey-list form {
+    margin: 0;
+}

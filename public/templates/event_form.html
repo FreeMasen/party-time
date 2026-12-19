@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{#- The party's forms, each on its own page, so the party's page has only
+    one form (comments). `page` is "rsvp", "bring", "invite", "ask" or
+    "restore"; the handler is `event_subpage` in src/web.rs. -#}
+{% from "macros.html" import rsvp_status, rsvp_form, when_where %}
+
+{% block title %}{{ heading }} · {{ invite.title }} · {{ super() }}{% endblock %}
+
+{% block header %}
+<nav class="{{ cls.nav }}">
+    {% if cls.nav_left %}<div class="{{ cls.nav_left }}">{% endif %}
+    <a href="/events/{{ invite.id }}">← Back to {{ invite.title }}</a>
+    {% if cls.nav_left %}</div>{% endif %}
+</nav>
+<h1>{{ heading }}</h1>
+{% endblock %}
+
+{% block content %}
+{% if page == "rsvp" %}
+<section id="event-{{ invite.id }}" class="event {{ cls.card }}">
+    <p class="event-title"><strong>{{ invite.title }}</strong></p>
+    {{ when_where(invite) }}
+    {{ rsvp_status(invite) }}
+    {{ rsvp_form(invite, from="event") }}
+</section>
+
+{% elif page == "bring" %}
+<section id="bring" class="bring-list">
+    {% if bring %}
+    <ul>
+        {% for b in bring %}
+        <li class="bring-item{% if not b.bringer %} bring-needed{% endif %}">
+            <span class="bring-what">{{ b.what }}</span>
+            <span class="bring-who">{% if b.mine %}<strong>You're bringing it</strong>{% elif b.bringer %}{{ b.bringer }}{% else %}<em>Still needed</em>{% endif %}</span>
+            {% if not (invite.over or invite.cancelled) %}
+            {% if not b.bringer %}
+            <form method="post" action="/events/{{ invite.id }}/bring/{{ b.id }}" class="bring-action">
+                <input type="hidden" name="action" value="claim" />
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">I'll bring it</button>
+            </form>
+            {% elif b.mine %}
+            <form method="post" action="/events/{{ invite.id }}/bring/{{ b.id }}" class="bring-action">
+                <input type="hidden" name="action" value="unclaim" />
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">I can't anymore</button>
+            </form>
+            {% endif %}
+            {% if b.removable %}
+            <form method="post" action="/events/{{ invite.id }}/bring/{{ b.id }}" class="bring-action">
+                <input type="hidden" name="action" value="remove" />
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">Remove</button>
+            </form>
+            {% endif %}
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p class="{{ cls.muted }}">Nothing on the list yet. Add what the party needs, or what you're bringing, so
+        nobody shows up with the fourth bag of ice.</p>
+    {% endif %}
+    {% if not (invite.over or invite.cancelled) %}
+    <form method="post" action="/events/{{ invite.id }}/bring" class="bring-add">
+        <label>
+            <span>Add to the list</span>
+            <input type="text" name="what" required placeholder="Ice, chairs, a salad…" />
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="bringing" checked />
+            <span>I'm bringing it (untick if it's just needed)</span>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Add</button>
+    </form>
+    {% endif %}
+</section>
+
+{% elif page == "invite" %}
+<section class="guest-list">
+    {% if requests %}
+    <section id="requests" class="invite-requests">
+        <h3>Asked to invite</h3>
+        <p class="{{ cls.muted }}">Guests asked you to invite these people. Inviting someone gives them their own
+            link, which you'll be shown to send them.</p>
+        {% for r in requests %}
+        <div class="invite-request {{ cls.card }}">
+            <p><strong>{{ r.name }}</strong>{% if r.email %} <span class="{{ cls.muted }}">{{ r.email }}</span>{% endif %}
+                <br /><small class="{{ cls.muted }}">Asked by {{ r.by }}, {{ r.asked }}</small></p>
+            {% if not invite.over and not invite.cancelled %}
+            <form method="post" action="/events/{{ invite.id }}/requests/{{ r.id }}/invite">
+                <input type="hidden" name="name" value="{{ r.name }}" />
+                <label>
+                    <span>Their email</span>
+                    <input type="email" name="email" value="{{ r.email }}" required maxlength="254" />
+                </label>
+                <button type="submit" class="{{ cls.button }}">Invite {{ r.name }}</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/events/{{ invite.id }}/requests/{{ r.id }}/decline">
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">Decline</button>
+            </form>
+        </div>
+        {% endfor %}
+    </section>
+    {% endif %}
+    {% if not invite.over and not invite.cancelled %}
+    <form id="invite" method="post" action="/events/{{ invite.id }}/invite" class="invite-form">
+        <h3>Invite people</h3>
+        <label>
+            <span>One person per line: <code>Name &lt;email&gt;</code> or <code>Name, email</code>.
+                For people already on the site, the email alone is enough.</span>
+            <textarea name="people" class="{{ cls.textarea }}" rows="4" required
+                placeholder="Sam Rivera <sam@example.com>"></textarea>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Invite</button>
+    </form>
+    {% if hosted %}
+    <form id="invite-from" method="post" action="/events/{{ invite.id }}/invite-from" class="invite-form">
+        <h3>Invite the guests from another party you hosted</h3>
+        <label>
+            <span>Party</span>
+            <select name="from_event" required>
+                {% for h in hosted %}
+                <option value="{{ h.id }}">{{ h.title }} ({{ h.when }}): {{ h.to_invite }} not invited yet</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            <input type="checkbox" class="{{ cls.checkbox }}" name="only_yes" />
+            <span>Only the people who said yes</span>
+        </label>
+        <button type="submit" class="{{ cls.button }}">Invite them</button>
+    </form>
+    {% endif %}
+    {% endif %}
+</section>
+
+{% elif page == "ask" %}
+<section id="ask" class="ask-invite">
+    <h2>Know someone who should come?</h2>
+    {% if not invite.over and not invite.cancelled %}
+    <form method="post" action="/events/{{ invite.id }}/ask-invite">
+        <p class="{{ cls.muted }}">Ask the host to invite them. They'd get their own invitation and link{% if invite.plus_one_limit %},
+            instead of coming as your plus-one{% endif %}. The host decides.</p>
+        <label>
+            <span>Their name</span>
+            <input type="text" name="name" required maxlength="{{ max_name }}" />
+        </label>
+        <label>
+            <span>Their email <small class="{{ cls.muted }}">(optional, saves the host asking)</small></span>
+            <input type="email" name="email" maxlength="254" />
+        </label>
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Ask the host to invite them</button>
+    </form>
+    {% endif %}
+</section>
+
+{% elif page == "restore" %}
+<section class="{{ cls.card }}">
+    <p>{{ invite.title }} is called off. Put it back on? Guests' answers come back as they were.</p>
+    <form method="post" action="/events/{{ invite.id }}/restore" class="host-actions">
+        <button type="submit" class="{{ cls.button }}">Put the party back on</button>
+        <small class="{{ cls.muted }}">Guests' answers come back as they were.</small>
+    </form>
+</section>
+{% endif %}
+{% endblock %}

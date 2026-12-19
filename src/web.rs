@@ -25,7 +25,6 @@ use tower_http::services::ServeDir;
 use crate::{data, state::AppState};
 
 const GUEST_COOKIE: &str = "party_guest";
-const MAX_COMMENT_CHARS: usize = 2000;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -36,7 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/new", get(new_event_form).post(create_event))
         .route("/events/{id}/edit", get(edit_event_form).post(edit_event))
         .route("/events/{id}/cancel", post(cancel_event))
-        .route("/events/{id}/restore", post(restore_event))
+        .route("/events/{id}/restore", get(restore_page).post(restore_event))
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
@@ -49,13 +48,14 @@ pub fn router(state: AppState) -> Router {
         .route("/sign-in", post(sign_in_request))
         .route("/sign-in/{token}", get(sign_in_page).post(sign_in))
         .route("/events/{id}", get(event_page))
-        .route("/events/{id}/rsvp", post(rsvp))
+        .route("/events/{id}/rsvp", get(rsvp_page).post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
-        .route("/events/{id}/bring", post(bring_add))
+        .route("/events/{id}/bring", get(bring_page).post(bring_add))
         .route("/events/{id}/bring/{item}", post(bring_change))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
-        .route("/events/{id}/invite", post(host_invite))
+        .route("/events/{id}/invite", get(invite_page).post(host_invite))
         .route("/events/{id}/invite-from", post(host_invite_from))
+        .route("/events/{id}/ask", get(ask_page))
         .route("/events/{id}/ask-invite", post(ask_invite))
         .route("/events/{id}/requests/{request}/invite", post(invite_requested))
         .route("/events/{id}/requests/{request}/decline", post(decline_requested))
@@ -71,6 +71,9 @@ pub fn router(state: AppState) -> Router {
         .nest_service("/css", ServeDir::new("public/css"))
         .nest_service("/js", ServeDir::new("public/js"))
         .fallback(|| async { ErrorPage::not_found() })
+        // Room for a novel in a comment (axum's default is 2 MB; form
+        // encoding can triple non-ASCII text).
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .method_not_allowed_fallback(|| async { ErrorPage::not_found() })
         .layer(middleware::map_response_with_state(state.clone(), render_error_pages))
         .layer(middleware::from_fn_with_state(state.clone(), upgrade_legacy_cookie))
@@ -520,7 +523,7 @@ async fn passkey_register_finish(
             return Ok(passkey_error(StatusCode::BAD_REQUEST, "That passkey couldn't be checked, so it wasn't saved. Try again?"));
         }
     };
-    let name: String = Some(body.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Passkey").chars().take(60).collect();
+    let name: String = Some(body.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Passkey").to_string();
     let added = state.db(move |c| data::add_passkey(c, guest_id, &key, &name)).await?;
     Ok(match added {
         data::AddPasskey::Added => {
@@ -795,6 +798,8 @@ struct NotificationsForm {
     reminders: Option<String>,
     #[serde(default)]
     requests: Option<String>,
+    #[serde(default)]
+    replies: Option<String>,
     /// "off", "daily" or "weekly".
     #[serde(default)]
     digest: Option<String>,
@@ -815,6 +820,7 @@ async fn me_notifications(
         changes: form.changes.is_some(),
         reminders: form.reminders.is_some(),
         requests: form.requests.is_some(),
+        replies: form.replies.is_some(),
         digest: form.digest.unwrap_or_else(|| "off".into()),
     };
     state.db(move |c| data::set_email_prefs(c, guest_id, &prefs)).await?;
@@ -1071,6 +1077,8 @@ struct SavedQuery {
     saved: Option<i64>,
     /// Replying to this comment: the comment form becomes a reply to it.
     reply: Option<i64>,
+    /// The comment they just posted, marked as posted.
+    posted: Option<i64>,
 }
 
 /// The notice at the top of a changed event.
@@ -1503,7 +1511,7 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             title: format!("{} asked you to invite {} to {title}", r.requested_by_name, r.name),
             updated: r.created_at.to_string(),
             sort_key: r.created_at,
-            link: format!("{base}/events/{}#requests", r.event_id),
+            link: format!("{base}/events/{}/invite#requests", r.event_id),
             author: r.requested_by_name.clone(),
             summary: Some(format!(
                 "{} would like {}{email} invited. Invite or decline them on the party's page.",
@@ -1698,6 +1706,84 @@ async fn past_events(
 
 /// One event's page: the details, the rendered description and the
 /// comments this guest may see. Only for invited guests.
+/// The party's forms, each on its own page (`event_form.html`), so the
+/// party's page has just the comment form. Hosts' pages 404 for guests and
+/// the guest's "ask" page for hosts, like a party they aren't invited to.
+async fn event_subpage(state: AppState, jar: CookieJar, event_id: i64, page: &'static str) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let found = state
+        .db(move |c| {
+            let Some(invite) = data::guest_invitation(c, guest_id, event_id)? else {
+                return Ok(None);
+            };
+            let allowed = match page {
+                "invite" | "restore" => invite.is_host,
+                "ask" => !invite.is_host,
+                _ => true,
+            };
+            if !allowed {
+                return Ok(None);
+            }
+            let changes = data::banner_changes(c, &[event_id])?;
+            let bring = if page == "bring" { data::bring_items(c, event_id)? } else { Vec::new() };
+            let (requests, hosted) = match page {
+                "invite" => (data::pending_invite_requests(c, event_id)?, data::hosted_parties(c, guest_id, event_id)?),
+                _ => (Vec::new(), Vec::new()),
+            };
+            Ok(Some((invite, changes, bring, requests, hosted)))
+        })
+        .await?;
+    let Some((invite, changes, bring, requests, hosted)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let is_host = invite.is_host;
+    let heading = match page {
+        "rsvp" => "Your RSVP",
+        "bring" => "Who's bringing what",
+        "invite" => "Invite people",
+        "ask" => "Ask the host to invite someone",
+        _ => "Put the party back on",
+    };
+    let hosted: Vec<_> = hosted
+        .into_iter()
+        .map(|h| minijinja::context! { id => h.id, title => h.title, when => h.starts_at.strftime("%b %-d, %Y").to_string(), to_invite => h.to_invite })
+        .collect();
+    let now = state.now();
+    render(
+        &state,
+        "event_form.html",
+        minijinja::context! {
+            page => page,
+            heading => heading,
+            guest => Serde(&guest),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
+            bring => Serde(bring.into_iter().map(|b| BringView::new(b, guest_id, is_host)).collect::<Vec<_>>()),
+            requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
+            hosted => hosted,
+            max_name => MAX_NAME_CHARS,
+        },
+    )
+}
+
+async fn rsvp_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+    event_subpage(state, jar, event_id, "rsvp").await
+}
+async fn bring_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+    event_subpage(state, jar, event_id, "bring").await
+}
+async fn invite_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+    event_subpage(state, jar, event_id, "invite").await
+}
+async fn ask_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+    event_subpage(state, jar, event_id, "ask").await
+}
+async fn restore_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+    event_subpage(state, jar, event_id, "restore").await
+}
+
 async fn event_page(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1773,11 +1859,10 @@ async fn event_page(
     let replying_to = q.reply.and_then(|id| {
         let c = comments.iter().find(|c| c.id == id)?;
         let root = if c.reply { comments[..comments.iter().position(|x| x.id == id)?].iter().rev().find(|x| !x.reply)? } else { c };
-        let excerpt: String = root.content.chars().take(120).collect();
         Some(minijinja::context! {
             id => root.id,
             author => if root.mine { "you".to_string() } else { root.author.clone() },
-            excerpt => if excerpt.len() < root.content.len() { format!("{excerpt}…") } else { excerpt },
+            excerpt => root.content.clone(),
             private => root.private,
             private_with => root.private_with.clone(),
         })
@@ -1794,11 +1879,10 @@ async fn event_page(
             folded => folded,
             comments => Serde(&comments),
             replying_to => replying_to,
+            posted => q.posted,
             whats_new => Serde(whats_new),
             bring => Serde(bring),
             hosted => hosted,
-            max_bring => data::MAX_BRING_CHARS,
-            max_host_note => data::MAX_HOST_NOTE_CHARS,
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
             going => Serde(going),
             requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
@@ -1953,11 +2037,11 @@ async fn bring_add(
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
-    let back = format!("/events/{event_id}#bring");
+    // Back to the list's own page, to add or claim more.
+    let back = format!("/events/{event_id}/bring");
     let what = form.what.trim().to_string();
-    if what.is_empty() || what.chars().count() > data::MAX_BRING_CHARS {
-        let message = format!("Say what to bring, in up to {} characters.", data::MAX_BRING_CHARS);
-        return Ok(ErrorPage::bad_request(message, back).into_response());
+    if what.is_empty() {
+        return Ok(ErrorPage::bad_request("Say what to bring.", back).into_response());
     }
     let (guest_id, bringing, now) = (guest.id, form.bringing.is_some(), crate::clock::now());
     let ok = state
@@ -1990,7 +2074,8 @@ async fn bring_change(
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
-    let back = format!("/events/{event_id}#bring");
+    // Back to the list's own page, to add or claim more.
+    let back = format!("/events/{event_id}/bring");
     let action = match form.action.as_str() {
         "claim" => data::BringAction::Claim(item),
         "unclaim" => data::BringAction::Unclaim(item),
@@ -2074,7 +2159,7 @@ async fn ask_invite(
             let subject = format!("{} asked you to invite {name} to {title}", guest.name);
             let body = format!(
                 "Hi {host},\n\n{who} would like you to invite {name}{email_note} to {title}.\n\n\
-                 Invite them or decline on the party's page:\n{url}/events/{event_id}#requests\n\n\
+                 Invite them or decline them here:\n{url}/events/{event_id}/invite#requests\n\n\
                  -- {site}\n",
                 host = host.name,
                 who = guest.name,
@@ -2175,7 +2260,7 @@ async fn decline_requested(
         .await?;
     match done {
         None => Ok(ErrorPage::not_found().into_response()),
-        Some(_) => Ok(back_to_event_page(event_id, "#requests")),
+        Some(_) => Ok(Redirect::to(&format!("/events/{event_id}/invite#requests")).into_response()),
     }
 }
 
@@ -2309,8 +2394,6 @@ fn rsvp_saved(event_id: i64, on_event_page: bool) -> Response {
 // ---- hosts inviting people by email ---------------------------------------
 
 const MAX_INVITES_AT_ONCE: usize = 50;
-const MAX_PLUS_ONE_NAMES_CHARS: usize = 300;
-const MAX_NOTE_CHARS: usize = 300;
 const MAX_NAME_CHARS: usize = 100;
 
 #[derive(Deserialize)]
@@ -2509,8 +2592,6 @@ fn looks_like_email(s: &str) -> bool {
 // ---- guests planning their own parties ---------------------------------------
 
 const MAX_TITLE_CHARS: usize = 120;
-const MAX_LOCATION_CHARS: usize = 200;
-const MAX_DESCRIPTION_CHARS: usize = 5000;
 
 /// What the "Plan a party" form sends (and gets back to fix a mistake).
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -2582,8 +2663,6 @@ fn render_event_form(
             // The earliest start the date picker offers.
             min_start => now.strftime("%Y-%m-%dT%H:%M").to_string(),
             max_title => MAX_TITLE_CHARS,
-            max_location => MAX_LOCATION_CHARS,
-            max_description => MAX_DESCRIPTION_CHARS,
             default_plus_ones => data::DEFAULT_PLUS_ONES,
             max_plus_ones => data::MAX_PLUS_ONES,
             editing => editing.map(Serde),
@@ -2660,7 +2739,7 @@ async fn edit_event(
         Ok(parsed) => parsed,
         Err(message) => return render_event_form(&state, &guest, &form, Some(message), Some(&event)),
     };
-    let note: String = form.note.trim().chars().take(MAX_NOTE_CHARS).collect();
+    let note: String = form.note.trim().to_string();
     let edit = data::EventEdit {
         title: Some(parsed.title),
         starts_at: Some(parsed.starts_at),
@@ -2728,7 +2807,7 @@ async fn set_cancelled(
     if event.over_at() <= state.now().datetime() {
         return Ok(party_over(event_id));
     }
-    let note: String = form.note.trim().chars().take(MAX_NOTE_CHARS).collect();
+    let note: String = form.note.trim().to_string();
     match state.db(move |c| data::set_cancelled(c, event_id, cancel, &note)).await? {
         data::CancelOutcome::Done(event, change) => {
             tracing::info!("guest {} {} event {event_id}", guest.id, if cancel { "cancelled" } else { "restored" });
@@ -2841,13 +2920,7 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
     if location.is_empty() {
         return Err("Say where it is, so guests know where to go. Not decided yet? Write \"TBD\".".into());
     }
-    if location.chars().count() > MAX_LOCATION_CHARS {
-        return Err(format!("Keep the location under {MAX_LOCATION_CHARS} characters."));
-    }
     let description = form.description.trim().to_string();
-    if description.chars().count() > MAX_DESCRIPTION_CHARS {
-        return Err(format!("Keep the description under {MAX_DESCRIPTION_CHARS} characters."));
-    }
     let plus_one_limit = match form.plus_ones.trim() {
         "" => data::DEFAULT_PLUS_ONES,
         n => n
@@ -2909,8 +2982,8 @@ async fn rsvp(
             _ => return Ok(ErrorPage::bad_request("Say how many people you're bringing, as a number.", back).into_response()),
         },
     };
-    let names: String = form.plus_one_names.trim().chars().take(MAX_PLUS_ONE_NAMES_CHARS).collect();
-    let note: Option<String> = form.host_note.as_deref().map(|n| n.trim().chars().take(data::MAX_HOST_NOTE_CHARS).collect());
+    let names: String = form.plus_one_names.trim().to_string();
+    let note: Option<String> = form.host_note.as_deref().map(|n| n.trim().to_string());
     let guest_id = guest.id;
     let now = state.now().datetime();
     let response = form.response.clone();
@@ -2967,10 +3040,6 @@ async fn add_comment(
     if content.is_empty() {
         return Ok(ErrorPage::bad_request("Comments can't be empty.", back).into_response());
     }
-    if content.chars().count() > MAX_COMMENT_CHARS {
-        let message = format!("Comments can be at most {MAX_COMMENT_CHARS} characters.");
-        return Ok(ErrorPage::bad_request(message, back).into_response());
-    }
     let (private, announce) = (form.private.is_some(), form.announce.is_some());
     let parent = form.parent.trim().parse::<i64>().ok();
     let guest_id = guest.id;
@@ -2986,10 +3055,13 @@ async fn add_comment(
         }
         // Back to the comment they just posted.
         data::CommentAdded::Added { id, announcement } => {
+            if parent.is_some() {
+                crate::notify::replied(&state, id, guest.name.clone(), text.clone());
+            }
             if announcement {
                 crate::notify::announced(&state, event_id, guest_id, guest.name.clone(), text);
             }
-            Ok(back_to_event_page(event_id, &format!("#comment-{id}")))
+            Ok(back_to_event_page(event_id, &format!("?posted={id}#comment-{id}")))
         }
     }
 }

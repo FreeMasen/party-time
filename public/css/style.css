@@ -444,3 +444,16 @@ html[data-fw="nes"][data-effective="dark"] body {
     padding: 0.5rem 0.75rem;
     border-left: 3px solid color-mix(in srgb, currentColor 40%, transparent);
 }
+
+/* The hosts' guest list folds away behind its counts. */
+.guest-list-fold > summary {
+    cursor: pointer;
+    padding: 0.25rem 0;
+}
+.guest-list-fold[open] > summary {
+    margin-bottom: 0.75rem;
+}
+.rsvp-yours,
+.host-links {
+    margin: 0.75rem 0;
+}

@@ -1,11 +1,10 @@
 {#- Reusable pieces. Import with
-    {% from "macros.html" import invite_card, rsvp %}
+    {% from "macros.html" import invite_card, rsvp, rsvp_status, rsvp_form %}
     `cls` (the framework's classes by role) comes from the page context. -#}
 
-{#- An event's RSVP counts plus the guest's own RSVP: a form until
-    RSVPs close (a grace period after the event), then their answer. `from` tells the
-    server which page to return to ("list" or "event"). -#}
-{% macro rsvp(invite, from="list", going=none) %}
+{#- Who's coming, and the guest's own answer: closed, cancelled, the
+    deadline, or what they just saved. -#}
+{% macro rsvp_status(invite, going=none) %}
 {% if not invite.cancelled and going is not none and (going.names or going.more) %}
 {#- The party page names who's going, except anyone who kept their answer
     private; they and everyone's plus-ones are "more". -#}
@@ -55,6 +54,13 @@
     {%- if invite.host_note %} Your note to the host is saved.{% endif %}
 </p>
 {% endif %}
+{% endif %}
+{% endmacro %}
+
+{#- The RSVP form itself, while RSVPs are open. `from` tells the server which
+    page to go back to ("list" or "event"). -#}
+{% macro rsvp_form(invite, from="list") %}
+{% if not invite.cancelled and invite.rsvp_open %}
 <form method="post" action="/events/{{ invite.id }}/rsvp">
     <input type="hidden" name="from" value="{{ from }}" />
     <fieldset>
@@ -79,7 +85,7 @@
         </label>
         <label>
             <span>Who <small class="{{ cls.muted }}">(optional)</small></span>
-            <input type="text" name="plus_one_names" maxlength="300" value="{{ invite.plus_one_names }}"
+            <input type="text" name="plus_one_names" value="{{ invite.plus_one_names }}"
                 placeholder="Names, so the host knows" />
         </label>
     </fieldset>
@@ -94,13 +100,19 @@
     {% if from != "event" %}<details class="rsvp-note-fold"{% if invite.host_note %} open{% endif %}><summary>Note for the host (allergies, arriving late…)</summary>{% endif %}
     <label class="rsvp-note">
         <span>Note for the host <small class="{{ cls.muted }}">(optional; only the hosts see it: allergies, arriving late…)</small></span>
-        <textarea name="host_note" class="{{ cls.textarea }}" rows="2" maxlength="500">{{ invite.host_note }}</textarea>
+        <textarea name="host_note" class="{{ cls.textarea }}" rows="2">{{ invite.host_note }}</textarea>
     </label>
     {% if from != "event" %}</details>{% endif %}
     {% endif %}
     <button type="submit" class="{{ cls.button }}">{% if invite.response %}Update RSVP{% else %}RSVP{% endif %}</button>
 </form>
 {% endif %}
+{% endmacro %}
+
+{#- Both, as on the list's cards. -#}
+{% macro rsvp(invite, from="list", going=none) %}
+{{ rsvp_status(invite, going) }}
+{{ rsvp_form(invite, from) }}
 {% endmacro %}
 
 {#- The notice on a cancelled or changed event. The list shows the
@@ -113,7 +125,7 @@
         {{ b.detail }}
         {% if b.changed %}<small class="{{ cls.muted }}">Changed {{ b.changed }}.</small>{% endif %}</p>
     {% if full and b.note %}<p class="event-banner-note">“{{ b.note }}”</p>{% endif %}
-    {% if full and b.kind == "moved" and not invite.over %}<p>If that changes your plans, update your RSVP below.</p>{% endif %}
+    {% if full and b.kind == "moved" and not invite.over %}<p>If that changes your plans, <a href="/events/{{ invite.id }}/rsvp">update your RSVP</a>.</p>{% endif %}
 </div>
 {% endif %}
 {% endmacro %}

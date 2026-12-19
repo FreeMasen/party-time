@@ -53,8 +53,8 @@ pub struct Answers {
     /// Off unless the admin turns it on.
     #[serde(default)]
     pub host_requests: bool,
-    /// How many days a guest's link signs people in (PARTY_LINK_DAYS); 0 for
-    /// forever. Only asked, and only used, with outgoing email on. Installs
+    /// Days unused after which a guest's link stops working
+    /// (PARTY_LINK_DAYS); 0 for never. Only asked, and only used, with outgoing email on. Installs
     /// from before this keep permanent links until the admin says otherwise.
     #[serde(default)]
     pub link_days: u32,
@@ -358,7 +358,7 @@ impl Form<'_> {
         if a.email.transport != Transport::Off {
             let days: String = Input::with_theme(self.theme)
                 .with_prompt(
-                    "Days a guest's personal link keeps signing them in (after that they sign in by email; 0 = forever)",
+                    "Days unused before a guest's personal link stops working (then they sign in by email; 0 = never)",
                 )
                 .default(d.link_days.to_string())
                 .validate_with(|s: &String| s.trim().parse::<u32>().map(|_| ()).map_err(|_| "a whole number of days, or 0"))
@@ -700,8 +700,8 @@ fn print_summary(plan: &Plan) {
         ("Guests can ask to host", if a.host_requests { "yes" } else { "no" }.to_string()),
         ("Personal links work", match (a.email.transport, a.link_days) {
             (Transport::Off, _) | (_, 0) => "forever".to_string(),
-            (_, 1) => "1 day, then sign in by email".to_string(),
-            (_, n) => format!("{n} days, then sign in by email"),
+            (_, 1) => "until unused for 1 day".to_string(),
+            (_, n) => format!("until unused for {n} days"),
         }),
         ("Binaries", a.prefix.join("bin").display().to_string()),
         ("Templates", a.app_dir.join("public").display().to_string()),
@@ -1017,8 +1017,8 @@ fn fresh_answers() -> Answers {
         service_user: "party".into(),
         email: EmailAnswers::default(),
         host_requests: false,
-        // Only asked once email is on; a new install suggests a week.
-        link_days: 7,
+        // Only asked once email is on; a new install suggests 90 days unused.
+        link_days: 90,
     }
 }
 

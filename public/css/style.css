@@ -308,3 +308,17 @@ html[data-fw="nes"][data-effective="dark"] body {
     display: block;
     margin-bottom: 0.25rem;
 }
+
+/* "✓ Saved: you're going, bringing Ana. 19 going now." after an RSVP. */
+.rsvp-saved {
+    margin: 0.5rem 0;
+    padding: 0.5rem 0.75rem;
+    border-left: 4px solid #2e8b57;
+    background: color-mix(in srgb, #2e8b57 12%, transparent);
+    font-weight: 600;
+}
+
+/* "Please answer by Thursday, July 1 at 12:00 PM" above the RSVP form. */
+.rsvp-by {
+    margin: 0.5rem 0;
+}

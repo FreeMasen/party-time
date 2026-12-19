@@ -117,9 +117,10 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_rotated_at TIMESTAMP;
 -- link shouldn't break their subscriptions.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS feed_rotated_at TIMESTAMP;
 
--- Emailed sign-in links (only with outgoing email on): single use, short
--- lived (`SIGN_IN_VALID`), at most one per guest at a time. Not the guest's
--- private link; opening one signs the browser in with that.
+-- Emailed sign-in links (only with outgoing email on): single use, valid for
+-- `SIGN_IN_VALID`. A guest can have a few outstanding (each email they asked
+-- for works); using one spends them all. Not the guest's private link;
+-- opening one signs the browser in with that.
 CREATE TABLE IF NOT EXISTS sign_in_links (
     token      VARCHAR PRIMARY KEY,
     guest_id   BIGINT NOT NULL,
@@ -131,6 +132,9 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS sign_in_requested_at TIMESTAMP;
 -- How many people each guest may bring along (0: nobody). New events get
 -- `DEFAULT_PLUS_ONES`; events from before plus-ones existed allow none.
 ALTER TABLE events ADD COLUMN IF NOT EXISTS plus_one_limit INTEGER DEFAULT 0;
+-- When the host would like answers by (wall-clock, like starts_at). Shown
+-- on the party; RSVPs still work after it.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS rsvp_by TIMESTAMP;
 -- Who a guest who said yes is bringing: how many, and optionally their names.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_ones INTEGER DEFAULT 0;
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS plus_one_names VARCHAR DEFAULT '';
@@ -172,6 +176,20 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_change_requested_at TIMESTAMP;
 -- a link stops signing anyone in that many days later. Rows from before
 -- this column get the time of the upgrade, so no link expires early.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_issued_at TIMESTAMP;
+-- When the private link last signed a browser in. With PARTY_LINK_DAYS a
+-- link expires after that many days unused: since this, or since it was
+-- issued if it's never been used.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_used_at TIMESTAMP;
+
+-- A new time or place is emailed a few minutes after the last edit
+-- (`CHANGE_MAIL_WAIT`), so a host fixing a typo three times sends one email
+-- with the final answer. One row per event with edits waiting.
+CREATE TABLE IF NOT EXISTS change_mail (
+    event_id        BIGINT PRIMARY KEY,
+    first_change_id BIGINT NOT NULL,
+    actor           BIGINT,
+    due_at          TIMESTAMP NOT NULL
+);
 
 -- A signed-in browser: its cookie holds `token`, never the guest's link, so
 -- a link can expire (or be replaced) without signing anyone out. A session
@@ -448,6 +466,9 @@ pub struct Event {
     /// How many people each guest may bring (0: nobody).
     #[serde(default)]
     pub plus_one_limit: i64,
+    /// When the host would like answers by, if they said.
+    #[serde(default)]
+    pub rsvp_by: Option<DateTime>,
 }
 
 /// "1 person", "3 people".
@@ -482,7 +503,7 @@ fn event_cols() -> String {
          (SELECT string_agg(hg.name, '{HOST_SEP}' ORDER BY hg.name, hg.id) \
             FROM invitations hi JOIN guests hg ON hg.id = hi.guest_id \
            WHERE hi.event_id = e.id AND hi.host), \
-         e.cancelled_at IS NOT NULL, coalesce(e.plus_one_limit, 0)"
+         e.cancelled_at IS NOT NULL, coalesce(e.plus_one_limit, 0), strftime(e.rsvp_by, {SQL_ISO})"
     )
 }
 
@@ -490,7 +511,7 @@ fn event_cols() -> String {
 /// separator won't appear in a name typed at the CLI.
 const HOST_SEP: &str = "\u{1f}";
 /// How many columns `event_cols` produces; later columns start here.
-const EVENT_COL_COUNT: usize = 9;
+const EVENT_COL_COUNT: usize = 10;
 
 fn parse_datetime(r: &Row<'_>, idx: usize) -> duckdb::Result<Option<DateTime>> {
     let Some(text) = r.get::<_, Option<String>>(idx)? else {
@@ -524,6 +545,7 @@ fn event_from_row_at(r: &Row<'_>, at: usize) -> duckdb::Result<Event> {
             .unwrap_or_default(),
         cancelled: r.get(at + 7)?,
         plus_one_limit: r.get(at + 8)?,
+        rsvp_by: parse_datetime(r, at + 9)?,
     })
 }
 
@@ -621,6 +643,7 @@ pub struct NewEventRow<'a> {
     pub location: &'a str,
     pub description: &'a str,
     pub plus_one_limit: i64,
+    pub rsvp_by: Option<DateTime>,
     /// Guest IDs of the hosts. Empty means just the default host.
     pub host_ids: &'a [i64],
     /// The guest who made it on the site (`None`: the admin, via the CLI).
@@ -652,8 +675,8 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
         }
     }
     let id: i64 = t.query_row(
-        "INSERT INTO events (title, starts_at, ends_at, location, description, created_by, plus_one_limit) \
-         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO events (title, starts_at, ends_at, location, description, created_by, plus_one_limit, rsvp_by) \
+         VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING id",
         params![
             new.title,
             new.starts_at.to_string(),
@@ -662,6 +685,7 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
             new.description,
             new.created_by,
             new.plus_one_limit.clamp(0, MAX_PLUS_ONES),
+            new.rsvp_by.map(|d| d.to_string()),
         ],
         |r| r.get(0),
     )?;
@@ -1901,8 +1925,9 @@ pub fn recipients(c: &Connection, event_id: i64, only: Option<&[i64]>) -> anyhow
 
 /// How far ahead the day-before reminder goes out.
 pub const REMINDER_AHEAD: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
-/// No reminder for an invitation newer than this: its invitation email
-/// only just went out.
+/// No reminder for an invitation newer than this (its invitation email only
+/// just went out), or for someone who answered within it. Hosts get none:
+/// it's their party.
 pub const REMINDER_QUIET: jiff::SignedDuration = jiff::SignedDuration::from_hours(12);
 
 /// Reminders due at `now` (event time, in the site's zone; `now_utc` for
@@ -1921,12 +1946,16 @@ pub fn take_due_reminders(
         "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), e.id \
          FROM invitations i JOIN guests g ON g.id = i.guest_id JOIN events e ON e.id = i.event_id \
          WHERE i.response IN ('yes', 'maybe') AND i.reminded_at IS NULL AND e.cancelled_at IS NULL \
+           AND NOT coalesce(i.host, false) \
            AND e.starts_at > CAST(? AS TIMESTAMP) AND e.starts_at <= CAST(? AS TIMESTAMP) \
            AND (i.invited_at IS NULL OR i.invited_at <= CAST(? AS TIMESTAMP)) \
+           AND (i.responded_at IS NULL OR epoch_us(i.responded_at) <= ?) \
            AND g.email IS NOT NULL AND coalesce(g.email_notifications, true) \
          ORDER BY e.starts_at, g.id"
     ))?;
-    let rows = stmt.query_map(params![now.to_string(), until.to_string(), quiet.to_string()], |r| {
+    // Someone who answered within the quiet time has the party in mind.
+    let answered_before = now_utc.checked_sub(REMINDER_QUIET)?.as_microsecond();
+    let rows = stmt.query_map(params![now.to_string(), until.to_string(), quiet.to_string(), answered_before], |r| {
         Ok((
             Recipient {
                 guest: guest_from_row(r)?,
@@ -1953,8 +1982,13 @@ pub fn take_due_reminders(
     Ok(out)
 }
 
-/// How long an emailed sign-in link works.
-pub const SIGN_IN_VALID: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
+/// How long an emailed sign-in link works. Long enough for someone who
+/// reads email once a day or two; each link still works only once.
+pub const SIGN_IN_VALID: jiff::SignedDuration = jiff::SignedDuration::from_hours(72);
+/// `SIGN_IN_VALID` in words, for pages and emails.
+pub const SIGN_IN_VALID_TEXT: &str = "3 days";
+/// Outstanding sign-in links kept per guest.
+const SIGN_IN_KEEP: i64 = 5;
 /// How often one guest can be sent one.
 pub const SIGN_IN_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(2);
 
@@ -1988,7 +2022,12 @@ pub fn request_sign_in(c: &mut Connection, email: &str) -> anyhow::Result<Option
     let now_utc = utc_civil(now).to_string();
     let token = new_token();
     t.execute("UPDATE guests SET sign_in_requested_at = CAST(? AS TIMESTAMP) WHERE id = ?", params![now_utc, guest_id])?;
-    t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [guest_id])?;
+    // Keep the few most recent: each email they asked for should work.
+    t.execute(
+        "DELETE FROM sign_in_links WHERE guest_id = ? AND (created_at <= CAST(? AS TIMESTAMP) OR token NOT IN \
+         (SELECT token FROM sign_in_links WHERE guest_id = ? ORDER BY created_at DESC LIMIT ?))",
+        params![guest_id, utc_civil(now.checked_sub(SIGN_IN_VALID)?).to_string(), guest_id, SIGN_IN_KEEP - 1],
+    )?;
     t.execute(
         "INSERT INTO sign_in_links (token, guest_id, created_at) VALUES (?, ?, CAST(? AS TIMESTAMP))",
         params![token, guest_id, now_utc],
@@ -2205,12 +2244,16 @@ pub fn link_works(c: &Connection, guest_id: i64, link_days: Option<u32>) -> anyh
     Ok(link_expires(c, guest_id, link_days)?.is_none_or(|at| crate::clock::now() < at))
 }
 
-/// When the guest's link stops working, if it does.
+/// When the guest's link stops working if it isn't used before then: that
+/// many days after it last signed a browser in, or after it was issued.
 pub fn link_expires(c: &Connection, guest_id: i64, link_days: Option<u32>) -> anyhow::Result<Option<Timestamp>> {
     let Some(days) = link_days else { return Ok(None) };
     let issued: Option<String> = c
         .query_row(
-            &format!("SELECT strftime(token_issued_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            &format!(
+                "SELECT strftime(greatest(token_issued_at, coalesce(token_used_at, token_issued_at)), {SQL_ISO}) \
+                 FROM guests WHERE id = ?"
+            ),
             [guest_id],
             |r| r.get(0),
         )
@@ -2225,6 +2268,16 @@ pub fn link_expires(c: &Connection, guest_id: i64, link_days: Option<u32>) -> an
     Ok(Some(issued.checked_add(jiff::SignedDuration::from_hours(i64::from(days) * 24))?))
 }
 
+/// Notes that the guest's private link just signed a browser in, which
+/// keeps it working another `link_days`.
+pub fn link_used(c: &Connection, guest_id: i64) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE guests SET token_used_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+        params![utc_civil(crate::clock::now()).to_string(), guest_id],
+    )?;
+    Ok(())
+}
+
 /// A browser from before sessions existed has the guest's link in its
 /// cookie. While that link still works, swaps it for a session (the new
 /// cookie value); otherwise None. A real session's token is left alone.
@@ -2237,6 +2290,7 @@ pub fn upgrade_legacy_cookie(c: &mut Connection, value: &str, link_days: Option<
     if guest.needs_claim() || !link_works(c, guest.id, link_days)? {
         return Ok(None);
     }
+    link_used(c, guest.id)?;
     Ok(Some(create_session(c, guest.id)?))
 }
 
@@ -2318,6 +2372,86 @@ fn record_change(
     Ok(EventChange { id, event_id, changed_at, kind, before: before.clone(), note: note.to_string() })
 }
 
+/// How long after the last edit its email waits, in case another follows.
+pub const CHANGE_MAIL_WAIT: jiff::SignedDuration = jiff::SignedDuration::from_mins(10);
+
+/// Queues the email for an edit to `event_id` by `actor`: due
+/// `CHANGE_MAIL_WAIT` from now, pushed back by each further edit, which
+/// joins the same email. A different actor's edits share it too (the email
+/// skips the latest actor).
+pub fn queue_change_mail(c: &Connection, change: &EventChange, actor: Option<i64>) -> anyhow::Result<()> {
+    let due = utc_civil(crate::clock::now().checked_add(CHANGE_MAIL_WAIT)?).to_string();
+    c.execute(
+        "INSERT INTO change_mail (event_id, first_change_id, actor, due_at) VALUES (?, ?, ?, CAST(? AS TIMESTAMP)) \
+         ON CONFLICT (event_id) DO UPDATE SET actor = excluded.actor, due_at = excluded.due_at",
+        params![change.event_id, change.id, actor, due],
+    )?;
+    Ok(())
+}
+
+/// Drops an event's waiting edit email: it was cancelled, which gets an
+/// email of its own, and the edits no longer matter.
+pub fn drop_change_mail(c: &Connection, event_id: i64) -> anyhow::Result<()> {
+    c.execute("DELETE FROM change_mail WHERE event_id = ?", [event_id])?;
+    Ok(())
+}
+
+/// Edit emails whose wait is over, taken off the queue: each event's edits
+/// since the first queued one, merged into one change (old values from
+/// before the first edit, dropping anything that ended up back where it
+/// was), with the actor to skip. Events whose edits cancel out are skipped.
+pub fn take_due_change_mail(c: &mut Connection) -> anyhow::Result<Vec<(EventChange, Event, Option<i64>)>> {
+    let t = c.transaction()?;
+    let now = utc_civil(crate::clock::now()).to_string();
+    let due: Vec<(i64, i64, Option<i64>)> = {
+        let mut stmt = t.prepare(
+            "SELECT event_id, first_change_id, actor FROM change_mail WHERE due_at <= CAST(? AS TIMESTAMP) ORDER BY due_at",
+        )?;
+        stmt.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    let mut out = Vec::new();
+    for (event_id, first, actor) in due {
+        t.execute("DELETE FROM change_mail WHERE event_id = ?", [event_id])?;
+        let Some(event) = get_event(&t, event_id)? else { continue };
+        if event.cancelled {
+            continue;
+        }
+        let edits: Vec<EventChange> = {
+            let mut stmt = t.prepare(&format!(
+                "SELECT {CHANGE_COLS} FROM event_changes ch WHERE ch.event_id = ? AND ch.id >= ? AND ch.kind = 'edited' \
+                 ORDER BY ch.changed_at, ch.id"
+            ))?;
+            stmt.query_map(params![event_id, first], change_from_row)?.collect::<Result<_, _>>()?
+        };
+        let Some(last) = edits.last().cloned() else { continue };
+        let merged = merge_edits(&edits, &event);
+        if merged.moved() {
+            out.push((EventChange { before: merged, ..last }, event, actor));
+        }
+    }
+    t.commit()?;
+    Ok(out)
+}
+
+/// Several edits in a row as one: each field's value from before the first
+/// edit that touched it, left out if it's back where it started.
+fn merge_edits(edits: &[EventChange], now: &Event) -> ChangedFrom {
+    let mut m = ChangedFrom::default();
+    for e in edits {
+        let b = &e.before;
+        if m.title.is_none() { m.title = b.title.clone(); }
+        if m.starts_at.is_none() { m.starts_at = b.starts_at; }
+        if !m.ends_changed && b.ends_changed { m.ends_changed = true; m.ends_at = b.ends_at; }
+        if m.location.is_none() { m.location = b.location.clone(); }
+        m.description_changed |= b.description_changed;
+    }
+    if m.title.as_deref() == Some(now.title.as_str()) { m.title = None; }
+    if m.starts_at == Some(now.starts_at) { m.starts_at = None; }
+    if m.ends_changed && m.ends_at == now.ends_at { m.ends_changed = false; m.ends_at = None; }
+    if m.location.as_deref() == Some(now.location.as_str()) { m.location = None; }
+    m
+}
+
 /// What `edit_event` may change; `None` leaves a field alone.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventEdit {
@@ -2333,6 +2467,11 @@ pub struct EventEdit {
     /// already bring more (hosts see them as over).
     #[serde(default)]
     pub plus_one_limit: Option<i64>,
+    /// When the host would like answers by; `clear_rsvp_by` removes it.
+    #[serde(default)]
+    pub rsvp_by: Option<DateTime>,
+    #[serde(default)]
+    pub clear_rsvp_by: bool,
     #[serde(default)]
     pub note: String,
 }
@@ -2394,6 +2533,13 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
     // Not something guests get a banner about, so not part of `before`.
     if let Some(limit) = edit.plus_one_limit.map(|l| l.clamp(0, MAX_PLUS_ONES)).filter(|&l| l != old.plus_one_limit) {
         t.execute("UPDATE events SET plus_one_limit = ? WHERE id = ?", params![limit, event_id])?;
+    }
+    let rsvp_by = if edit.clear_rsvp_by { None } else { edit.rsvp_by.or(old.rsvp_by) };
+    if rsvp_by != old.rsvp_by {
+        t.execute(
+            "UPDATE events SET rsvp_by = CAST(? AS TIMESTAMP) WHERE id = ?",
+            params![rsvp_by.map(|d| d.to_string()), event_id],
+        )?;
     }
     if before.is_empty() {
         let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
@@ -2969,9 +3115,9 @@ mod sign_in_tests {
         assert!(request_sign_in(&mut c, "rosa@example.test").unwrap().is_none(), "too soon for another");
         backdate(&c, 3);
         let (_, second) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
-        assert!(sign_in_link(&c, &first).unwrap().is_none(), "a new link replaces the old one");
-        backdate(&c, 16);
-        assert!(use_sign_in_link(&mut c, &second).unwrap().is_none(), "expired");
+        assert!(sign_in_link(&c, &first).unwrap().is_some(), "the earlier email still works");
+        backdate(&c, 3 * 24 * 60 + 1);
+        assert!(use_sign_in_link(&mut c, &second).unwrap().is_none(), "expired after 3 days");
     }
 
     #[test]
@@ -3006,6 +3152,7 @@ mod plus_one_tests {
             location: "Ines's",
             description: "",
             plus_one_limit: 2,
+            rsvp_by: None,
             host_ids: &[1],
             created_by: None,
         };
@@ -3101,6 +3248,7 @@ mod notification_tests {
             location: "Ines's",
             description: "",
             plus_one_limit: 1,
+            rsvp_by: None,
             host_ids: &[1],
             created_by: None,
         };
@@ -3130,8 +3278,8 @@ mod notification_tests {
         let (mut c, _) = db("2099-05-15T18:00", 48);
         c.execute("UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1", []).unwrap();
         assert!(due(&mut c, "2099-05-14T17:00").is_empty(), "more than a day ahead");
-        // The host said yes too (hosts are RSVP'd yes).
-        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ines", "Ben"]);
+        // Not the host, Ines: it's her party.
+        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ben"]);
         assert!(due(&mut c, "2099-05-14T20:00").is_empty(), "only once");
     }
 
@@ -3139,7 +3287,7 @@ mod notification_tests {
     fn no_reminder_for_a_fresh_invite_no_or_cancelled() {
         let (mut c, ev) = db("2099-05-15T18:00", 1);
         c.execute("UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1", []).unwrap();
-        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ines"], "Ben was only just invited");
+        assert!(due(&mut c, "2099-05-14T19:00").is_empty(), "Ben was only just invited (and Ines hosts)");
 
         let (mut c, ev2) = db("2099-05-15T18:00", 48);
         c.execute("UPDATE invitations SET response = 'no' WHERE guest_id = 2", []).unwrap();
@@ -3159,6 +3307,54 @@ mod notification_tests {
         assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
         assert_eq!(recipients(&c, ev, None).unwrap().len(), 1, "Ines turned email off");
     }
+
+    #[test]
+    fn no_reminder_right_after_answering() {
+        let (mut c, _) = db("2099-05-15T18:00", 48);
+        c.execute("UPDATE invitations SET responded_at = CAST(now() AS TIMESTAMPTZ) WHERE guest_id = 2", []).unwrap();
+        assert!(due(&mut c, "2099-05-14T19:00").is_empty(), "Ben just said yes");
+        c.execute(
+            "UPDATE invitations SET responded_at = CAST(CAST(now() AS TIMESTAMP) - INTERVAL 13 HOUR AS TIMESTAMPTZ) \
+             WHERE guest_id = 2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ben"]);
+    }
+
+    fn take_due_now(c: &mut Connection) -> Vec<(EventChange, Event, Option<i64>)> {
+        c.execute("UPDATE change_mail SET due_at = due_at - INTERVAL 1 HOUR", []).unwrap();
+        take_due_change_mail(c).unwrap()
+    }
+
+    fn move_to(c: &mut Connection, ev: i64, place: &str) {
+        let edit = EventEdit { location: Some(place.into()), ..Default::default() };
+        let EditOutcome::Edited(_, Some(change)) = edit_event(c, ev, &edit).unwrap() else { panic!("no change") };
+        queue_change_mail(c, &change, Some(1)).unwrap();
+    }
+
+    #[test]
+    fn a_burst_of_edits_is_one_email() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        move_to(&mut c, ev, "The park");
+        move_to(&mut c, ev, "Ines's backyard");
+        assert!(take_due_change_mail(&mut c).unwrap().is_empty(), "still waiting");
+        let due = take_due_now(&mut c);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0.before.location.as_deref(), Some("Ines's"), "from before the first edit");
+        assert_eq!(due[0].1.location, "Ines's backyard");
+        assert!(take_due_now(&mut c).is_empty(), "sent once");
+
+        // Moved and moved back: nothing to say.
+        move_to(&mut c, ev, "The park");
+        move_to(&mut c, ev, "Ines's backyard");
+        assert!(take_due_now(&mut c).is_empty());
+
+        // Cancelled while waiting: the cancellation says it all.
+        move_to(&mut c, ev, "The park");
+        set_cancelled(&mut c, ev, true, "").unwrap();
+        assert!(take_due_now(&mut c).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -3177,7 +3373,14 @@ mod session_tests {
     }
 
     fn age_link(c: &Connection, days: i64) {
-        c.execute(&format!("UPDATE guests SET token_issued_at = token_issued_at - INTERVAL {days} DAY"), []).unwrap();
+        c.execute(
+            &format!(
+                "UPDATE guests SET token_issued_at = token_issued_at - INTERVAL {days} DAY, \
+                 token_used_at = token_used_at - INTERVAL {days} DAY"
+            ),
+            [],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3214,6 +3417,34 @@ mod session_tests {
         assert!(guest_by_session(&mut c, &s).unwrap().is_some(), "used in time");
         c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 2 DAY WHERE token = ?", [&s]).unwrap();
         assert!(guest_by_session(&mut c, &s).unwrap().is_some(), "and using it renewed it");
+    }
+
+    #[test]
+    fn using_a_link_keeps_it_working() {
+        let c = db();
+        let (id, _) = link(&c);
+        age_link(&c, 100);
+        assert!(!link_works(&c, id, Some(90)).unwrap(), "issued 100 days ago, never used");
+        link_used(&c, id).unwrap();
+        assert!(link_works(&c, id, Some(90)).unwrap(), "used just now");
+        c.execute("UPDATE guests SET token_used_at = token_used_at - INTERVAL 91 DAY", []).unwrap();
+        assert!(!link_works(&c, id, Some(90)).unwrap(), "unused for 91 days");
+    }
+
+    #[test]
+    fn several_sign_in_emails_all_work_until_one_is_used() {
+        let mut c = db();
+        let (a, b) = {
+            let (_, a) = request_sign_in(&mut c, "kenji@example.test").unwrap().unwrap();
+            c.execute("UPDATE guests SET sign_in_requested_at = NULL", []).unwrap();
+            let (_, b) = request_sign_in(&mut c, "kenji@example.test").unwrap().unwrap();
+            (a, b)
+        };
+        assert!(sign_in_link(&c, &a).unwrap().is_some(), "the first email still works");
+        c.execute("UPDATE sign_in_links SET created_at = created_at - INTERVAL 71 HOUR", []).unwrap();
+        assert!(sign_in_link(&c, &b).unwrap().is_some(), "within 3 days");
+        assert!(use_sign_in_link(&mut c, &b).unwrap().is_some());
+        assert!(sign_in_link(&c, &a).unwrap().is_none(), "using one spends the rest");
     }
 
     #[test]

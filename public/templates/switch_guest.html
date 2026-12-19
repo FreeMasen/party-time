@@ -1,0 +1,18 @@
+{#- Someone signed in as `current_name` opened `link_name`'s private link.
+    Links get passed around, so this asks before switching people. -#}
+{% extends "base.html" %}
+
+{% block title %}Whose link is this? · {{ super() }}{% endblock %}
+
+{% block header %}<h1>This link is {{ link_name }}'s</h1>{% endblock %}
+
+{% block content %}
+<p>You're signed in as <strong>{{ current_name }}</strong>. Opening this link would sign this phone or computer in
+    as <strong>{{ link_name }}</strong> instead, and anything you did here would be done as them.</p>
+<form method="post">
+    <a href="/events" class="{{ cls.button }}">Stay signed in as {{ current_name }}</a>
+    <button type="submit" class="{{ cls.button_secondary }}">Continue as {{ link_name }}</button>
+</form>
+<p class="{{ cls.muted }}">If someone sent you their link by mistake, let them know: anyone with it can sign in as
+    them. They can get a new one from their "Your link" page.</p>
+{% endblock %}

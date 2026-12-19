@@ -37,8 +37,8 @@ pub struct AppState {
     pub mailer: Option<Arc<crate::email::Mailer>>,
     /// Guests may ask to host from their page (`PARTY_HOST_REQUESTS`).
     pub host_requests: bool,
-    /// How long a guest's link signs people in (`PARTY_LINK_DAYS`); None for
-    /// forever. Only with email on, since email is how they sign in after.
+    /// Days unused after which a guest's link stops working
+    /// (`PARTY_LINK_DAYS`); None for never. Only with email on, since email is how they sign in after.
     pub link_days: Option<u32>,
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.

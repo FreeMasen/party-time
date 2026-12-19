@@ -29,7 +29,7 @@ const MAX_COMMENT_CHARS: usize = 2000;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
-        .route("/i/{token}", get(accept_invite))
+        .route("/i/{token}", get(accept_invite).post(switch_to_link))
         .route("/events", get(events))
         .route("/events/past", get(past_events))
         .route("/events/new", get(new_event_form).post(create_event))
@@ -106,6 +106,33 @@ async fn upgrade_legacy_cookie(
 }
 
 /// Not found, plus forget any stale guest cookie.
+/// Where to go after signing in, remembered while someone signs in from a
+/// page they opened signed out (a party link in an email, say).
+const NEXT_COOKIE: &str = "party_next";
+
+/// `next` if it's a path on this site: no other hosts, no schemes.
+fn safe_next(next: &str) -> Option<&str> {
+    (next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') && next.len() <= 200
+        && !next.chars().any(|c| c.is_control()))
+    .then_some(next)
+}
+
+/// A page that needs signing in, opened by a browser that isn't: the
+/// sign-in page, which brings them back here afterwards. It says the same
+/// for any address, so it doesn't tell anyone whether a party exists.
+fn sign_in_first(state: &AppState, jar: CookieJar, here: &str) -> Result<Response, WebError> {
+    let jar = jar.add(
+        Cookie::build((NEXT_COOKIE, here.to_string()))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(state.secure_cookies())
+            .build(), // until the browser closes
+
+    );
+    signed_out(state, jar, Some("sign-in-first"), None)
+}
+
 fn unknown_guest(jar: CookieJar) -> Response {
     (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), ErrorPage::not_found()).into_response()
 }
@@ -118,14 +145,16 @@ fn unknown_guest(jar: CookieJar) -> Response {
 /// `notice` is "signed-out" (just signed out) or "sent" (asked for a sign-in
 /// email).
 fn signed_out(state: &AppState, jar: CookieJar, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+    let next = jar.get(NEXT_COOKIE).and_then(|c| safe_next(c.value())).map(str::to_string);
     let mut resp = render(
         state,
         "signed_out.html",
         minijinja::context! {
             notice => notice,
             error => error,
+            next => next,
             email_sign_in => state.mailer.is_some(),
-            valid_minutes => data::SIGN_IN_VALID.as_mins(),
+            valid_for => data::SIGN_IN_VALID_TEXT,
         },
     )?;
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -162,6 +191,42 @@ async fn accept_invite(
     let Some(guest) = guest else {
         return Ok(unknown_guest(jar));
     };
+    // Links get passed around (a group chat, a forwarded email). Signed in
+    // as someone else, opening one asks before switching people.
+    if let Some(current) = current_guest(&state, &jar).await? {
+        if current.id == guest.id {
+            let to = next_page(&jar, None);
+            return Ok(Redirect::to(&to).into_response());
+        }
+        return Ok(private_page(render(
+            &state,
+            "switch_guest.html",
+            minijinja::context! { link_name => guest.name, current_name => current.name },
+        )?));
+    }
+    open_link(state, jar, guest).await
+}
+
+/// "Continue as …" on the page above: signs this browser out of whoever it
+/// was and in with the link.
+async fn switch_to_link(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(token): Path<String>,
+) -> Result<Response, WebError> {
+    let Some(guest) = state.db(move |c| data::guest_by_token(c, &token)).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    if let Some(session) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) {
+        state.db(move |c| data::end_session(c, &session)).await?;
+    }
+    tracing::info!("a browser switched to guest {} by their link", guest.id);
+    open_link(state, jar, guest).await
+}
+
+/// Signs a browser in with a guest's private link: claiming it if it's the
+/// first link a host saw, refusing it if it's gone unused too long.
+async fn open_link(state: AppState, jar: CookieJar, guest: data::Guest) -> Result<Response, WebError> {
     // A host saw this guest's first link, so it works once: the guest gets
     // a token the host never saw, and is shown it to save.
     if guest.needs_claim() {
@@ -179,7 +244,9 @@ async fn accept_invite(
         // A real link, just old: say so, and offer email sign-in.
         return signed_out(&state, jar, Some("expired"), None);
     }
-    signed_in(&state, jar, guest.id, "/events").await
+    state.db(move |c| data::link_used(c, guest_id)).await?;
+    let to = next_page(&jar, None);
+    signed_in(&state, jar, guest.id, &to).await
 }
 
 /// The client's address: the peer, or behind a reverse proxy on this machine
@@ -206,6 +273,15 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
 struct SignInForm {
     #[serde(default)]
     email: String,
+    /// The page they were trying to see, to come back to.
+    #[serde(default)]
+    next: String,
+}
+
+#[derive(Deserialize, Default)]
+struct NextQuery {
+    #[serde(default)]
+    next: String,
 }
 
 /// "Email me a sign-in link" on the signed-out page (only with email on).
@@ -231,6 +307,9 @@ async fn sign_in_request(
         return Ok(resp);
     }
     let email = form.email;
+    let back = safe_next(&form.next)
+        .map(|n| format!("?next={}", urlencoding_path(n)))
+        .unwrap_or_default();
     if let Some((guest, token)) = state.db(move |c| data::request_sign_in(c, &email)).await?
         && let Some(to) = guest.email.clone()
     {
@@ -238,11 +317,11 @@ async fn sign_in_request(
         let subject = format!("Sign in to {site}");
         let body = format!(
             "Hi {name},\n\n\
-             Here's your link to sign in to {site}. It works once, within {mins} minutes:\n\n\
-             {url}/sign-in/{token}\n\n\
+             Here's your link to sign in to {site}. It works once, within {valid}:\n\n\
+             {url}/sign-in/{token}{back}\n\n\
              If you didn't ask for this, you can ignore this email. Nobody can sign in as you without the link.\n",
             name = guest.name,
-            mins = data::SIGN_IN_VALID.as_mins(),
+            valid = data::SIGN_IN_VALID_TEXT,
             url = state.public_url,
         );
         let guest_id = guest.id;
@@ -259,21 +338,28 @@ async fn sign_in_request(
 /// The page behind an emailed sign-in link. Like email confirmations, opening
 /// it only shows a button, so mail scanners following links don't use it up.
 async fn sign_in_page(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+    // The button posts back to this address, `?next=` and all.
     let ctx = match state.db(move |c| data::sign_in_link(c, &token)).await? {
         Some(guest) => minijinja::context! { state => "confirm", name => guest.name },
-        None => minijinja::context! { state => "invalid", valid_minutes => data::SIGN_IN_VALID.as_mins() },
+        None => minijinja::context! { state => "invalid", valid_for => data::SIGN_IN_VALID_TEXT },
     };
     Ok(private_page(render(&state, "sign_in.html", ctx)?))
 }
 
-async fn sign_in(State(state): State<AppState>, jar: CookieJar, Path(token): Path<String>) -> Result<Response, WebError> {
+async fn sign_in(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(token): Path<String>,
+    Query(q): Query<NextQuery>,
+) -> Result<Response, WebError> {
     match state.db(move |c| data::use_sign_in_link(c, &token)).await? {
         Some((guest, claimed)) => {
             tracing::info!("guest {} signed in by email", guest.id);
-            signed_in(&state, jar, guest.id, if claimed { "/me?welcome=1" } else { "/events" }).await
+            let to = if claimed { "/me?welcome=1".to_string() } else { next_page(&jar, Some(&q.next)) };
+            signed_in(&state, jar, guest.id, &to).await
         }
         None => {
-            let ctx = minijinja::context! { state => "invalid", valid_minutes => data::SIGN_IN_VALID.as_mins() };
+            let ctx = minijinja::context! { state => "invalid", valid_for => data::SIGN_IN_VALID_TEXT };
             Ok(private_page(render(&state, "sign_in.html", ctx)?))
         }
     }
@@ -292,9 +378,30 @@ fn session_cookie(state: &AppState, session: String) -> Cookie<'static> {
         .build()
 }
 
+/// Where to land after signing in: the page they were trying to see (from
+/// the sign-in link, or remembered in this browser), else the party list.
+fn next_page(jar: &CookieJar, from_link: Option<&str>) -> String {
+    from_link
+        .and_then(safe_next)
+        .or_else(|| jar.get(NEXT_COOKIE).and_then(|c| safe_next(c.value())))
+        .unwrap_or("/events")
+        .to_string()
+}
+
+/// Percent-encodes a path for use as a query value.
+fn urlencoding_path(p: &str) -> String {
+    p.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Signs this browser in as the guest (a new session) and redirects to `to`.
 async fn signed_in(state: &AppState, jar: CookieJar, guest_id: i64, to: &str) -> Result<Response, WebError> {
     let session = state.db(move |c| data::create_session(c, guest_id)).await?;
+    let jar = jar.remove(Cookie::build(NEXT_COOKIE).path("/"));
     // Redirecting drops the link from the address bar; no-referrer keeps it
     // out of Referer headers sent to the CSS CDN.
     Ok((jar.add(session_cookie(state, session)), [(header::REFERRER_POLICY, "no-referrer")], Redirect::to(to))
@@ -684,6 +791,18 @@ struct InviteView {
     cancelled: bool,
     /// What changed lately: a cancellation, or a new time or place.
     banner: Option<Banner>,
+    /// The guest's RSVP for this event was just saved: say what landed.
+    just_saved: bool,
+    /// When the host wants answers by ("Thursday, July 1 at 12:00 PM"),
+    /// and whether that's passed.
+    rsvp_by: Option<String>,
+    rsvp_by_passed: bool,
+}
+
+/// `?saved=ID` after an RSVP: which event's answer to confirm.
+#[derive(Deserialize, Default)]
+struct SavedQuery {
+    saved: Option<i64>,
 }
 
 /// The notice at the top of a changed event.
@@ -810,6 +929,9 @@ impl InviteView {
             counts: invite.counts,
             plus_ones: invite.plus_ones,
             plus_one_names: invite.plus_one_names,
+            just_saved: false,
+            rsvp_by: e.rsvp_by.map(|d| describe_when(d, None)),
+            rsvp_by_passed: e.rsvp_by.is_some_and(|d| d <= now),
         }
     }
 }
@@ -934,7 +1056,7 @@ fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
     Ok(now.checked_sub(RECENT_DAYS.days())?.datetime())
 }
 
-async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+async fn events(State(state): State<AppState>, jar: CookieJar, Query(q): Query<SavedQuery>) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return signed_out(&state, jar, None, None);
     };
@@ -955,6 +1077,10 @@ async fn events(State(state): State<AppState>, jar: CookieJar) -> Result<Respons
     // lazily loaded older ones that follow.
     let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime(), &changes, &state)
         .into_iter()
+        .map(|mut i| {
+            i.just_saved = q.saved == Some(i.id);
+            i
+        })
         .partition(|i| i.over);
     ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
     render(
@@ -1234,7 +1360,7 @@ async fn past_events(
     Query(q): Query<PastQuery>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return signed_out(&state, jar, None, None);
+        return sign_in_first(&state, jar, "/events/past");
     };
     let now = state.now();
     let cutoff = recent_cutoff(&now)?;
@@ -1264,9 +1390,10 @@ async fn event_page(
     State(state): State<AppState>,
     jar: CookieJar,
     Path(event_id): Path<i64>,
+    Query(q): Query<SavedQuery>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar));
+        return sign_in_first(&state, jar, &format!("/events/{event_id}"));
     };
     let guest_id = guest.id;
     let found = state
@@ -1302,7 +1429,7 @@ async fn event_page(
         "event.html",
         minijinja::context! {
             guest => Serde(&guest),
-            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
+            invite => Serde(InviteView { just_saved: q.saved == Some(event_id), ..InviteView::new(invite, &guest.name, now.datetime(), &changes, &state) }),
             description_html => minijinja::Value::from_safe_string(description_html),
             comments => Serde(comments),
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
@@ -1614,8 +1741,13 @@ struct RsvpForm {
 }
 
 /// Back to the event's card on the list, so the browser scrolls to it.
-fn back_to_list(event_id: i64) -> Response {
-    Redirect::to(&format!("/events#event-{event_id}")).into_response()
+/// After an RSVP: back where they answered, saying what was saved.
+fn rsvp_saved(event_id: i64, on_event_page: bool) -> Response {
+    if on_event_page {
+        Redirect::to(&format!("/events/{event_id}?saved={event_id}")).into_response()
+    } else {
+        Redirect::to(&format!("/events?saved={event_id}#event-{event_id}")).into_response()
+    }
 }
 
 // ---- hosts inviting people by email ---------------------------------------
@@ -1797,6 +1929,12 @@ struct NewEventForm {
     /// How many people each guest can bring; empty for the default.
     #[serde(default)]
     plus_ones: String,
+    /// Optional "RSVP by", datetime-local like `starts`.
+    #[serde(default)]
+    rsvp_by: String,
+    /// "Yes, that's the date": set when they confirm a party far ahead.
+    #[serde(default)]
+    far_ok: String,
     /// Editing only: a message for guests, shown with what changed.
     #[serde(default)]
     note: String,
@@ -1804,7 +1942,7 @@ struct NewEventForm {
 
 async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar));
+        return sign_in_first(&state, jar, "/events/new");
     };
     if !guest.can_create_events {
         return Ok(ErrorPage::cannot_create_events(state.host_requests).into_response());
@@ -1832,6 +1970,7 @@ fn render_event_form(
 ) -> Result<Response, WebError> {
     let now = state.now().datetime();
     let failed = error.is_some();
+    let failed_far = error.as_deref().is_some_and(|e| e.contains("Yes, that's the date"));
     let mut resp = render(
         state,
         "new_event.html",
@@ -1847,6 +1986,8 @@ fn render_event_form(
             default_plus_ones => data::DEFAULT_PLUS_ONES,
             max_plus_ones => data::MAX_PLUS_ONES,
             editing => editing.map(Serde),
+            // The form failed only because the date is far off: offer the tick box.
+            ask_far => failed_far,
         },
     )?;
     if failed {
@@ -1870,6 +2011,8 @@ fn form_for(event: &data::Event) -> NewEventForm {
         location: event.location.clone(),
         description: event.description.clone(),
         plus_ones: event.plus_one_limit.to_string(),
+        rsvp_by: event.rsvp_by.map(at).unwrap_or_default(),
+        far_ok: String::new(),
         note: String::new(),
     }
 }
@@ -1885,7 +2028,7 @@ async fn edit_event_form(
     Path(event_id): Path<i64>,
 ) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(unknown_guest(jar));
+        return sign_in_first(&state, jar, &format!("/events/{event_id}/edit"));
     };
     let Some(event) = hosted_event(&state, guest.id, event_id).await? else {
         return Ok(ErrorPage::not_found().into_response());
@@ -1925,6 +2068,8 @@ async fn edit_event(
         location: Some(parsed.location),
         description: Some(parsed.description),
         plus_one_limit: Some(parsed.plus_one_limit),
+        rsvp_by: parsed.rsvp_by,
+        clear_rsvp_by: parsed.rsvp_by.is_none(),
         note,
     };
     match state.db(move |c| data::edit_event(c, event_id, &edit)).await? {
@@ -2023,6 +2168,7 @@ async fn create_event(
                     location: &parsed.location,
                     description: &parsed.description,
                     plus_one_limit: parsed.plus_one_limit,
+                    rsvp_by: parsed.rsvp_by,
                     host_ids: &[guest_id],
                     created_by: Some(guest_id),
                 },
@@ -2048,7 +2194,11 @@ struct ValidEvent {
     location: String,
     description: String,
     plus_one_limit: i64,
+    rsvp_by: Option<DateTime>,
 }
+
+/// A party further ahead than this asks "is that the right date?" once.
+const FAR_AHEAD_DAYS: i64 = 183;
 
 /// Checks the form, with messages written for the guest filling it in.
 fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, String> {
@@ -2069,6 +2219,13 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
     let starts_at = parse(&form.starts).map_err(|_| "Pick a date and start time.".to_string())?;
     if starts_at <= now && Some(starts_at) != current_start {
         return Err("The start time has already passed. Pick a time in the future.".into());
+    }
+    let far = now.checked_add(SignedDuration::from_hours(FAR_AHEAD_DAYS * 24)).unwrap_or(now);
+    if starts_at > far && Some(starts_at) != current_start && form.far_ok.is_empty() {
+        return Err(format!(
+            "{} is more than six months away. If that's right, tick \"Yes, that's the date\" and save again.",
+            starts_at.strftime("%B %-d, %Y")
+        ));
     }
     let ends_at = if form.ends.trim().is_empty() {
         None
@@ -2098,7 +2255,16 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
             .filter(|n| (0..=data::MAX_PLUS_ONES).contains(n))
             .ok_or_else(|| format!("Say how many people each guest can bring, from 0 to {}.", data::MAX_PLUS_ONES))?,
     };
-    Ok(ValidEvent { title, starts_at, ends_at, location, description, plus_one_limit })
+    let rsvp_by = if form.rsvp_by.trim().is_empty() {
+        None
+    } else {
+        let by = parse(&form.rsvp_by).map_err(|_| "The RSVP-by time isn't a valid date and time.".to_string())?;
+        if by > starts_at {
+            return Err("Ask for answers before the party starts, or leave \"RSVP by\" empty.".into());
+        }
+        Some(by)
+    };
+    Ok(ValidEvent { title, starts_at, ends_at, location, description, plus_one_limit, rsvp_by })
 }
 
 /// "a day", "36 hours", "90 minutes": a grace period in words.
@@ -2154,8 +2320,7 @@ async fn rsvp(
         })
         .await?;
     Ok(match outcome {
-        data::RsvpOutcome::Saved if form.from == "event" => back_to_event_page(event_id, ""),
-        data::RsvpOutcome::Saved => back_to_list(event_id),
+        data::RsvpOutcome::Saved => rsvp_saved(event_id, form.from == "event"),
         data::RsvpOutcome::NotInvited => ErrorPage::not_found().into_response(),
         data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id, state.rsvp_grace).into_response(),
         data::RsvpOutcome::Cancelled => ErrorPage::event_cancelled(event_id).into_response(),

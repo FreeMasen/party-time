@@ -1,12 +1,13 @@
 {#- `/`, `/events` and `/me` for a browser that isn't signed in. Those pages
     exist for everyone, so unlike the 404 this can say plainly what's going
-    on and how to get in. `notice` is "signed-out", "sent" or "expired" (they
-    opened a link that's too old); `error` is a
+    on and how to get in. `notice` is "signed-out", "sent", "expired" (they
+    opened a link that's too old) or "sign-in-first" (they opened a page that
+    needs signing in; `next` is where they'll land after); `error` is a
     message for the sign-in form; `email_sign_in` means outgoing email is on,
-    so guests can ask for a sign-in link (`valid_minutes`). -#}
+    so guests can ask for a sign-in link (`valid_for`). -#}
 {% extends "base.html" %}
 
-{% block header %}<h1>{% if notice == "signed-out" %}You're signed out{% elif notice == "sent" %}Check your email{% elif notice == "expired" %}That link has expired{% else %}Welcome{% endif %}</h1>{% endblock %}
+{% block header %}<h1>{% if notice == "signed-out" %}You're signed out{% elif notice == "sent" %}Check your email{% elif notice == "expired" %}That link has expired{% elif notice == "sign-in-first" %}Sign in to see this page{% else %}Welcome{% endif %}</h1>{% endblock %}
 
 {% block content %}
 {% if notice == "signed-out" %}
@@ -15,13 +16,18 @@
 </div>
 {% elif notice == "expired" %}
 <div class="event-banner event-banner-moved" role="status">
-    <p><strong>Links only work for a while after they're sent, and this one's too old.</strong> Sign in with
-        your email below instead; you'll get a link that works right away.</p>
+    <p><strong>This link went unused for too long, so it stopped working.</strong> Sign in with your email below
+        instead; you'll get a link that works right away.</p>
+</div>
+{% elif notice == "sign-in-first" %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>This browser isn't signed in.</strong> Sign in below and you'll go straight back to the page you
+        opened.</p>
 </div>
 {% elif notice == "sent" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>If that's the address you're invited with, a sign-in link is on its way.</strong> Open it on this
-        phone or computer within {{ valid_minutes }} minutes; it works once. Nothing there? Check spam, or try the
+        phone or computer within {{ valid_for }}; it works once. Nothing there? Check spam, or try the
         address you were invited at.</p>
 </div>
 {% endif %}
@@ -32,10 +38,11 @@
     <form method="post" action="/sign-in">
         <p><label for="sign-in-email">Your email address</label><br />
             <input type="email" id="sign-in-email" name="email" required autocomplete="email" /></p>
+        {% if next %}<input type="hidden" name="next" value="{{ next }}" />{% endif %}
         <button type="submit" class="{{ cls.button }}">Email me a sign-in link</button>
     </form>
     <p class="{{ cls.muted }}">It works if this site has your email. The link signs in this browser and works once,
-        for {{ valid_minutes }} minutes.</p>
+        for {{ valid_for }}.</p>
 </section>
 {% endif %}
 <section class="signed-out-help {{ cls.card }}">

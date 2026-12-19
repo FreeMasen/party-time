@@ -28,6 +28,19 @@
     {% else %}You didn't RSVP.{% endif %}
 </p>
 {% else %}
+{% if invite.rsvp_by %}
+<p class="rsvp-by">{% if invite.rsvp_by_passed %}The host asked for answers by {{ invite.rsvp_by }}. You can still
+    answer.{% else %}<strong>Please answer by {{ invite.rsvp_by }}.</strong>{% endif %}</p>
+{% endif %}
+{% if invite.just_saved and invite.response %}
+<p class="rsvp-saved" role="status">✓ Saved:
+    {% if invite.response == "yes" %}you're going{% if invite.plus_ones %}, bringing
+    {% if invite.plus_one_names %}{{ invite.plus_one_names }}{% else %}{{ invite.plus_ones }} {{ "guest" if invite.plus_ones == 1 else "guests" }}{% endif %}{% endif %}.
+    {{ invite.counts.yes }} going{% if invite.counts.plus_ones %} + {{ invite.counts.plus_ones }} {{ "guest" if invite.counts.plus_ones == 1 else "guests" }}{% endif %} now.
+    {%- elif invite.response == "maybe" %}you said maybe. Update it here when you know.
+    {%- else %}you can't make it. The hosts can see that.{% endif %}
+</p>
+{% endif %}
 <form method="post" action="/events/{{ invite.id }}/rsvp">
     <input type="hidden" name="from" value="{{ from }}" />
     <fieldset>

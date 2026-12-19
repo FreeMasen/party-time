@@ -56,16 +56,17 @@
 <section class="me-link {{ cls.card }}">
     <h2>Your private link</h2>
     {% if link_expired %}
-    <p><strong>This link has expired.</strong> Links work for {{ link_days }} days. To sign in on another phone or
-        computer, use "Sign in by email" there, or get a new link below.</p>
+    <p><strong>This link has expired:</strong> links stop working after {{ link_days }} days unused. To sign in on
+        another phone or computer, use "Sign in by email" there, or get a new link below.</p>
     {% elif link_expires %}
-    <p>Open it on each phone or computer you use, until {{ link_expires }}; after that, sign in by email. It
-        signs you in, so don't share it.</p>
+    <p>Open it on each phone or computer you use. It signs you in, so don't share it. It keeps working as long as
+        you use it at least every {{ link_days }} days: if you don't open it before {{ link_expires }}, sign in by
+        email instead.</p>
     {% else %}
     <p>Open it on each phone or computer you use. It signs you in, so don't share it.</p>
     {% endif %}
     <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
-    <form method="post" action="/me/rotate">
+    <form method="post" action="/me/rotate" id="lost-phone">
         <h3>Lost a phone, or think someone else has your link?</h3>
         <p class="{{ cls.muted }}">Get a new one. The old link stops working and every other phone and computer
             is signed out. Your calendar and feed subscriptions keep working (they can't sign anyone in; reset
@@ -134,6 +135,8 @@
         or add this address "from URL":</p>
     <p><input type="text" readonly value="{{ calendar_url }}" aria-label="Your calendar address" onfocus="this.select()" /></p>
     <p>Feed reader: <a href="{{ feed_url }}">your Atom feed</a>.</p>
+    <p class="{{ cls.muted }}">Lost your phone? <a href="#lost-phone">Get a new link</a> above to sign it out. These
+        addresses only show your parties, so they can stay, or you can reset them too.</p>
     <form method="post" action="/me/rotate-feed">
         <h3>Shared your calendar with someone and want it back?</h3>
         <p class="{{ cls.muted }}">Get new addresses. These ones stop working everywhere they're subscribed,

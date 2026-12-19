@@ -97,9 +97,10 @@ enum Command {
         /// right away. Lets people say they went, or fix a missed answer.
         #[arg(long, env = "PARTY_RSVP_GRACE", default_value = "24h", value_parser = parse_grace)]
         rsvp_grace: SignedDuration,
-        /// How many days a guest's link signs people in after it's issued;
-        /// after that they sign in by email. 0 (the default) keeps links
-        /// working forever. Needs outgoing email; ignored without it.
+        /// A guest's link stops working after this many days unused (each
+        /// time it signs a browser in starts the count again); after that
+        /// they sign in by email. 0 (the default) keeps links working
+        /// forever. Needs outgoing email; ignored without it.
         #[arg(long, env = "PARTY_LINK_DAYS", default_value_t = 0)]
         link_days: u32,
         /// Let guests ask to host parties from their "Your link" page ("on"
@@ -199,6 +200,10 @@ enum EventCommand {
         #[arg(long, default_value_t = data::DEFAULT_PLUS_ONES,
               value_parser = clap::value_parser!(i64).range(0..=data::MAX_PLUS_ONES))]
         plus_ones: i64,
+        /// When you'd like answers by, e.g. "2027-07-01 12:00". Shown on the
+        /// party; guests can still answer after it.
+        #[arg(long, value_parser = parse_datetime)]
+        rsvp_by: Option<DateTime>,
     },
     /// List all events.
     List,
@@ -228,6 +233,12 @@ enum EventCommand {
         /// bringing more keep their RSVP; hosts see them as over.
         #[arg(long, value_parser = clap::value_parser!(i64).range(0..=data::MAX_PLUS_ONES))]
         plus_ones: Option<i64>,
+        /// When you'd like answers by, e.g. "2027-07-01 12:00".
+        #[arg(long, value_parser = parse_datetime, conflicts_with = "no_rsvp_by")]
+        rsvp_by: Option<DateTime>,
+        /// Remove the RSVP-by time.
+        #[arg(long)]
+        no_rsvp_by: bool,
         /// A message for guests, shown in the banner: "Rain! Moved a week".
         #[arg(long, default_value = "")]
         note: String,
@@ -533,7 +544,7 @@ async fn serve(
         .with_host_requests(host_requests)
         .with_link_days(link_days);
     match state.link_days {
-        Some(days) => tracing::info!("guests' links work for {days} days, then they sign in by email"),
+        Some(days) => tracing::info!("guests' links stop working after {days} days unused"),
         None if link_days > 0 => tracing::warn!("PARTY_LINK_DAYS is set but outgoing email is off, so links stay permanent"),
         None => tracing::info!("guests' links don't expire"),
     }
@@ -620,7 +631,17 @@ fn describe_plus_ones(limit: i64) -> String {
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
         Command::Serve { .. } | Command::Init { .. } => unreachable!("handled in main"),
-        Command::Event(EventCommand::Add { title, when, ends, location, description, description_file, hosts, plus_ones }) => {
+        Command::Event(EventCommand::Add {
+            title,
+            when,
+            ends,
+            location,
+            description,
+            description_file,
+            hosts,
+            plus_ones,
+            rsvp_by,
+        }) => {
             let description = match description_file {
                 Some(path) => std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?,
@@ -635,6 +656,7 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                     location,
                     description,
                     plus_one_limit: Some(plus_ones),
+                    rsvp_by,
                     host_ids: hosts,
                 },
             )?;
@@ -652,6 +674,8 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             description,
             description_file,
             plus_ones,
+            rsvp_by,
+            no_rsvp_by,
             note,
         }) => {
             let description = match description_file {
@@ -668,14 +692,22 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 location,
                 description,
                 plus_one_limit: plus_ones,
+                rsvp_by,
+                clear_rsvp_by: no_rsvp_by,
                 note,
             };
             let r: EventChangeResult = client.post(&format!("/events/{id}/edit"), &edit)?;
             if plus_ones.is_some() {
                 println!("{}", describe_plus_ones(r.event.plus_one_limit));
             }
+            if rsvp_by.is_some() || no_rsvp_by {
+                match r.event.rsvp_by {
+                    Some(by) => println!("Answers wanted by {}", by.strftime("%a %b %-d, %-I:%M %p")),
+                    None => println!("No RSVP-by time."),
+                }
+            }
             match &r.change {
-                None if plus_ones.is_some() => {}
+                None if plus_ones.is_some() || rsvp_by.is_some() || no_rsvp_by => {}
                 None => println!("Nothing changed: event {id} already looks like that."),
                 Some(change) => {
                     println!("Updated event {id}: {} ({})", r.event.title, describe_span(&r.event));

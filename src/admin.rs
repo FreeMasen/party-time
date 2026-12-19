@@ -34,6 +34,9 @@ pub struct NewEvent {
     /// left out.
     #[serde(default)]
     pub plus_one_limit: Option<i64>,
+    /// When the host would like answers by.
+    #[serde(default)]
+    pub rsvp_by: Option<DateTime>,
     /// Guest IDs of the hosts; just the default host when empty.
     #[serde(default)]
     pub host_ids: Vec<i64>,
@@ -334,6 +337,7 @@ async fn create_event(
                     location: new.location.trim(),
                     description: new.description.trim(),
                     plus_one_limit: new.plus_one_limit.unwrap_or(data::DEFAULT_PLUS_ONES),
+                    rsvp_by: new.rsvp_by,
                     host_ids: &new.host_ids,
                     created_by: None,
                 },

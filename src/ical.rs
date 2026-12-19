@@ -183,6 +183,7 @@ mod tests {
             hosts: vec!["Ines".into()],
             cancelled,
             plus_one_limit: 1,
+            rsvp_by: None,
         }
     }
 

@@ -56,6 +56,9 @@ fn details(event: &data::Event) -> String {
         1 => s += "You can bring one person.\n",
         n => s += &format!("You can bring up to {n} people.\n"),
     }
+    if let Some(by) = event.rsvp_by {
+        s += &format!("Please answer by {}.\n", web::describe_when(by, None));
+    }
     s
 }
 
@@ -114,6 +117,9 @@ pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<
 /// Emails the people a change affects: a new time or place, a cancellation
 /// or a restore. Not plain edits (a new description or title), and not
 /// `actor`, who made the change (None: the admin, who is the default host).
+/// A new time or place waits `data::CHANGE_MAIL_WAIT` for further edits and
+/// goes out as one email (see `send_due_changes`); a cancellation or
+/// restore goes now.
 pub fn changed(state: &AppState, event: data::Event, change: data::EventChange, actor: Option<i64>) {
     if state.mailer.is_none() {
         return;
@@ -123,6 +129,34 @@ pub fn changed(state: &AppState, event: data::Event, change: data::EventChange, 
     }
     let state = state.clone();
     tokio::spawn(async move {
+        let event_id = event.id;
+        let queued = match change.kind {
+            data::ChangeKind::Edited => state.db(move |c| data::queue_change_mail(c, &change, actor)).await.map(|_| None),
+            data::ChangeKind::Cancelled => {
+                state.db(move |c| data::drop_change_mail(c, event_id)).await.map(|_| Some(change))
+            }
+            data::ChangeKind::Restored => Ok(Some(change)),
+        };
+        match queued {
+            Ok(Some(change)) => send_change(state, event, change, actor).await,
+            Ok(None) => {}
+            Err(e) => tracing::error!("couldn't queue change emails for event {event_id}: {e:#}"),
+        }
+    });
+}
+
+/// Sends the edit emails whose wait is over.
+pub async fn send_due_changes(state: &AppState) -> anyhow::Result<usize> {
+    let due = state.db(data::take_due_change_mail).await?;
+    let count = due.len();
+    for (change, event, actor) in due {
+        send_change(state.clone(), event, change, actor).await;
+    }
+    Ok(count)
+}
+
+async fn send_change(state: AppState, event: data::Event, change: data::EventChange, actor: Option<i64>) {
+    {
         let event_id = event.id;
         let found = state
             .db(move |c| {
@@ -156,7 +190,7 @@ pub fn changed(state: &AppState, event: data::Event, change: data::EventChange, 
             })
             .collect();
         send_later(&state, mails);
-    });
+    }
 }
 
 /// Tells the guest who asked that the host invited the person they asked
@@ -210,6 +244,10 @@ pub fn spawn_reminders(state: AppState) {
 
 /// One pass of the reminder loop.
 pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
+    // Edit emails ride the same loop: both run on the (simulated) clock.
+    if let Err(e) = send_due_changes(state).await {
+        tracing::error!("change emails: {e:#}");
+    }
     let now = state.now().datetime();
     let now_utc = crate::clock::now();
     let due = state.db(move |c| data::take_due_reminders(c, now, now_utc)).await?;

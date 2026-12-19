@@ -29,6 +29,12 @@
         <span>Starts</span>
         <input type="datetime-local" name="starts" value="{{ form.starts }}" min="{{ min_start }}" required />
     </label>
+    {% if ask_far %}
+    <label>
+        <input type="checkbox" class="{{ cls.checkbox }}" name="far_ok" value="yes" />
+        <span>Yes, that's the date</span>
+    </label>
+    {% endif %}
     <label>
         <span>Ends <small class="{{ cls.muted }}">(optional)</small></span>
         <input type="datetime-local" name="ends" value="{{ form.ends }}" min="{{ min_start }}" />
@@ -37,6 +43,12 @@
         <span>Where</span>
         <input type="text" name="location" value="{{ form.location }}" maxlength="{{ max_location }}"
             placeholder="An address, or &quot;TBD&quot;" required />
+    </label>
+    <label>
+        <span>RSVP by <small class="{{ cls.muted }}">(optional)</small></span>
+        <input type="datetime-local" name="rsvp_by" value="{{ form.rsvp_by }}" min="{{ min_start }}" />
+        <small class="{{ cls.muted }}">When you need answers, say for a booking. Guests see it on the party;
+            they can still answer after.</small>
     </label>
     <label>
         <span>Guests can each bring</span>

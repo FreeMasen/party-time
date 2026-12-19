@@ -23,8 +23,10 @@
 </div>
 {% elif notice == "rotated" %}
 <div class="event-banner event-banner-restored" role="status">
-    <p><strong>Here's your new link.</strong> Your old link stopped working, and any other phones or
-        computers are signed out until you open this one there. Your calendar and feed didn't change.</p>
+    <p><strong>Here's your new link.</strong> This browser is still signed in. Any other phones or computers
+        are signed out until you open the new link there. Your old link no longer works: opening it signs out
+        whichever browser opens it, this one included, so delete it wherever you saved it. Your calendar and feed
+        didn't change.</p>
 </div>
 {% elif notice == "feed-rotated" %}
 <div class="event-banner event-banner-restored" role="status">
@@ -74,8 +76,9 @@
     <p><input type="text" readonly value="{{ link }}" aria-label="Your private link" onfocus="this.select()" /></p>
     <form method="post" action="/me/rotate" id="lost-phone">
         <h3>Lost a phone, or think someone else has your link?</h3>
-        <p class="{{ cls.muted }}">Get a new one. The old link stops working, every other phone and computer
-            is signed out{% if passkeys_on %}, and your passkeys are removed{% endif %}. Your calendar and feed subscriptions keep working (they can't sign anyone in; reset
+        <p class="{{ cls.muted }}">Get a new one. This browser stays signed in; every other phone and computer
+            is signed out{% if passkeys_on %}, and your passkeys are removed{% endif %}. The old link stops working
+            (opening it signs a browser out, even this one), so save the new one. Your calendar and feed subscriptions keep working (they can't sign anyone in; reset
             them below if you want). You can do this once every {{ rotate_minutes }} minutes.</p>
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get a new link</button>
     </form>

@@ -64,6 +64,13 @@ bringing what, and the talk about each party, in one place.
 
 ## 0.1.0-rc5 (unreleased)
 
+- Eight more looks for `party-time css set`: classless, spcss, sumi,
+  bahunya, magick, axist, mercury and fieber. Each follows the visitor's
+  Auto, Light or Dark choice.
+- Every look's stylesheet is pinned to a version, so a framework's new
+  release can't change the site by itself (Sakura and MVP weren't).
+- The Theme button is readable under frameworks with a small base font.
+
 ## 0.1.0-rc4
 
 - Passwords: optional, set on Your link and settings; sign in with your

@@ -8,6 +8,9 @@
             src/css.rs); style.css holds this site's own tweaks on top.
             `cls.<role>` is the framework's class for that role, or empty
             for classless frameworks. #}
+        {% for url in css_first %}
+        <link rel="stylesheet" href="{{ url }}" />
+        {% endfor %}
         <link id="framework-css" rel="stylesheet" href="{{ css_url }}"
             {%- for name, value in css_link_attrs | items %} {{ name }}="{{ value }}"{% endfor %} />
         {% for url in css_extra %}
@@ -49,6 +52,11 @@
                         const cls = root.dataset[mode + "Class"];
                         if (cls) root.classList.toggle(cls, picked === mode);
                     }
+
+                    // An attribute the framework reads for the mode showing
+                    // (classless.css's color-scheme).
+                    const attr = root.dataset.effectiveAttr;
+                    if (attr) root.setAttribute(attr, effective);
 
                     // Separate light/dark stylesheets (water, sakura).
                     const link = document.getElementById("framework-css");

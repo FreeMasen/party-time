@@ -8,8 +8,8 @@
      data-theme      the visitor's forced choice, "light" or "dark";
                      absent for Auto (follow the system)
      data-effective  what's showing, "light" or "dark"
-   Frameworks with their own switch (pico, water, sakura, holiday, nes) are
-   handled by the script. Below are colours for the rest: forced modes for
+   Frameworks with their own switch (pico, water, sakura, holiday, nes,
+   classless, sumi) are handled by the script. Below are colours for the rest: forced modes for
    frameworks that only follow the system, and dark mode for ones with none.
    Values are copied from each framework's own light/dark palettes. */
 
@@ -121,10 +121,175 @@ html[data-fw="nes"][data-effective="dark"] body {
   color: #fff;
 }
 
+/* ---- Presets from issue #2 ----------------------------------------------- */
+
+/* classless.css and Sumi.css need nothing here: the script sets classless's
+   <html color-scheme>, and Sumi reads data-theme itself. */
+
+/* magick.css, axist, MercuryCSS and fieber follow the system by itself; these
+   force a mode with their own light and dark values. */
+html[data-fw="magick"][data-theme="light"] {
+  color-scheme: light;
+  --fg: #0e0e0e;
+  --bg: #fefefe;
+  --form-bg: #fbfbfb;
+  --form-fg: #00004d;
+  --form-fg-placeholder: #00004d9a;
+}
+html[data-fw="magick"][data-theme="dark"] {
+  color-scheme: dark;
+  --fg: #fefefe;
+  --bg: #0e0e0e;
+  --form-bg: #1a1a1a;
+  --form-fg: #fefefe;
+  --form-fg-placeholder: #fefefe9a;
+}
+html[data-fw="axist"][data-theme="light"] {
+  color-scheme: light;
+  --background: #fff;
+  --foreground: #09090b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --destructive: #dc2626;
+  --ring: #a1a1aa;
+}
+html[data-fw="axist"][data-theme="dark"] {
+  color-scheme: dark;
+  --background: #09090b;
+  --foreground: #fafafa;
+  --muted: #27272a;
+  --muted-foreground: #a1a1aa;
+  --border: #27272a;
+  --input: #27272a;
+  --primary: #fafafa;
+  --primary-foreground: #18181b;
+  --destructive: #ef4444;
+  --ring: #71717a;
+}
+html[data-fw="mercury"][data-theme="light"] {
+  color-scheme: light;
+  --m-color-bg: #FBFBFB;
+  --m-color-text: #222;
+  --m-color-link: #1F5AFF;
+  --m-color-link-visited: #9D32FF;
+  --m-color-border: rgb(145.49875, 145.49875, 145.49875);
+  --m-color-code-bg: rgb(234.10625, 234.10625, 234.10625);
+  --m-color-code-text: #000;
+  --m-color-input-bg: #FFF;
+  --m-button-bg: rgb(71.545, 119.8657366071, 255);
+  --m-button-bg-hover: rgb(44.515, 99.9552455357, 255);
+  --m-button-border: rgb(3.97, 70.0895089286, 255);
+  --m-button-border-hover: rgb(0, 50.4120758929, 191.395);
+  --m-button-shadow: 0 3px 4px -2px rgba(#222, .5);
+  --m-mark-bg: #fff3cd;
+}
+html[data-fw="mercury"][data-theme="dark"] {
+  color-scheme: dark;
+  --m-color-bg: #1a1a2e;
+  --m-color-text: #e8e8e8;
+  --m-color-link: #7aa2ff;
+  --m-color-link-visited: #c08bff;
+  --m-color-border: rgb(164.425, 164.425, 164.425);
+  --m-color-code-bg: rgb(38.2010416667, 38.2010416667, 67.5864583333);
+  --m-color-code-text: #e8e8e8;
+  --m-color-input-bg: rgb(33.320625, 33.320625, 58.951875);
+  --m-button-bg: rgb(81.455, 133.6489849624, 255);
+  --m-button-bg-hover: #7aa2ff;
+  --m-button-border: rgb(13.88, 86.3972932331, 255);
+  --m-button-border-hover: rgb(115.2425, 157.2748308271, 255);
+  --m-button-shadow: 0 3px 4px -2px rgba(0, 0, 0, .5);
+  --m-mark-bg: #5c4d1a;
+}
+html[data-fw="fieber"][data-theme="light"] {
+  color-scheme: light;
+  --c-gray: #666;
+  --c-red: #b30;
+  --c-yellow: #fe9;
+  --i-triangle: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"%3E%3Cpolygon fill="black" points="5 10 10 0 0 0"/%3E%3C/svg%3E');
+}
+html[data-fw="fieber"][data-theme="dark"] {
+  color-scheme: dark;
+  --c-gray: #999;
+  --c-red: #f99;
+  --c-yellow: #ff9;
+  --i-triangle: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"%3E%3Cpolygon fill="white" points="5 10 10 0 0 0"/%3E%3C/svg%3E');
+}
+
+/* spcss's dark mode is plain rules, not variables: its dark rules, and its
+   light ones back over them when the system is dark. */
+html[data-fw="spcss"][data-theme="light"] { color-scheme: light; }
+html[data-fw="spcss"][data-theme="light"] body { background: #fff; color: #333; }
+html[data-fw="spcss"][data-theme="light"] a:link { color: #00e; }
+html[data-fw="spcss"][data-theme="light"] a:visited { color: #518; }
+html[data-fw="spcss"][data-theme="light"] a:focus,
+html[data-fw="spcss"][data-theme="light"] a:hover { color: #03f; }
+html[data-fw="spcss"][data-theme="light"] a:active { color: #e00; }
+html[data-fw="spcss"][data-theme="light"] :is(code, kbd, pre) { color: #050; }
+html[data-fw="spcss"][data-theme="light"] samp { color: #730; }
+html[data-fw="spcss"][data-theme="light"] :is(blockquote, pre) { background: #eee; }
+html[data-fw="spcss"][data-theme="light"] blockquote { border-color: #ccc; }
+html[data-fw="spcss"][data-theme="light"] :is(td, th) { border-color: #999; }
+html[data-fw="spcss"][data-theme="dark"] { color-scheme: dark; }
+html[data-fw="spcss"][data-theme="dark"] body { background: #111; color: #bbb; }
+html[data-fw="spcss"][data-theme="dark"] a:link { color: #9bf; }
+html[data-fw="spcss"][data-theme="dark"] a:visited { color: #caf; }
+html[data-fw="spcss"][data-theme="dark"] a:focus,
+html[data-fw="spcss"][data-theme="dark"] a:hover { color: #9cf; }
+html[data-fw="spcss"][data-theme="dark"] a:active { color: #f99; }
+html[data-fw="spcss"][data-theme="dark"] :is(code, kbd, pre) { color: #9c6; }
+html[data-fw="spcss"][data-theme="dark"] samp { color: #db0; }
+html[data-fw="spcss"][data-theme="dark"] :is(blockquote, pre) { background: #000; }
+html[data-fw="spcss"][data-theme="dark"] blockquote { border-color: #333; }
+html[data-fw="spcss"][data-theme="dark"] :is(td, th) { border-color: #666; }
+
+/* magick.css cuts the page's side padding to 0.2rem on phones, which puts
+   text against the screen's edge. */
+@media (max-width: 600px) {
+  html[data-fw="magick"] main {
+    padding: 0 1.6rem;
+  }
+}
+
+/* Bahunya is dark unless <html data-theme="light"> (which forcing Light
+   sets); this is its light palette for Auto on a light system. */
+@media (prefers-color-scheme: light) {
+  html[data-fw="bahunya"]:not([data-theme]) {
+    color-scheme:light;
+    --background-body:#f7f7f8;
+    --background:#ffffff;
+    --background-bright:#f0f0f2;
+    --background-alt:#ececef;
+    --surface-raised:#ffffff;
+    --surface-hover:#ededf0;
+    --selection:#ead89f;
+    --mark-text:#111214;
+    --text-main:#3a3a3c;
+    --text-bright:#1c1c1e;
+    --text-muted:#737378;
+    --links:#8a6514;
+    --accent-contrast:#ffffff;
+    --focus:#8a6514;
+    --focus-background:rgba(138,101,20,0.12);
+    --border:#dedee3;
+    --border-muted:#d2d2d7;
+    --border-bright:#b3b3ba;
+    --button-hover:#e7e7ea;
+    --form-placeholder:#85858b;
+    --nav-background:rgba(255,255,255,0.92);
+    --nav-dropdown:#ffffff;
+    --shadow:0 12px 32px rgba(0,0,0,0.1);
+  }
+}
+
 /* The toggle in every page's header. */
 .theme-toggle {
   float: right;
-  font-size: 0.8rem;
+  /* At least 12px: magick, Mercury and fieber set the root font to 62.5%. */
+  font-size: max(0.8rem, 12px);
   padding: 0.25rem 0.75rem;
   margin: 0.5rem 0 0.5rem 1rem;
 }

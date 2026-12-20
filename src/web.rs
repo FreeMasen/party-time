@@ -3388,6 +3388,7 @@ fn with_site(state: &AppState, ctx: minijinja::Value) -> minijinja::Value {
     let css = state.css();
     minijinja::context! {
         css_url => css.url,
+        css_first => css.first,
         css_extra => css.extra,
         cls => css.classes,
         css_html_attrs => css.html_attrs,

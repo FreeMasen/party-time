@@ -165,6 +165,8 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
         let found = state
             .db(move |c| {
                 let Some((root, to)) = data::reply_recipients(c, reply_id)? else { return Ok(None) };
+                let ids: Vec<i64> = to.iter().map(|g| g.id).collect();
+                data::note_reply_mails(c, root.id, &ids, crate::clock::now())?;
                 Ok(data::get_event(c, root.event_id)?.map(|e| (root, to, e)))
             })
             .await;
@@ -183,7 +185,8 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
                     subject: format!("{}: {author} replied", event.title),
                     body: format!(
                         "Hi {name},\n\n{author} replied to {theirs} on {title}:\n\n{text}\n{private}\n\
-                         The thread started with:\n{root_text}\n\n{url}/events/{id}#comment-{reply_id}\n{footer}",
+                         The thread started with:\n{root_text}\n\n{url}/events/{id}#comment-{reply_id}\n\n\
+                         Until you look at the party again, this is the only email about more replies in this thread.\n{footer}",
                         name = g.name,
                         title = event.title,
                         root_text = root.content,

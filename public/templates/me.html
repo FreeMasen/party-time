@@ -53,6 +53,12 @@
 {% elif notice == "passkey-added" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Passkey saved.</strong> Next time this
     device asks who you are, choose "Sign in with a passkey".</p></div>
+{% elif notice == "password-set" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>✓ Password saved.</strong> On a phone or
+    computer that's forgotten you, sign in with your email address and this password.</p></div>
+{% elif notice == "password-removed" %}
+<div class="event-banner event-banner-restored" role="status"><p><strong>Password removed.</strong> Sign in by
+    email or with your link instead.</p></div>
 {% elif notice == "passkey-removed" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Passkey removed.</strong> It can't sign
     you in here anymore. (Your device may still list it; you can delete it there too.)</p></div>
@@ -87,6 +93,33 @@
             them below if you want). You can do this once every {{ rotate_minutes }} minutes.</p>
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get a new link</button>
     </form>
+</section>
+
+<section class="me-password {{ cls.card }}" id="password">
+    <h2>Password</h2>
+    {% if not guest.email %}
+    <p>To sign in with a password you need an email address here: add yours below, then set one.</p>
+    {% else %}
+    <p>{% if has_password %}You have a password. Sign in anywhere with <strong>{{ guest.email }}</strong> and it.
+        Type a new one to change it.{% else %}Optional: set a password to sign in with <strong>{{ guest.email }}</strong>
+        on any phone or computer, without waiting for an email.{% endif %} Your link and email sign-in keep
+        working too.</p>
+    <form method="post" action="/me/password" class="password-form">
+        <input type="hidden" autocomplete="username" value="{{ guest.email }}" />
+        <p><label>{% if has_password %}New password{% else %}Password{% endif %}<br />
+            <input type="password" name="password" required minlength="{{ password_min }}" autocomplete="new-password" /></label></p>
+        <p><label>The same password again<br />
+            <input type="password" name="confirm" required minlength="{{ password_min }}" autocomplete="new-password" /></label></p>
+        <p class="{{ cls.muted }}">At least {{ password_min }} characters. A few unrelated words is a good one.</p>
+        <button type="submit" class="{{ cls.button }}">{% if has_password %}Change password{% else %}Set password{% endif %}</button>
+    </form>
+    {% if has_password %}
+    <form method="post" action="/me/password" class="inline-form">
+        <input type="hidden" name="remove" value="1" />
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Remove my password</button>
+    </form>
+    {% endif %}
+    {% endif %}
 </section>
 
 {% if passkeys_on %}

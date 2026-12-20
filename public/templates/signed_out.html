@@ -5,7 +5,7 @@
     needs signing in; `next` is where they'll land after); `error` is a
     message for the sign-in form; `email_sign_in` means outgoing email is on,
     so guests can ask for a sign-in link (`valid_for`); `passkeys_on` offers
-    signing in with a passkey. -#}
+    signing in with a passkey; `password_error` is for the password form. -#}
 {% extends "base.html" %}
 
 {% block header %}<h1>{% if notice == "signed-out" %}You're signed out{% elif notice == "sent" %}Check your email{% elif notice == "expired" %}That link has expired{% elif notice == "sign-in-first" %}Sign in to see this page{% else %}Welcome{% endif %}</h1>{% endblock %}
@@ -42,6 +42,20 @@
     <p class="{{ cls.muted }}">If you saved one on this phone or computer (on Your link and settings).</p>
 </section>
 {% endif %}
+<section class="signed-out-password {{ cls.card }}" id="password">
+    <h2>Sign in with your password</h2>
+    {% if password_error %}<p class="form-error" role="alert"><strong>{{ password_error }}</strong></p>{% endif %}
+    <form method="post" action="/sign-in/password">
+        <p><label for="password-email">Your email address</label><br />
+            <input type="email" id="password-email" name="email" required autocomplete="username" /></p>
+        <p><label for="password-password">Password</label><br />
+            <input type="password" id="password-password" name="password" required autocomplete="current-password" /></p>
+        {% if next %}<input type="hidden" name="next" value="{{ next }}" />{% endif %}
+        <button type="submit" class="{{ cls.button }}">Sign in</button>
+    </form>
+    <p class="{{ cls.muted }}">If you've set one on Your link and settings. No password, or forgot it? Sign in
+        another way{% if email_sign_in %} below{% endif %}, then set a new one there.</p>
+</section>
 {% if email_sign_in %}
 <section class="signed-out-email {{ cls.card }}">
     <h2>Sign in by email</h2>

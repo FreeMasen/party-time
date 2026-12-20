@@ -47,6 +47,8 @@ pub fn router(state: AppState) -> Router {
         .route("/me/email", post(me_email))
         .route("/email/confirm/{token}", get(email_confirm_page).post(email_confirm))
         .route("/sign-in", post(sign_in_request))
+        .route("/sign-in/password", post(password_sign_in))
+        .route("/me/password", post(me_password))
         .route("/sign-in/{token}", get(sign_in_page).post(sign_in))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", get(rsvp_page).post(rsvp))
@@ -160,6 +162,17 @@ fn unknown_guest(jar: CookieJar) -> Response {
 /// `notice` is "signed-out" (just signed out) or "sent" (asked for a sign-in
 /// email).
 fn signed_out(state: &AppState, jar: CookieJar, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+    signed_out_page(state, jar, notice, error, None)
+}
+
+/// `signed_out`, with `password_error` for the password form.
+fn signed_out_page(
+    state: &AppState,
+    jar: CookieJar,
+    notice: Option<&str>,
+    error: Option<String>,
+    password_error: Option<String>,
+) -> Result<Response, WebError> {
     let next = jar.get(NEXT_COOKIE).and_then(|c| safe_next(c.value())).map(str::to_string);
     let mut resp = render(
         state,
@@ -167,6 +180,7 @@ fn signed_out(state: &AppState, jar: CookieJar, notice: Option<&str>, error: Opt
         minijinja::context! {
             notice => notice,
             error => error,
+            password_error => password_error,
             next => next,
             email_sign_in => state.mailer.is_some(),
             passkeys_on => state.passkeys.is_some(),
@@ -659,6 +673,7 @@ struct MeQuery {
     asked: Option<String>,
     notifications: Option<String>,
     passkey: Option<String>,
+    password: Option<String>,
 }
 
 async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
@@ -687,6 +702,10 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("passkey-added")
     } else if q.passkey.as_deref() == Some("removed") {
         Some("passkey-removed")
+    } else if q.password.as_deref() == Some("set") {
+        Some("password-set")
+    } else if q.password.as_deref() == Some("removed") {
+        Some("password-removed")
     } else {
         None
     };
@@ -700,13 +719,14 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     let guest_id = guest.id;
     let ask_enabled = state.host_requests;
     let link_days = state.link_days;
-    let (asked, notifications, link_expires, passkeys) = state
+    let (asked, notifications, link_expires, passkeys, has_password) = state
         .db(move |c| {
             Ok((
                 data::host_request(c, guest_id)?,
                 data::email_prefs(c, guest_id)?,
                 data::link_expires(c, guest_id, link_days)?,
                 data::passkeys_for(c, guest_id)?,
+                data::has_password(c, guest_id)?,
             ))
         })
         .await?;
@@ -742,6 +762,8 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             asked_to_host => asked,
             passkeys_on => state.passkeys.is_some(),
             passkeys => Serde(passkeys),
+            has_password => has_password,
+            password_min => crate::password::MIN_CHARS,
         },
     )?;
     if failed {
@@ -750,6 +772,109 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
     // The page shows the guest's login link.
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct PasswordSignInForm {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    next: String,
+}
+
+/// Signing in with an email and the password set on `/me`.
+async fn password_sign_in(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    ClientIp(ip): ClientIp,
+    Form(form): Form<PasswordSignInForm>,
+) -> Result<Response, WebError> {
+    let refuse = |state: &AppState, jar, why: &str, status| -> Result<Response, WebError> {
+        let mut resp = signed_out_page(state, jar, None, None, Some(why.into()))?;
+        *resp.status_mut() = status;
+        Ok(resp)
+    };
+    if !state.password_try_allowed(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))) {
+        return refuse(&state, jar, "Lots of passwords have been tried from here. Wait 15 minutes, or sign in another way.", StatusCode::TOO_MANY_REQUESTS);
+    }
+    if form.password.chars().count() > crate::password::MAX_CHARS {
+        return refuse(&state, jar, "That email and password don't match.", StatusCode::UNAUTHORIZED);
+    }
+    let now = crate::clock::now();
+    let email = form.email.clone();
+    let login = state.db(move |c| data::password_login(c, &email, now)).await?;
+    let (password, stored) = (form.password.clone(), login.as_ref().and_then(|l| l.hash.clone()));
+    let ok = tokio::task::spawn_blocking(move || crate::password::verify(&password, stored.as_deref()))
+        .await
+        .unwrap_or(false);
+    let Some(login) = login.filter(|l| l.hash.is_some()) else {
+        return refuse(&state, jar, "That email and password don't match.", StatusCode::UNAUTHORIZED);
+    };
+    let guest_id = login.guest_id;
+    if login.locked {
+        tracing::warn!("password sign-in for guest {guest_id} refused: locked after wrong tries");
+        return refuse(
+            &state,
+            jar,
+            "That account has had too many wrong passwords, so its password won't work for 15 minutes. Sign in by email or with your link instead.",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    if !ok {
+        state.db(move |c| data::password_failed(c, guest_id, now)).await?;
+        tracing::info!("wrong password for guest {guest_id}");
+        return refuse(&state, jar, "That email and password don't match.", StatusCode::UNAUTHORIZED);
+    }
+    let session = state
+        .db(move |c| {
+            data::password_worked(c, guest_id)?;
+            data::create_session(c, guest_id)
+        })
+        .await?;
+    tracing::info!("guest {guest_id} signed in with a password");
+    let to = next_page(&jar, Some(&form.next));
+    let jar = jar.remove(Cookie::build(NEXT_COOKIE).path("/")).add(session_cookie(&state, session));
+    Ok((jar, Redirect::to(&to)).into_response())
+}
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    confirm: String,
+    /// "Remove my password".
+    remove: Option<String>,
+}
+
+/// Setting, changing or removing your password. Being signed in is enough,
+/// as for everything else on `/me`: someone who forgot theirs signs in by
+/// email or link and sets a new one.
+async fn me_password(State(state): State<AppState>, jar: CookieJar, Form(form): Form<PasswordForm>) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    if form.remove.is_some() {
+        state.db(move |c| data::set_password(c, guest_id, None)).await?;
+        tracing::info!("guest {guest_id} removed their password");
+        return Ok(Redirect::to("/me?password=removed#password").into_response());
+    }
+    if guest.email.is_none() {
+        return render_me(&state, &guest, None, Some("Add your email address first: you sign in with it and your password.".into())).await;
+    }
+    if let Some(problem) = crate::password::problem(&form.password, &form.confirm) {
+        return render_me(&state, &guest, None, Some(problem)).await;
+    }
+    let password = form.password;
+    let hash = tokio::task::spawn_blocking(move || crate::password::hash(&password))
+        .await
+        .map_err(|e| anyhow::anyhow!("hashing thread: {e}"))??;
+    state.db(move |c| data::set_password(c, guest_id, Some(&hash))).await?;
+    tracing::info!("guest {guest_id} set a password");
+    Ok(Redirect::to("/me?password=set#password").into_response())
 }
 
 /// A new link for the guest: the old one and other devices' cookies stop
@@ -2593,6 +2718,8 @@ fn invite_result(
             invited => Serde(invited),
             already => Serde(already),
             max_invites => MAX_INVITES_AT_ONCE,
+            // Invitations go out by email: say so, so hosts don't send their own.
+            emailing => state.mailer.is_some(),
         },
     )?;
     if failed {

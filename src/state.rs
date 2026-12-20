@@ -45,7 +45,12 @@ pub struct AppState {
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
     sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
+    /// Recent password sign-in tries per client address (`password_try_allowed`).
+    password_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
 }
+
+/// Password tries one address gets per `SIGN_IN_IP_WINDOW`, across all accounts.
+pub const PASSWORD_IP_LIMIT: usize = 20;
 
 /// How many sign-in emails one address can ask for per `SIGN_IN_IP_WINDOW`.
 /// Each guest also gets at most one per `data::SIGN_IN_EVERY`.
@@ -77,6 +82,7 @@ impl AppState {
             link_days: None,
             passkeys: None,
             sign_in_ips: Arc::default(),
+            password_ips: Arc::default(),
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
             mailer: None,
         };
@@ -103,14 +109,23 @@ impl AppState {
     /// Counts a sign-in-email request from `ip`; false once it has made
     /// `SIGN_IN_IP_LIMIT` in the last `SIGN_IN_IP_WINDOW`.
     pub fn sign_in_allowed(&self, ip: IpAddr) -> bool {
+        Self::under_limit(&self.sign_in_ips, ip, SIGN_IN_IP_LIMIT)
+    }
+
+    /// Counts a password try from `ip`; false once it has had too many.
+    pub fn password_try_allowed(&self, ip: IpAddr) -> bool {
+        Self::under_limit(&self.password_ips, ip, PASSWORD_IP_LIMIT)
+    }
+
+    fn under_limit(map: &Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>, ip: IpAddr, limit: usize) -> bool {
         let now = crate::clock::now();
-        let mut recent = self.sign_in_ips.lock().unwrap();
+        let mut recent = map.lock().unwrap();
         recent.retain(|_, times| {
             times.retain(|t| now.duration_since(*t) < SIGN_IN_IP_WINDOW);
             !times.is_empty()
         });
         let times = recent.entry(ip).or_default();
-        if times.len() >= SIGN_IN_IP_LIMIT {
+        if times.len() >= limit {
             return false;
         }
         times.push(now);

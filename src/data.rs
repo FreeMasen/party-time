@@ -174,6 +174,10 @@ ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS rsvp_private BOOLEAN DEFAULT false;
 -- A door or gate code: shown to invited guests on the party's page until it ends, nowhere else.
 ALTER TABLE events ADD COLUMN IF NOT EXISTS secret_code VARCHAR DEFAULT '';
+-- An optional password (an Argon2id hash, see password.rs), and wrong tries in a row.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS password_hash VARCHAR;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS password_failures INTEGER DEFAULT 0;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS password_failed_at TIMESTAMP;
 -- When the guest last opened the party's page, for 'new since you looked'.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS seen_at TIMESTAMP;
 -- Who's bringing what: things the party needs, and who said they'd bring
@@ -265,6 +269,14 @@ CREATE TABLE IF NOT EXISTS passkeys (
 );
 -- Each passkey ceremony's challenge, used once, within PASSKEY_CHALLENGE_LIFE.
 -- guest_id is set when adding a passkey, NULL when signing in.
+-- The last reply email each guest got about each thread: one per thread
+-- until they look at the party again (invitations.seen_at).
+CREATE TABLE IF NOT EXISTS reply_mails (
+    guest_id BIGINT NOT NULL,
+    root_id  BIGINT NOT NULL,
+    sent_at  TIMESTAMP NOT NULL,
+    PRIMARY KEY (guest_id, root_id)
+);
 CREATE TABLE IF NOT EXISTS passkey_challenges (
     id         VARCHAR PRIMARY KEY,
     guest_id   BIGINT,
@@ -2627,15 +2639,103 @@ pub fn reply_recipients(c: &Connection, reply_id: i64) -> anyhow::Result<Option<
            AND g.id <> (SELECT guest_id FROM comments WHERE id = ?) \
            AND g.email IS NOT NULL AND {} \
            AND (NOT ? OR g.id = ? OR coalesce(i.host, false)) \
+           AND NOT EXISTS (SELECT 1 FROM reply_mails rm WHERE rm.guest_id = g.id AND rm.root_id = ? \
+                AND rm.sent_at >= coalesce(i.seen_at, TIMESTAMP '1970-01-01')) \
          ORDER BY g.id",
         EmailKind::Replies.column()
     ))?;
     let rows = stmt.query_map(
-        params![root.event_id, root.id, root.id, reply_id, root.private, root.guest_id],
+        params![root.event_id, root.id, root.id, reply_id, root.private, root.guest_id, root.id],
         guest_from_row,
     )?;
     let guests = rows.collect::<Result<_, _>>()?;
     Ok(Some((root, guests)))
+}
+
+/// Notes that these guests were just emailed about a reply in thread
+/// `root_id`: `reply_recipients` leaves them out until they next open the
+/// party's page.
+pub fn note_reply_mails(c: &Connection, root_id: i64, guest_ids: &[i64], now: Timestamp) -> anyhow::Result<()> {
+    for id in guest_ids {
+        c.execute(
+            "INSERT OR REPLACE INTO reply_mails (guest_id, root_id, sent_at) VALUES (?, ?, CAST(? AS TIMESTAMP))",
+            params![id, root_id, utc_civil(now).to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The password of whoever has this email address, for signing in.
+pub struct PasswordLogin {
+    pub guest_id: i64,
+    /// None: they haven't set one (or no such email).
+    pub hash: Option<String>,
+    /// Too many wrong tries lately: refuse even the right password.
+    pub locked: bool,
+}
+
+pub fn password_login(c: &Connection, email: &str, now: Timestamp) -> anyhow::Result<Option<PasswordLogin>> {
+    let email = email.trim();
+    if email.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<(i64, Option<String>, i64, Option<String>)> = c
+        .query_row(
+            &format!(
+                "SELECT id, password_hash, coalesce(password_failures, 0), strftime(password_failed_at, {SQL_ISO}) \
+                 FROM guests WHERE lower(email) = lower(?)"
+            ),
+            [email],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(guest_id, hash, failures, failed_at)| {
+        let failed_at = failed_at
+            .and_then(|s| s.parse::<DateTime>().ok())
+            .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|z| z.timestamp());
+        let locked = failures >= crate::password::TRIES
+            && failed_at.is_some_and(|at| now.duration_since(at) < crate::password::LOCK_FOR);
+        PasswordLogin { guest_id, hash, locked }
+    }))
+}
+
+/// A wrong password for this guest; a lock that's run out starts over.
+pub fn password_failed(c: &Connection, guest_id: i64, now: Timestamp) -> anyhow::Result<()> {
+    let lock = crate::password::LOCK_FOR.as_secs();
+    c.execute(
+        &format!(
+            "UPDATE guests SET password_failures = CASE \
+                 WHEN password_failed_at IS NULL OR password_failed_at <= CAST(? AS TIMESTAMP) - INTERVAL {lock} SECOND THEN 1 \
+                 ELSE coalesce(password_failures, 0) + 1 END, \
+             password_failed_at = CAST(? AS TIMESTAMP) WHERE id = ?"
+        ),
+        params![utc_civil(now).to_string(), utc_civil(now).to_string(), guest_id],
+    )?;
+    Ok(())
+}
+
+/// Sets (Some: a hash from `password::hash`) or removes the guest's
+/// password, and clears wrong tries.
+pub fn set_password(c: &Connection, guest_id: i64, hash: Option<&str>) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE guests SET password_hash = ?, password_failures = 0, password_failed_at = NULL WHERE id = ?",
+        params![hash, guest_id],
+    )?;
+    Ok(())
+}
+
+/// The right password: wrong tries start over.
+pub fn password_worked(c: &Connection, guest_id: i64) -> anyhow::Result<()> {
+    c.execute("UPDATE guests SET password_failures = 0, password_failed_at = NULL WHERE id = ?", [guest_id])?;
+    Ok(())
+}
+
+pub fn has_password(c: &Connection, guest_id: i64) -> anyhow::Result<bool> {
+    Ok(c
+        .query_row("SELECT password_hash IS NOT NULL FROM guests WHERE id = ?", [guest_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// How far ahead the day-before reminder goes out.
@@ -4263,6 +4363,7 @@ mod notification_tests {
         c.execute("UPDATE guests SET email_replies = false WHERE id = 2", []).unwrap();
         assert!(emailed(&c, a).is_empty(), "Ben turned reply emails off");
         c.execute("UPDATE guests SET email_replies = true WHERE id = 2", []).unwrap();
+        c.execute("UPDATE guests SET email_replies = true WHERE id = 2", []).unwrap();
         assert_eq!(seen(&mut c, 1), thread);
         assert!(seen(&mut c, 3).is_empty(), "Ana sees none of it");
         assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Me too", private: false, announce: false, parent: Some(q) }, at).unwrap(), CommentAdded::NoSuchComment);
@@ -4273,6 +4374,37 @@ mod notification_tests {
         else { panic!() };
         assert!(matches!(add_comment(&mut c, ev, 3, NewComment { content: "I've got two", private: false, announce: false, parent: Some(open) }, at).unwrap(), CommentAdded::Added { .. }));
         assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Hm", private: false, announce: false, parent: Some(thanks + 1000) }, at).unwrap(), CommentAdded::NoSuchComment);
+        // One email per thread until he looks at the party again.
+        note_reply_mails(&c, q, &[2], at).unwrap();
+        assert!(emailed(&c, a).is_empty(), "already told about this thread");
+        mark_seen(&mut c, 2, ev, at.checked_add(jiff::SignedDuration::from_secs(60)).unwrap()).unwrap();
+        assert_eq!(emailed(&c, a), vec!["Ben"], "he looked, so the next reply emails again");
+    }
+
+    #[test]
+    fn wrong_passwords_lock_for_a_while() {
+        let (c, _) = db("2099-05-15T18:00", 48);
+        c.execute("UPDATE guests SET email = 'ben@example.test' WHERE id = 2", []).unwrap();
+        let at = now();
+        let login = |when| password_login(&c, " BEN@example.test ", when).unwrap().unwrap();
+        assert_eq!(login(at).hash, None, "no password yet");
+        assert!(!has_password(&c, 2).unwrap());
+        set_password(&c, 2, Some("$argon2id$x")).unwrap();
+        assert!(has_password(&c, 2).unwrap());
+        assert_eq!(login(at).guest_id, 2);
+        for _ in 0..crate::password::TRIES {
+            assert!(!login(at).locked);
+            password_failed(&c, 2, at).unwrap();
+        }
+        assert!(login(at).locked, "ten wrong in a row");
+        let later = at.checked_add(crate::password::LOCK_FOR).unwrap();
+        assert!(!login(later).locked, "and it wears off");
+        password_failed(&c, 2, later).unwrap();
+        assert!(!login(later).locked, "a stale streak starts over at one");
+        password_worked(&c, 2).unwrap();
+        set_password(&c, 2, None).unwrap();
+        assert_eq!(login(at).hash, None);
+        assert!(password_login(&c, "nobody@example.test", at).unwrap().is_none());
     }
 
     #[test]

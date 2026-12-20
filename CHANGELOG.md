@@ -77,6 +77,9 @@ bringing what, and the talk about each party, in one place.
   bring list.
 - Calendar and feed have separate addresses, reset separately.
 - Names and party titles up to 4096 characters.
+- After you get a new link, the page says your passkeys were removed too.
+- A party's comments address (`/events/<n>/comments`) opens the party's
+  comments instead of a "not found" page.
 
 ## 0.1.0-rc3
 

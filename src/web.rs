@@ -52,7 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sign-in/{token}", get(sign_in_page).post(sign_in))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", get(rsvp_page).post(rsvp))
-        .route("/events/{id}/comments", post(add_comment))
+        .route("/events/{id}/comments", get(comments_page).post(add_comment))
         .route("/events/{id}/comments/{comment}/edit", get(edit_comment_page).post(edit_comment))
         .route("/events/{id}/bring", get(bring_page).post(bring_add))
         .route("/events/{id}/bring/{item}", post(bring_change))
@@ -3325,6 +3325,12 @@ async fn edit_comment(
         return Ok(ErrorPage::not_found().into_response());
     }
     Ok(back_to_event_page(event_id, &format!("?edited={comment_id}#comment-{comment_id}")))
+}
+
+/// Nothing lives at the comments' own address: someone who opens it (a
+/// guessed or half-copied URL) gets the party page's comments.
+async fn comments_page(Path(event_id): Path<i64>) -> Redirect {
+    Redirect::to(&format!("/events/{event_id}#comments"))
 }
 
 async fn add_comment(

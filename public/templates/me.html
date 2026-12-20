@@ -24,7 +24,8 @@
 {% elif notice == "rotated" %}
 <div class="event-banner event-banner-restored" role="status">
     <p><strong>Here's your new link.</strong> This browser is still signed in. Any other phones or computers
-        are signed out until you open the new link there. Your old link no longer works: opening it signs out
+        are signed out until you open the new link there{% if passkeys_on %}, and your passkeys were removed, so
+        add one again below if you'd like{% endif %}. Your old link no longer works: opening it signs out
         whichever browser opens it, this one included, so delete it wherever you saved it. Your calendar and feed
         didn't change.</p>
 </div>

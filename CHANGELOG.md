@@ -1,0 +1,102 @@
+# party-time
+
+An invite-only site for a group's parties: who's invited, who's coming, who's
+bringing what, and the talk about each party, in one place.
+
+## What it does
+
+**Getting in**
+- Everyone has a private link (`/i/…`). Opening it signs that browser in;
+  after that, go straight to `/events`.
+- Signed out? The front page offers, as the site allows: a passkey, an email
+  and password, an emailed sign-in link, or your private link again.
+- Your link and settings (`/me`): your link, a new link if it leaked (signs
+  every browser out), your name and email, which emails you get, a password,
+  passkeys, your feed and calendar addresses, and signing this browser out.
+
+**Parties**
+- Hosts plan a party (title, start and end, place, details in Markdown, how
+  many plus-ones each guest can bring, an RSVP-by date, and an optional
+  secret code), then edit, cancel or restore it. A new time or place puts a
+  notice on the party and emails guests, with an optional message.
+- The secret code (door, gate, buzzer) is shown only to invited guests, only
+  on the party's page, until the party ends (12 hours after the start if it
+  has no end). Never in emails, calendars or feeds: don't put codes in the
+  details, which do go out.
+- Hosts invite people from the party's Invite page, one per line
+  (`Name <email>`), with an optional note for the invitation email, or invite
+  everyone from another party they hosted. With email on, invitations go out
+  by email by themselves; without it, the page gives each new person's link
+  to send.
+- Guests can ask the host to invite someone; hosts invite or decline.
+- Who's coming: names of who's going (unless they keep their answer private),
+  counts of maybe and can't make it, and a guest list download for hosts.
+
+**On a party's page**
+- RSVP (its own page): going, maybe or can't make it, plus-ones and their
+  names, a note to the host, and keeping your answer private. After
+  answering, "✓ Your RSVP is saved" shows at the top.
+- Who's bringing what (its own page): add what you're bringing, claim what's
+  still needed, or give it back. This is where "what are you bringing"
+  goes, not the comments.
+- Comments, the only form on the page: newest conversation first, replies
+  under each in order. Reply to a comment, edit your own, or post
+  privately (only the hosts see it, and they can answer just you). Hosts
+  can make a comment an announcement: pinned, and emailed to everyone.
+- "Since you last looked" sums up what's new.
+
+**Keeping up**
+- Email (when the site has it): invitations, announcements, changes,
+  replies to your threads (one per thread until you look again), a reminder
+  the day before, and an optional daily or weekly digest of comments. Each
+  person chooses which they get.
+- A personal feed (RSS/Atom) of comments and changes, and a calendar
+  subscription of your parties, each at its own private address that can be
+  reset separately.
+
+**For whoever runs it** (`party-time`, run as `party-admin` here)
+- `init` installs or reconfigures the service (all settings, PARTY_* in
+  party-time.env); `guest`, `event`, `host`, `invite`, `rsvps`, `comments`,
+  `rotate-link`, `email`, `css` and `snapshot` (a backup while it runs).
+- Options include outgoing email, links that expire unused
+  (PARTY_LINK_DAYS), letting guests ask to host (PARTY_HOST_REQUESTS) and
+  passkeys (PARTY_PASSKEYS).
+
+## 0.1.0-rc4 (unreleased)
+
+- Passwords: optional, set on Your link and settings; sign in with your
+  email and it. Ten wrong in a row pause it for 15 minutes.
+- Secret code on a party, for the door: guests see it on the page until the
+  party ends.
+- Invitations can carry a note from the host; the invite page says the
+  invitations were emailed.
+- Edit your own comments. Comments show newest conversation first, replies
+  in order under each, with the comment box at the top.
+- Reply emails: one per thread until you look at the party again.
+- "✓ Your RSVP is saved" at the top of the page, and confirmations on the
+  bring list.
+- Calendar and feed have separate addresses, reset separately.
+- Names and party titles up to 4096 characters.
+
+## 0.1.0-rc3
+
+- One form on a party's page (comments); RSVP, bring list, invite and ask
+  each have their own page. The guest list folds away.
+- Replies to comments, private threads with the host, and reply emails.
+- Show who's going by name, with private RSVPs.
+- Nothing anyone writes is cut short.
+
+## 0.1.0-rc2
+
+- Hosts plan, edit, cancel and restore their own parties; guests can ask to
+  host.
+- Email: invitations, changes, reminders, sign-in links, digests, and
+  choosing which you get.
+- Plus-ones, asking the host to invite someone, announcements, the bring
+  list, notes to the host, "since you last looked".
+- Sessions per browser, links that expire unused, passkeys.
+
+## 0.1.0-rc1
+
+- Invite-only parties with private links, RSVPs, comments, a calendar feed,
+  and the interactive installer.

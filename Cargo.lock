@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "party"
-version = "0.1.0-rc3"
+version = "0.1.0-rc4"
 dependencies = [
  "anyhow",
  "axum",

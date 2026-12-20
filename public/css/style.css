@@ -258,6 +258,18 @@ html[data-fw="magick"] body > header {
 html[data-fw="magick"] body > header > p {
   text-align: center;
 }
+/* Its header spacing is for a landing page (12rem above, 8rem below and
+   4rem over the title); on every page here that pushed the party itself
+   off the first screen. */
+html[data-fw="magick"] body > header {
+  margin-block: 1rem 2rem;
+}
+html[data-fw="magick"] body > header h1 {
+  padding-top: 1rem;
+  /* Below the floated Theme button, so a centred title doesn't wrap around
+     it on phones. */
+  clear: both;
+}
 /* On phones magick cuts the side padding to 0.2rem, which puts text against
    the screen's edge. */
 @media (max-width: 600px) {

@@ -310,6 +310,43 @@ html[data-fw="magick"] body > header h1 {
   }
 }
 
+/* ---- Header spacing -------------------------------------------------------
+   Some frameworks space the header for a landing page. Every page here is a
+   working page, so keep the party itself near the top. (magick's is with its
+   other fixes above.) */
+
+/* Simple.css: its header band has 2rem under it and 1rem around the title. */
+html[data-fw="simple"] body > header {
+  padding-bottom: 1rem;
+}
+html[data-fw="simple"] body > header :is(h1, p) {
+  margin-block: 0.75rem;
+}
+/* On phones its centred title wrapped around the floated Theme button
+   ("Party Party" with "Party" below, off-centre). */
+@media (max-width: 600px) {
+  html[data-fw="simple"] body > header h1 {
+    clear: both;
+  }
+}
+
+/* MVP.css: 3rem above and below both the header and the page, and 7rem under
+   a nav (our back link). */
+html[data-fw="mvp"] body > header {
+  padding-block: 1rem;
+}
+html[data-fw="mvp"] main {
+  padding-top: 1rem;
+}
+html[data-fw="mvp"] body > header nav {
+  margin-bottom: 1rem;
+}
+/* Its titles are centred: start them below the floated Theme button so they
+   don't wrap around it on phones (as magick's do). */
+html[data-fw="mvp"] body > header h1 {
+  clear: both;
+}
+
 /* The toggle in every page's header. */
 .theme-toggle {
   float: right;

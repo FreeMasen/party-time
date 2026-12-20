@@ -70,6 +70,9 @@ bringing what, and the talk about each party, in one place.
 - Every look's stylesheet is pinned to a version, so a framework's new
   release can't change the site by itself (Sakura and MVP weren't).
 - The Theme button is readable under frameworks with a small base font.
+- Simple, MVP and magick headers take less room, so the party starts near
+  the top, and their centred titles no longer wrap around the Theme button
+  on phones.
 
 ## 0.1.0-rc4
 

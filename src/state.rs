@@ -229,10 +229,10 @@ impl AppState {
         format!("{}/feed/{feed_token}", self.public_url)
     }
 
-    /// A guest's calendar subscription URL. Same read-only token as the
-    /// feed, so resetting one resets both (the sign-in link is separate).
-    pub fn calendar_link(&self, feed_token: &str) -> String {
-        format!("{}/calendar/{feed_token}.ics", self.public_url)
+    /// A guest's calendar subscription URL, with its own read-only token
+    /// (reset apart from the feed's and the sign-in link).
+    pub fn calendar_link(&self, calendar_token: &str) -> String {
+        format!("{}/calendar/{calendar_token}.ics", self.public_url)
     }
 
     /// Only mark cookies `Secure` when the site is actually served over

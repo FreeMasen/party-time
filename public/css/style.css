@@ -457,3 +457,8 @@ html[data-fw="nes"][data-effective="dark"] body {
 .host-links {
     margin: 0.75rem 0;
 }
+
+.inline-form {
+    display: inline-block;
+    margin: 0 0.5rem 0.5rem 0;
+}

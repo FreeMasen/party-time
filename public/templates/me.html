@@ -30,8 +30,13 @@
 </div>
 {% elif notice == "feed-rotated" %}
 <div class="event-banner event-banner-restored" role="status">
-    <p><strong>New calendar and feed addresses.</strong> The old ones stopped working, so subscribe again with
-        the addresses below, and remove the old subscription. Your link didn't change.</p>
+    <p><strong>New feed address.</strong> The old one stopped working, so subscribe again in your feed reader
+        with the address below, and remove the old subscription. Your calendar and your link didn't change.</p>
+</div>
+{% elif notice == "calendar-rotated" %}
+<div class="event-banner event-banner-restored" role="status">
+    <p><strong>New calendar address.</strong> The old one stopped working, so subscribe again in your calendar
+        app with the address below, and remove the old calendar. Your feed and your link didn't change.</p>
 </div>
 {% elif notice == "renamed" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong> Hosts now see you as {{ guest.name }}.</p></div>
@@ -192,14 +197,18 @@
         or add this address "from URL":</p>
     <p><input type="text" readonly value="{{ calendar_url }}" aria-label="Your calendar address" onfocus="this.select()" /></p>
     <p>Feed reader: <a href="{{ feed_url }}">your Atom feed</a>.</p>
+    <p><input type="text" readonly value="{{ feed_url }}" aria-label="Your feed address" onfocus="this.select()" /></p>
     <p class="{{ cls.muted }}">Lost your phone? <a href="#lost-phone">Get a new link</a> above to sign it out. These
-        addresses only show your parties, so they can stay, or you can reset them too.</p>
-    <form method="post" action="/me/rotate-feed">
-        <h3>Shared your calendar with someone and want it back?</h3>
-        <p class="{{ cls.muted }}">Get new addresses. These ones stop working everywhere they're subscribed,
-            yours included, so you'll need to subscribe again. They only show your parties; they can't sign anyone
-            in or RSVP. Your link doesn't change.</p>
-        <button type="submit" class="{{ cls.button_secondary or cls.button }}">Get new calendar and feed addresses</button>
+        addresses only show your parties, so they can stay, or you can reset either one.</p>
+    <h3>Shared one of these and want it back?</h3>
+    <p class="{{ cls.muted }}">Reset it. The old address stops working everywhere it's subscribed, yours
+        included, so you'll subscribe again with the new one. The other address and your link don't change.
+        They only show your parties; they can't sign anyone in or RSVP.</p>
+    <form method="post" action="/me/rotate-calendar" class="inline-form">
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">New calendar address</button>
+    </form>
+    <form method="post" action="/me/rotate-feed" class="inline-form">
+        <button type="submit" class="{{ cls.button_secondary or cls.button }}">New feed address</button>
     </form>
 </section>
 

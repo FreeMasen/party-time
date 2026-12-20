@@ -181,7 +181,7 @@ mod tests {
     use super::*;
 
     fn guest(id: i64, name: &str, email: Option<&str>) -> Guest {
-        Guest { id, name: name.into(), email: email.map(Into::into), token: "t".into(), feed_token: "f".into(), can_create_events: false, added_by: None, claimed: false }
+        Guest { id, name: name.into(), email: email.map(Into::into), token: "t".into(), feed_token: "f".into(), calendar_token: "c".into(), can_create_events: false, added_by: None, claimed: false }
     }
 
     #[test]

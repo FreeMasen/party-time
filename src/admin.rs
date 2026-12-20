@@ -746,7 +746,7 @@ fn guest_link(state: &AppState, g: data::Guest) -> GuestLink {
     GuestLink {
         link: state.invite_link(&g.token),
         feed: state.feed_link(&g.feed_token),
-        calendar: state.calendar_link(&g.feed_token),
+        calendar: state.calendar_link(&g.calendar_token),
         can_create_events: g.can_create_events,
         added_by: g.added_by,
         link_unclaimed: g.needs_claim(),

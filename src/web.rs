@@ -40,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
         .route("/me/rotate-feed", post(me_rotate_feed))
+        .route("/me/rotate-calendar", post(me_rotate_calendar))
         .route("/me/notifications", post(me_notifications))
         .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
@@ -648,6 +649,8 @@ struct MeQuery {
     rotated: Option<String>,
     #[serde(rename = "feed-rotated")]
     feed_rotated: Option<String>,
+    #[serde(rename = "calendar-rotated")]
+    calendar_rotated: Option<String>,
     renamed: Option<String>,
     email: Option<String>,
     #[serde(rename = "email-sent")]
@@ -667,6 +670,8 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
         Some("rotated")
     } else if q.feed_rotated.is_some() {
         Some("feed-rotated")
+    } else if q.calendar_rotated.is_some() {
+        Some("calendar-rotated")
     } else if q.renamed.is_some() {
         Some("renamed")
     } else if q.email.is_some() {
@@ -722,7 +727,7 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             guest => Serde(guest),
             link => state.invite_link(&guest.token),
             feed_url => state.feed_link(&guest.feed_token),
-            calendar_url => state.calendar_link(&guest.feed_token),
+            calendar_url => state.calendar_link(&guest.calendar_token),
             notice => notice,
             error => error,
             rotate_minutes => data::SELF_ROTATE_EVERY.as_mins(),
@@ -758,6 +763,11 @@ async fn me_rotate_feed(State(state): State<AppState>, jar: CookieJar) -> Result
     rotate(state, jar, data::Rotate::Feed).await
 }
 
+/// A new calendar address; the feed's and the sign-in link stay.
+async fn me_rotate_calendar(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+    rotate(state, jar, data::Rotate::Calendar).await
+}
+
 async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
@@ -771,8 +781,12 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
                 signed_in(&state, jar, new.id, "/me?rotated=1").await
             }
             data::Rotate::Feed => {
-                tracing::info!("guest {guest_id} made themselves new feed and calendar addresses");
+                tracing::info!("guest {guest_id} made themselves a new feed address");
                 Ok(Redirect::to("/me?feed-rotated=1#subscriptions").into_response())
+            }
+            data::Rotate::Calendar => {
+                tracing::info!("guest {guest_id} made themselves a new calendar address");
+                Ok(Redirect::to("/me?calendar-rotated=1#subscriptions").into_response())
             }
         },
         Some(data::SelfRotate::TooSoon(wait)) => {
@@ -780,7 +794,8 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
             let when = if mins <= 1 { "a minute".to_string() } else { format!("{mins} minutes") };
             let what = match what {
                 data::Rotate::Link => "a new link",
-                data::Rotate::Feed => "new feed and calendar addresses",
+                data::Rotate::Feed => "a new feed address",
+                data::Rotate::Calendar => "a new calendar address",
             };
             render_me(&state, &guest, None, Some(format!("You made {what} just now. You can do it again in {when}."))).await
         }
@@ -1398,7 +1413,7 @@ async fn events(State(state): State<AppState>, jar: CookieJar, Query(q): Query<S
             recently_ended => Serde(ended),
             has_older => has_past,
             feed_url => state.feed_link(&guest.feed_token),
-            calendar_url => state.calendar_link(&guest.feed_token),
+            calendar_url => state.calendar_link(&guest.calendar_token),
         },
     )
 }
@@ -1595,7 +1610,7 @@ async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Re
     let token = token.to_string();
     let found = state
         .db(move |c| {
-            let Some(guest) = data::guest_by_feed_token(c, &token)? else {
+            let Some(guest) = data::guest_by_calendar_token(c, &token)? else {
                 return Ok(None);
             };
             let invites = data::calendar_invitations(c, guest.id)?;

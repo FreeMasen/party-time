@@ -116,6 +116,9 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS token_rotated_at TIMESTAMP;
 -- The same for their feed/calendar address, which changes separately: a new
 -- link shouldn't break their subscriptions.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS feed_rotated_at TIMESTAMP;
+-- The calendar's own read-only address (it shared the feed's until rc4).
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS calendar_token VARCHAR;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS calendar_rotated_at TIMESTAMP;
 
 -- Emailed sign-in links (only with outgoing email on): single use, valid for
 -- `SIGN_IN_VALID`. A guest can have a few outstanding (each email they asked
@@ -293,8 +296,14 @@ fn backfill_feed_columns(c: &mut Connection) -> anyhow::Result<()> {
         "UPDATE guests SET token_issued_at = CAST(? AS TIMESTAMP) WHERE token_issued_at IS NULL",
         [utc_civil(crate::clock::now()).to_string()],
     )?;
+    // Calendars had the feed's address until rc4: existing subscriptions
+    // keep working until the guest resets one of them.
+    t.execute("UPDATE guests SET calendar_token = feed_token WHERE calendar_token IS NULL", [])?;
     t.commit()?;
-    c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS guests_feed_token_idx ON guests (feed_token)")?;
+    c.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS guests_feed_token_idx ON guests (feed_token); \
+         CREATE UNIQUE INDEX IF NOT EXISTS guests_calendar_token_idx ON guests (calendar_token)",
+    )?;
     Ok(())
 }
 
@@ -621,6 +630,10 @@ pub struct Guest {
     /// Read-only secret for the guest's Atom feed URL.
     #[serde(skip_serializing, default)]
     pub feed_token: String,
+    /// Read-only secret for their calendar subscription URL, separate from
+    /// the feed's so either can be reset alone.
+    #[serde(skip_serializing, default)]
+    pub calendar_token: String,
     /// The admin lets them create parties on the site.
     #[serde(default)]
     pub can_create_events: bool,
@@ -640,12 +653,13 @@ impl Guest {
 }
 
 const GUEST_COLS: &str =
-    "id, name, email, token, feed_token, coalesce(can_create_events, false), added_by, claimed_at IS NOT NULL";
+    "id, name, email, token, feed_token, coalesce(can_create_events, false), added_by, claimed_at IS NOT NULL, \
+     coalesce(calendar_token, feed_token)";
 /// `GUEST_COLS` for a query that aliases `guests` as `g`.
 const GUEST_COLS_G: &str = "g.id, g.name, g.email, g.token, g.feed_token, coalesce(g.can_create_events, false), \
-     g.added_by, g.claimed_at IS NOT NULL";
+     g.added_by, g.claimed_at IS NOT NULL, coalesce(g.calendar_token, g.feed_token)";
 /// How many columns `guest_from_row` reads; later columns start here.
-const GUEST_COL_COUNT: usize = 8;
+const GUEST_COL_COUNT: usize = 9;
 
 fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
     Ok(Guest {
@@ -657,6 +671,7 @@ fn guest_from_row(r: &Row<'_>) -> duckdb::Result<Guest> {
         can_create_events: r.get(5)?,
         added_by: r.get(6)?,
         claimed: r.get(7)?,
+        calendar_token: r.get(8)?,
     })
 }
 
@@ -847,10 +862,10 @@ fn create_guest_in(c: &Connection, name: &str, email: Option<&str>) -> anyhow::R
     }
     let guest = c.query_row(
         &format!(
-            "INSERT INTO guests (name, email, token, feed_token, token_issued_at) \
-             VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING {GUEST_COLS}"
+            "INSERT INTO guests (name, email, token, feed_token, calendar_token, token_issued_at) \
+             VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING {GUEST_COLS}"
         ),
-        params![name, email, new_token(), new_token(), utc_civil(crate::clock::now()).to_string()],
+        params![name, email, new_token(), new_token(), new_token(), utc_civil(crate::clock::now()).to_string()],
         guest_from_row,
     )?;
     Ok(CreateGuest::Created(guest))
@@ -1876,7 +1891,7 @@ pub fn host_requests(c: &Connection) -> anyhow::Result<Vec<(Guest, DateTime)>> {
          WHERE host_requested_at IS NOT NULL ORDER BY host_requested_at, id"
     ))?;
     let rows = stmt.query_map([], |r| {
-        let when: String = r.get(8)?;
+        let when: String = r.get(GUEST_COL_COUNT)?;
         Ok((guest_from_row(r)?, when))
     })?;
     let mut out = Vec::new();
@@ -1931,8 +1946,10 @@ pub enum SelfRotate {
 pub enum Rotate {
     /// The sign-in link: signs out every other browser.
     Link,
-    /// The feed and calendar address (one token for both).
+    /// The feed's address.
     Feed,
+    /// The calendar's address.
+    Calendar,
 }
 
 impl Rotate {
@@ -1940,6 +1957,7 @@ impl Rotate {
         match self {
             Rotate::Link => ("token", "token_rotated_at"),
             Rotate::Feed => ("feed_token", "feed_rotated_at"),
+            Rotate::Calendar => ("calendar_token", "calendar_rotated_at"),
         }
     }
 }
@@ -2821,15 +2839,15 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
 /// with `feed` their feed/calendar address too, and unless `keep_sessions`
 /// signing out every browser they're signed in on.
 pub fn rotate_token(c: &mut Connection, guest_id: i64, feed: bool, keep_sessions: bool) -> anyhow::Result<Option<Guest>> {
-    let feed_token = if feed { Some(new_token()) } else { None };
+    let (feed_token, calendar_token) = if feed { (Some(new_token()), Some(new_token())) } else { (None, None) };
     let t = c.transaction()?;
     let guest = t
         .query_row(
             &format!(
                 "UPDATE guests SET token = ?, feed_token = coalesce(?, feed_token), \
-                 token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ? RETURNING {GUEST_COLS}"
+                 calendar_token = coalesce(?, calendar_token), token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ? RETURNING {GUEST_COLS}"
             ),
-            params![new_token(), feed_token, utc_civil(crate::clock::now()).to_string(), guest_id],
+            params![new_token(), feed_token, calendar_token, utc_civil(crate::clock::now()).to_string(), guest_id],
             guest_from_row,
         )
         .optional()?;
@@ -3301,6 +3319,12 @@ pub fn feed_changes(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Re
 
 // ---- Atom feed ------------------------------------------------------------
 
+pub fn guest_by_calendar_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
+    Ok(c
+        .query_row(&format!("SELECT {GUEST_COLS} FROM guests WHERE calendar_token = ?"), [token], guest_from_row)
+        .optional()?)
+}
+
 pub fn guest_by_feed_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
     Ok(c
         .query_row(
@@ -3700,6 +3724,25 @@ mod rotate_tests {
         assert_eq!(link2, link, "a new feed keeps the link");
         assert_ne!(feed2, "feed");
         assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::TooSoon(_))));
+    }
+
+    #[test]
+    fn calendar_and_feed_reset_apart() {
+        let mut c = db();
+        // Before rc4 the calendar used the feed's address; upgrading keeps it.
+        init(&mut c).unwrap();
+        assert_eq!(guest_by_calendar_token(&mut c, "feed").unwrap().unwrap().id, 1);
+        assert!(matches!(self_rotate(&mut c, 1, Rotate::Calendar).unwrap(), Some(SelfRotate::Done(_))));
+        let g = guest_by_feed_token(&mut c, "feed").unwrap().expect("a new calendar keeps the feed");
+        assert_ne!(g.calendar_token, "feed");
+        assert!(guest_by_calendar_token(&mut c, "feed").unwrap().is_none(), "the old calendar address is gone");
+        assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::Done(_))), "own rate limit");
+        assert_eq!(guest_by_calendar_token(&mut c, &g.calendar_token).unwrap().unwrap().id, 1, "a new feed keeps the calendar");
+        // New guests get two different addresses.
+        let mut fresh = Connection::open_in_memory().unwrap();
+        init(&mut fresh).unwrap();
+        let CreateGuest::Created(new) = create_guest(&mut fresh, "Theo", None).unwrap() else { panic!() };
+        assert_ne!(new.feed_token, new.calendar_token);
     }
 
     #[test]

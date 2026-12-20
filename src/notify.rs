@@ -77,8 +77,9 @@ fn link(state: &AppState, guest: &data::Guest, event_id: i64) -> String {
 }
 
 /// Emails the guests just invited to an event. `by` is the host who did it,
-/// or None for the admin (then the event's hosts are named).
-pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<String>) {
+/// or None for the admin (then the event's hosts are named); `note` is the
+/// host's optional message, quoted whole.
+pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<String>, note: Option<String>) {
     if state.mailer.is_none() || guest_ids.is_empty() {
         return;
     }
@@ -94,6 +95,7 @@ pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<
             return;
         };
         let who = by.unwrap_or_else(|| web::describe_hosts(&event.hosts, "", false));
+        let note = note.map(|n| format!("A note from {who}:\n\n{n}\n\n")).unwrap_or_default();
         let mails = recipients
             .into_iter()
             .filter(|r| !r.is_host)
@@ -101,7 +103,7 @@ pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<
                 to: r.guest.email.clone().unwrap_or_default(),
                 subject: format!("You're invited: {}", event.title),
                 body: format!(
-                    "Hi {name},\n\n{who} invited you to {title}.\n\n{details}\n{link}\n{footer}",
+                    "Hi {name},\n\n{who} invited you to {title}.\n\n{note}{details}\n{link}\n{footer}",
                     name = r.guest.name,
                     title = event.title,
                     details = details(&event),

@@ -111,6 +111,13 @@
             <textarea name="people" class="{{ cls.textarea }}" rows="4" required
                 placeholder="Sam Rivera <sam@example.com>"></textarea>
         </label>
+        <label>
+            <span>A note for them <small class="{{ cls.muted }}">(optional)</small></span>
+            <textarea name="message" class="{{ cls.textarea }}" rows="3"
+                placeholder="Can't wait! Put what you're bringing on the list."></textarea>
+            <small class="{{ cls.muted }}">Goes word for word in their invitation email{% if not emailing %}, when
+                the site sends email{% endif %}. It isn't shown on the party's page.</small>
+        </label>
         <button type="submit" class="{{ cls.button }}">Invite</button>
     </form>
     {% if hosted %}
@@ -127,6 +134,13 @@
         <label>
             <input type="checkbox" class="{{ cls.checkbox }}" name="only_yes" />
             <span>Only the people who said yes</span>
+        </label>
+        <label>
+            <span>A note for them <small class="{{ cls.muted }}">(optional)</small></span>
+            <textarea name="message" class="{{ cls.textarea }}" rows="3"
+                placeholder="Can't wait! Put what you're bringing on the list."></textarea>
+            <small class="{{ cls.muted }}">Goes word for word in their invitation email{% if not emailing %}, when
+                the site sends email{% endif %}. It isn't shown on the party's page.</small>
         </label>
         <button type="submit" class="{{ cls.button }}">Invite them</button>
     </form>

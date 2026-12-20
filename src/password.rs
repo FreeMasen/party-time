@@ -7,7 +7,7 @@ use argon2::Argon2;
 /// Shortest and longest passwords taken, in characters. The cap keeps a
 /// huge paste from tying up a thread hashing it.
 pub const MIN_CHARS: usize = 8;
-pub const MAX_CHARS: usize = 1024;
+pub const MAX_CHARS: usize = 4096;
 
 /// Wrong passwords in a row before an account stops taking its password
 /// for `LOCK_FOR` (email and link sign-in still work).
@@ -64,5 +64,17 @@ mod tests {
         assert_eq!(problem("short", "short").as_deref(), Some("Use at least 8 characters."));
         assert!(problem("long enough", "long enougj").is_some());
         assert!(problem("long enough", "long enough").is_none());
+    }
+
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn long_passwords_hash_fast_enough() {
+        for n in [8, 1024, 4096] {
+            let p = "x".repeat(n);
+            let start = std::time::Instant::now();
+            let h = hash(&p).unwrap();
+            assert!(verify(&p, Some(&h)));
+            eprintln!("{n} chars: hash + verify {:?}", start.elapsed());
+        }
     }
 }

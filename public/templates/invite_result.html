@@ -22,6 +22,10 @@
         <span>One person per line: <code>Name &lt;email&gt;</code> or <code>Name, email</code></span>
         <textarea name="people" class="{{ cls.textarea }}" rows="8" required>{{ people }}</textarea>
     </label>
+    <label>
+        <span>A note for them <small class="{{ cls.muted }}">(optional, in their invitation email)</small></span>
+        <textarea name="message" class="{{ cls.textarea }}" rows="3">{{ message }}</textarea>
+    </label>
     <button type="submit" class="{{ cls.button }}">Invite</button>
 </form>
 {% else %}

@@ -1916,6 +1916,7 @@ async fn event_subpage(
             page => page,
             heading => heading,
             notice => notice,
+            emailing => state.mailer.is_some(),
             guest => Serde(&guest),
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
             bring => Serde(bring.into_iter().map(|b| BringView::new(b, guest_id, is_host)).collect::<Vec<_>>()),
@@ -2396,7 +2397,7 @@ async fn invite_requested(
         Ok(rows) if rows.len() == 1 => rows,
         _ => {
             let msg = "To invite someone, the site needs their email address. Add it below and press Invite.";
-            return invite_result(&state, event_id, &title, &line, Some(msg.into()), Vec::new());
+            return invite_result(&state, event_id, &title, &line, "", Some(msg.into()), Vec::new());
         }
     };
     let now = state.now().datetime();
@@ -2415,18 +2416,18 @@ async fn invite_requested(
         data::HostInviteOutcome::Done(done) => {
             tracing::info!("guest {guest_id} invited someone a guest asked for, to event {event_id}");
             let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
-            crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
+            crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), None);
             if let Some(request) = request {
                 crate::notify::request_invited(&state, request, guest.name.clone());
             }
-            invite_result(&state, event_id, &title, "", None, done)
+            invite_result(&state, event_id, &title, "", "", None, done)
         }
         data::HostInviteOutcome::NotHost => Ok(ErrorPage::not_found().into_response()),
         data::HostInviteOutcome::Closed => {
             let msg = "This party is over or cancelled, so there's nothing to invite people to.";
-            invite_result(&state, event_id, &title, &line, Some(msg.into()), Vec::new())
+            invite_result(&state, event_id, &title, &line, "", Some(msg.into()), Vec::new())
         }
-        data::HostInviteOutcome::Rejected(msg) => invite_result(&state, event_id, &title, &line, Some(msg), Vec::new()),
+        data::HostInviteOutcome::Rejected(msg) => invite_result(&state, event_id, &title, &line, "", Some(msg), Vec::new()),
     }
 }
 
@@ -2590,6 +2591,9 @@ const MAX_NAME_CHARS: usize = 4096;
 struct InviteForm {
     #[serde(default)]
     people: String,
+    /// Optional: a note from the host, in the invitation emails.
+    #[serde(default)]
+    message: String,
 }
 
 /// One line of the result page.
@@ -2623,7 +2627,7 @@ async fn host_invite(
     let title = invite.event.title.clone();
     let rows = match parse_invite_lines(&form.people) {
         Ok(rows) => rows,
-        Err(message) => return invite_result(&state, event_id, &title, &form.people, Some(message), Vec::new()),
+        Err(message) => return invite_result(&state, event_id, &title, &form.people, &form.message, Some(message), Vec::new()),
     };
     let now = state.now().datetime();
     let outcome = state.db(move |c| data::host_invite(c, event_id, guest_id, &rows, now)).await?;
@@ -2632,16 +2636,21 @@ async fn host_invite(
         data::HostInviteOutcome::NotHost => return Ok(ErrorPage::not_found().into_response()),
         data::HostInviteOutcome::Closed => {
             let msg = "This party is over or cancelled, so there's nothing to invite people to.";
-            return invite_result(&state, event_id, &title, &form.people, Some(msg.into()), Vec::new());
+            return invite_result(&state, event_id, &title, &form.people, &form.message, Some(msg.into()), Vec::new());
         }
         data::HostInviteOutcome::Rejected(msg) => {
-            return invite_result(&state, event_id, &title, &form.people, Some(msg), Vec::new());
+            return invite_result(&state, event_id, &title, &form.people, &form.message, Some(msg), Vec::new());
         }
     };
     tracing::info!("guest {guest_id} invited {} people to event {event_id}", done.len());
     let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
-    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
-    invite_result(&state, event_id, &title, "", None, done)
+    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), note(&form.message));
+    invite_result(&state, event_id, &title, "", "", None, done)
+}
+
+/// A host's optional note for invitation emails: None when blank.
+fn note(message: &str) -> Option<String> {
+    Some(message.trim().to_string()).filter(|m| !m.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -2651,6 +2660,9 @@ struct InviteFromForm {
     /// Checkbox: only the people who said yes.
     #[serde(default)]
     only_yes: Option<String>,
+    /// Optional: a note from the host, in the invitation emails.
+    #[serde(default)]
+    message: String,
 }
 
 /// "Invite the guests from another party you hosted."
@@ -2675,18 +2687,18 @@ async fn host_invite_from(
         data::HostInviteOutcome::Done(done) => done,
         data::HostInviteOutcome::NotHost => {
             let msg = "Pick one of the parties you hosted.";
-            return invite_result(&state, event_id, &title, "", Some(msg.into()), Vec::new());
+            return invite_result(&state, event_id, &title, "", "", Some(msg.into()), Vec::new());
         }
         data::HostInviteOutcome::Closed => {
             let msg = "This party is over or cancelled, so there's nothing to invite people to.";
-            return invite_result(&state, event_id, &title, "", Some(msg.into()), Vec::new());
+            return invite_result(&state, event_id, &title, "", "", Some(msg.into()), Vec::new());
         }
-        data::HostInviteOutcome::Rejected(msg) => return invite_result(&state, event_id, &title, "", Some(msg), Vec::new()),
+        data::HostInviteOutcome::Rejected(msg) => return invite_result(&state, event_id, &title, "", "", Some(msg), Vec::new()),
     };
     tracing::info!("guest {guest_id} invited {} people to event {event_id} from event {from}", done.len());
     let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
-    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()));
-    invite_result(&state, event_id, &title, "", None, done)
+    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), note(&form.message));
+    invite_result(&state, event_id, &title, "", "", None, done)
 }
 
 fn invite_result(
@@ -2694,6 +2706,7 @@ fn invite_result(
     event_id: i64,
     title: &str,
     people: &str,
+    message: &str,
     error: Option<String>,
     done: Vec<data::HostInvited>,
 ) -> Result<Response, WebError> {
@@ -2713,6 +2726,7 @@ fn invite_result(
             event_id => event_id,
             title => title,
             people => people,
+            message => message,
             error => error,
             created => Serde(created),
             invited => Serde(invited),

@@ -500,7 +500,7 @@ async fn invite(
         }
     };
     if !already_invited {
-        crate::notify::invited(&state, event_id, vec![guest.id], None);
+        crate::notify::invited(&state, event_id, vec![guest.id], None, None);
     }
     Ok(Json(InviteResult { guest: guest_link(&state, guest), already_invited }))
 }
@@ -580,7 +580,7 @@ async fn import_guests(
         data::ImportOutcome::Done(rows) => Ok(Json({
             if let Some(event_id) = event_id {
                 let invited = rows.iter().filter(|r| matches!(r.invited, data::Invited::Invited)).map(|r| r.guest.id);
-                crate::notify::invited(&state, event_id, invited.collect(), None);
+                crate::notify::invited(&state, event_id, invited.collect(), None, None);
             }
             rows.into_iter()
                 .map(|r| ImportedRow {

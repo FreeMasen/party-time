@@ -58,6 +58,14 @@
             only; they can still ask you to invite someone.</small>
     </label>
     <label>
+        <span>Secret code <small class="{{ cls.muted }}">(optional: a door, gate or buzzer code)</small></span>
+        <input type="text" name="secret_code" value="{{ form.secret_code }}" autocomplete="off" placeholder="Buzz 4B, door code 1234" />
+        <small class="{{ cls.muted }}">Only invited guests see it, on the party's page, until the party ends: the
+            end time above, or 12 hours after it starts if you leave that empty. It's never in emails, calendars
+            or feeds, so a forwarded invitation doesn't give it away. Put it here, not in the details, which do go
+            out.</small>
+    </label>
+    <label>
         <span>Details <small class="{{ cls.muted }}">(Markdown works: **bold**, lists, links)</small></span>
         <textarea name="description" class="{{ cls.textarea }}" rows="6"
             placeholder="What to bring, parking, dress code…">{{ form.description }}</textarea>

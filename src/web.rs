@@ -1735,7 +1735,13 @@ async fn past_events(
 /// The party's forms, each on its own page (`event_form.html`), so the
 /// party's page has just the comment form. Hosts' pages 404 for guests and
 /// the guest's "ask" page for hosts, like a party they aren't invited to.
-async fn event_subpage(state: AppState, jar: CookieJar, event_id: i64, page: &'static str) -> Result<Response, WebError> {
+async fn event_subpage(
+    state: AppState,
+    jar: CookieJar,
+    event_id: i64,
+    page: &'static str,
+    notice: Option<&'static str>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
@@ -1784,6 +1790,7 @@ async fn event_subpage(state: AppState, jar: CookieJar, event_id: i64, page: &'s
         minijinja::context! {
             page => page,
             heading => heading,
+            notice => notice,
             guest => Serde(&guest),
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
             bring => Serde(bring.into_iter().map(|b| BringView::new(b, guest_id, is_host)).collect::<Vec<_>>()),
@@ -1795,19 +1802,37 @@ async fn event_subpage(state: AppState, jar: CookieJar, event_id: i64, page: &'s
 }
 
 async fn rsvp_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
-    event_subpage(state, jar, event_id, "rsvp").await
+    event_subpage(state, jar, event_id, "rsvp", None).await
 }
-async fn bring_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
-    event_subpage(state, jar, event_id, "bring").await
+#[derive(Deserialize, Default)]
+struct BringQuery {
+    /// What they just did: "added", "claim", "unclaim" or "remove".
+    done: Option<String>,
+}
+
+async fn bring_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+    Query(q): Query<BringQuery>,
+) -> Result<Response, WebError> {
+    let notice = match q.done.as_deref() {
+        Some("added") => Some("✓ Added to the list."),
+        Some("claim") => Some("✓ Saved: you're bringing it."),
+        Some("unclaim") => Some("✓ Saved: it's back on the list as still needed."),
+        Some("remove") => Some("✓ Removed from the list."),
+        _ => None,
+    };
+    event_subpage(state, jar, event_id, "bring", notice).await
 }
 async fn invite_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
-    event_subpage(state, jar, event_id, "invite").await
+    event_subpage(state, jar, event_id, "invite", None).await
 }
 async fn ask_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
-    event_subpage(state, jar, event_id, "ask").await
+    event_subpage(state, jar, event_id, "ask", None).await
 }
 async fn restore_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
-    event_subpage(state, jar, event_id, "restore").await
+    event_subpage(state, jar, event_id, "restore", None).await
 }
 
 async fn event_page(
@@ -1834,16 +1859,17 @@ async fn event_page(
             let going = data::Going::from_rsvps(&rsvps, guest_id);
             let guest_list = if invite.is_host { rsvps } else { Vec::new() };
             let changes = data::banner_changes(c, &[event_id])?;
+            let secret = data::event_secret(c, event_id)?;
             // Hosts answer requests; guests see the ones they made.
             let requests = if invite.is_host {
                 data::pending_invite_requests(c, event_id)?
             } else {
                 data::my_invite_requests(c, event_id, guest_id)?
             };
-            Ok(Some((invite, comments, (guest_list, going), changes, requests, since, bring)))
+            Ok(Some((invite, comments, (guest_list, going, secret), changes, requests, since, bring)))
         })
         .await?;
-    let Some((invite, comments, (guest_list, going), changes, requests, since, (bring, hosted))) = found else {
+    let Some((invite, comments, (guest_list, going, secret), changes, requests, since, (bring, hosted))) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let hosted: Vec<_> = hosted
@@ -1852,6 +1878,16 @@ async fn event_page(
         .collect();
     let now = state.now();
     let limit = invite.event.plus_one_limit;
+    // The secret code: hosts always see it; guests until the party ends.
+    let secret = (!secret.is_empty() && !invite.event.cancelled).then(|| {
+        let until = invite.event.secret_until();
+        minijinja::context! {
+            shown => invite.is_host || now.datetime() < until,
+            code => if invite.is_host || now.datetime() < until { secret.clone() } else { String::new() },
+            until => describe_when(until, None),
+            no_end => invite.event.ends_at.is_none(),
+        }
+    });
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
     let whats_new = since.map(|since| WhatsNew::new(since, guest_id, &comments, &changes, &guest_list, &bring, &state.tz));
@@ -1912,6 +1948,7 @@ async fn event_page(
             hosted => hosted,
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
             going => Serde(going),
+            secret => secret,
             requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
             max_name => MAX_NAME_CHARS,
         },
@@ -2081,7 +2118,7 @@ async fn bring_add(
         );
         return Ok(ErrorPage::bad_request(message, back).into_response());
     }
-    Ok(Redirect::to(&back).into_response())
+    Ok(Redirect::to(&format!("{back}?done=added")).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2118,7 +2155,7 @@ async fn bring_change(
         )
         .into_response());
     }
-    Ok(Redirect::to(&back).into_response())
+    Ok(Redirect::to(&format!("{back}?done={}", form.action)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2421,7 +2458,7 @@ fn rsvp_saved(event_id: i64, on_event_page: bool) -> Response {
 // ---- hosts inviting people by email ---------------------------------------
 
 const MAX_INVITES_AT_ONCE: usize = 50;
-const MAX_NAME_CHARS: usize = 100;
+const MAX_NAME_CHARS: usize = 4096;
 
 #[derive(Deserialize)]
 struct InviteForm {
@@ -2618,7 +2655,7 @@ fn looks_like_email(s: &str) -> bool {
 
 // ---- guests planning their own parties ---------------------------------------
 
-const MAX_TITLE_CHARS: usize = 120;
+const MAX_TITLE_CHARS: usize = 4096;
 
 /// What the "Plan a party" form sends (and gets back to fix a mistake).
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -2647,6 +2684,9 @@ struct NewEventForm {
     /// Editing only: a message for guests, shown with what changed.
     #[serde(default)]
     note: String,
+    /// A door or gate code, shown to guests on the party's page only.
+    #[serde(default)]
+    secret_code: String,
 }
 
 async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
@@ -2721,6 +2761,8 @@ fn form_for(event: &data::Event) -> NewEventForm {
         rsvp_by: event.rsvp_by.map(at).unwrap_or_default(),
         far_ok: String::new(),
         note: String::new(),
+        // Not on `Event`; the edit form's handler fills it in.
+        secret_code: String::new(),
     }
 }
 
@@ -2743,7 +2785,8 @@ async fn edit_event_form(
     if event.over_at() <= state.now().datetime() {
         return Ok(party_over(event_id));
     }
-    render_event_form(&state, &guest, &form_for(&event), None, Some(&event))
+    let secret = state.db(move |c| data::event_secret(c, event_id)).await?;
+    render_event_form(&state, &guest, &NewEventForm { secret_code: secret, ..form_for(&event) }, None, Some(&event))
 }
 
 async fn edit_event(
@@ -2767,6 +2810,7 @@ async fn edit_event(
         Err(message) => return render_event_form(&state, &guest, &form, Some(message), Some(&event)),
     };
     let note: String = form.note.trim().to_string();
+    let secret = form.secret_code.clone();
     let edit = data::EventEdit {
         title: Some(parsed.title),
         starts_at: Some(parsed.starts_at),
@@ -2779,7 +2823,17 @@ async fn edit_event(
         clear_rsvp_by: parsed.rsvp_by.is_none(),
         note,
     };
-    match state.db(move |c| data::edit_event(c, event_id, &edit)).await? {
+    let edited = state
+        .db(move |c| {
+            let outcome = data::edit_event(c, event_id, &edit)?;
+            if matches!(outcome, data::EditOutcome::Edited(..)) {
+                // Not a change guests are told about: it's only on the page.
+                data::set_event_secret(c, event_id, &secret)?;
+            }
+            Ok(outcome)
+        })
+        .await?;
+    match edited {
         data::EditOutcome::Edited(event, change) => {
             if let Some(change) = change {
                 tracing::info!("guest {} edited event {event_id}", guest.id);
@@ -2864,9 +2918,10 @@ async fn create_event(
         Err(message) => return render_new_event(&state, &guest, &form, Some(message)),
     };
     let guest_id = guest.id;
+    let secret = form.secret_code.clone();
     let outcome = state
         .db(move |c| {
-            data::create_event(
+            let created = data::create_event(
                 c,
                 data::NewEventRow {
                     title: &parsed.title,
@@ -2879,7 +2934,11 @@ async fn create_event(
                     host_ids: &[guest_id],
                     created_by: Some(guest_id),
                 },
-            )
+            )?;
+            if let data::CreateEvent::Created(e) = &created {
+                data::set_event_secret(c, e.id, &secret)?;
+            }
+            Ok(created)
         })
         .await?;
     match outcome {

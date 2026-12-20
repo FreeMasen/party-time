@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import rsvp_status, banner, when_where %}
+{% from "macros.html" import rsvp_status, rsvp_saved, banner, when_where %}
 
 {% block title %}{{ invite.title }} · {{ super() }}{% endblock %}
 
@@ -13,6 +13,8 @@
 {% endblock %}
 
 {% block content %}
+{#- Right after an RSVP, at the top where it can't be missed. -#}
+{% if invite.just_saved and invite.response %}{{ rsvp_saved(invite) }}{% endif %}
 {% if whats_new %}
 <section class="whats-new" role="status">
     <p><strong>Since you last looked</strong> <span class="{{ cls.muted }}">({{ whats_new.since }})</span>:
@@ -37,7 +39,22 @@
     {% endif %}
     {% endif %}
     {{ when_where(invite) }}
-    {{ rsvp_status(invite, going=going) }}
+    {% if secret %}
+    <section class="secret-code" id="secret-code">
+        {% if secret.shown %}
+        <p><strong>🔑 Secret code:</strong> <code>{{ secret.code }}</code></p>
+        <p class="{{ cls.muted }}">{% if invite.is_host %}Your guests see this here until {{ secret.until }}{% if secret.no_end %}
+            (12 hours after it starts; set an end time to change that){% endif %}. It isn't in emails, calendars or
+            feeds.{% else %}Only for invited guests, and only here: it isn't in emails, calendars or feeds. It's shown
+            until {{ secret.until }}{% if secret.no_end %} (12 hours after the start){% endif %}, so arriving late is
+            fine; after that, ask the host.{% endif %}</p>
+        {% else %}
+        <p class="{{ cls.muted }}">🔑 The party's secret code was shown here until {{ secret.until }}. If you still need
+            it, ask the host.</p>
+        {% endif %}
+    </section>
+    {% endif %}
+    {{ rsvp_status(invite, going=going, show_saved=false) }}
     {% if not invite.cancelled and invite.rsvp_open %}
     <p class="rsvp-yours">
         {%- if invite.response %}Your answer:

@@ -1,10 +1,22 @@
 {#- Reusable pieces. Import with
-    {% from "macros.html" import invite_card, rsvp, rsvp_status, rsvp_form %}
+    {% from "macros.html" import invite_card, rsvp, rsvp_status, rsvp_form, rsvp_saved %}
     `cls` (the framework's classes by role) comes from the page context. -#}
+
+{#- "✓ Your RSVP is saved: …", right after they answer. -#}
+{% macro rsvp_saved(invite) %}
+<p class="rsvp-saved" role="status"><strong>✓ Your RSVP is saved:</strong>
+    {% if invite.response == "yes" %}you're going{% if invite.plus_ones %}, bringing
+    {% if invite.plus_one_names %}{{ invite.plus_one_names }}{% else %}{{ invite.plus_ones }} {{ "guest" if invite.plus_ones == 1 else "guests" }}{% endif %}{% endif %}.
+    {{ invite.counts.yes }} going{% if invite.counts.plus_ones %} + {{ invite.counts.plus_ones }} {{ "guest" if invite.counts.plus_ones == 1 else "guests" }}{% endif %} now.
+    {%- elif invite.response == "maybe" %}you said maybe. Update it here when you know.
+    {%- else %}you can't make it. The hosts can see that.{% endif %}
+    {%- if invite.host_note %} Your note to the host is saved.{% endif %}
+</p>
+{% endmacro %}
 
 {#- Who's coming, and the guest's own answer: closed, cancelled, the
     deadline, or what they just saved. -#}
-{% macro rsvp_status(invite, going=none) %}
+{% macro rsvp_status(invite, going=none, show_saved=true) %}
 {% if not invite.cancelled and going is not none and (going.names or going.more) %}
 {#- The party page names who's going, except anyone who kept their answer
     private; they and everyone's plus-ones are "more". -#}
@@ -44,16 +56,7 @@
 <p class="rsvp-by">{% if invite.rsvp_by_passed %}The host asked for answers by {{ invite.rsvp_by }}. You can still
     answer.{% else %}<strong>Please answer by {{ invite.rsvp_by }}.</strong>{% endif %}</p>
 {% endif %}
-{% if invite.just_saved and invite.response %}
-<p class="rsvp-saved" role="status">✓ Saved:
-    {% if invite.response == "yes" %}you're going{% if invite.plus_ones %}, bringing
-    {% if invite.plus_one_names %}{{ invite.plus_one_names }}{% else %}{{ invite.plus_ones }} {{ "guest" if invite.plus_ones == 1 else "guests" }}{% endif %}{% endif %}.
-    {{ invite.counts.yes }} going{% if invite.counts.plus_ones %} + {{ invite.counts.plus_ones }} {{ "guest" if invite.counts.plus_ones == 1 else "guests" }}{% endif %} now.
-    {%- elif invite.response == "maybe" %}you said maybe. Update it here when you know.
-    {%- else %}you can't make it. The hosts can see that.{% endif %}
-    {%- if invite.host_note %} Your note to the host is saved.{% endif %}
-</p>
-{% endif %}
+{% if invite.just_saved and invite.response and show_saved %}{{ rsvp_saved(invite) }}{% endif %}
 {% endif %}
 {% endmacro %}
 

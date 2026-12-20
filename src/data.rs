@@ -172,6 +172,8 @@ ALTER TABLE comments ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 -- Keep my answer private: other guests don't see my name among who's going.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS rsvp_private BOOLEAN DEFAULT false;
+-- A door or gate code: shown to invited guests on the party's page until it ends, nowhere else.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS secret_code VARCHAR DEFAULT '';
 -- When the guest last opened the party's page, for 'new since you looked'.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS seen_at TIMESTAMP;
 -- Who's bringing what: things the party needs, and who said they'd bring
@@ -560,6 +562,30 @@ impl Event {
     pub fn over_at(&self) -> DateTime {
         self.ends_at.unwrap_or(self.starts_at)
     }
+
+    /// Until when guests see the party's secret code: its end, or
+    /// `SECRET_WITHOUT_END` after it starts if it has no end time (late
+    /// arrivals still need the door code).
+    pub fn secret_until(&self) -> DateTime {
+        self.ends_at.unwrap_or_else(|| self.starts_at.checked_add(SECRET_WITHOUT_END).unwrap_or(self.starts_at))
+    }
+}
+
+/// How long a party with no end time shows its secret code after it starts.
+pub const SECRET_WITHOUT_END: jiff::SignedDuration = jiff::SignedDuration::from_hours(12);
+
+/// A party's secret code (empty: none). Kept out of `Event` on purpose, so
+/// emails, feeds, calendars and exports can't include it by accident.
+pub fn event_secret(c: &Connection, event_id: i64) -> anyhow::Result<String> {
+    Ok(c
+        .query_row("SELECT coalesce(secret_code, '') FROM events WHERE id = ?", [event_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub fn set_event_secret(c: &Connection, event_id: i64, code: &str) -> anyhow::Result<()> {
+    c.execute("UPDATE events SET secret_code = ? WHERE id = ?", params![code.trim(), event_id])?;
+    Ok(())
 }
 
 /// The SQL equivalent of `Event::over_at`.
@@ -4247,6 +4273,18 @@ mod notification_tests {
         else { panic!() };
         assert!(matches!(add_comment(&mut c, ev, 3, NewComment { content: "I've got two", private: false, announce: false, parent: Some(open) }, at).unwrap(), CommentAdded::Added { .. }));
         assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Hm", private: false, announce: false, parent: Some(thanks + 1000) }, at).unwrap(), CommentAdded::NoSuchComment);
+    }
+
+    #[test]
+    fn the_secret_code_lasts_until_the_party_ends() {
+        let (c, ev) = db("2099-05-15T18:00", 48);
+        assert_eq!(event_secret(&c, ev).unwrap(), "");
+        set_event_secret(&c, ev, "  Buzz 4B  ").unwrap();
+        assert_eq!(event_secret(&c, ev).unwrap(), "Buzz 4B");
+        let mut e = get_event(&c, ev).unwrap().unwrap();
+        assert_eq!(e.secret_until(), "2099-05-16T06:00".parse().unwrap(), "no end time: 12 hours after the start");
+        e.ends_at = Some("2099-05-15T23:00".parse().unwrap());
+        assert_eq!(e.secret_until(), "2099-05-15T23:00".parse().unwrap());
     }
 
     #[test]

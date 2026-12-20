@@ -323,9 +323,11 @@ html[data-fw="nes"][data-effective="dark"] body {
 }
 
 /* "✓ Saved: you're going, bringing Ana. 19 going now." after an RSVP. */
-.rsvp-saved {
-    margin: 0.5rem 0;
-    padding: 0.5rem 0.75rem;
+.rsvp-saved,
+.bring-saved {
+    margin: 0.75rem 0;
+    padding: 0.75rem 1rem;
+    font-size: 1.1em;
     border-left: 4px solid #2e8b57;
     background: color-mix(in srgb, #2e8b57 12%, transparent);
     font-weight: 600;
@@ -461,4 +463,22 @@ html[data-fw="nes"][data-effective="dark"] body {
 .inline-form {
     display: inline-block;
     margin: 0 0.5rem 0.5rem 0;
+}
+
+/* Names, titles and comments have no practical length limit: wrap long
+   words (a pasted URL, a 4,000-character name) instead of widening the page. */
+main, header, .comment-content, .event-title, td {
+    overflow-wrap: anywhere;
+}
+
+/* The door code, set apart so it's easy to find on the night. */
+.secret-code {
+    margin: 0.75rem 0;
+    padding: 0.5rem 0.75rem;
+    border: 2px dashed color-mix(in srgb, currentColor 35%, transparent);
+    border-radius: 6px;
+}
+.secret-code code {
+    font-size: 1.25em;
+    letter-spacing: 0.05em;
 }

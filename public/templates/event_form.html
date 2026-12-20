@@ -26,6 +26,7 @@
 
 {% elif page == "bring" %}
 <section id="bring" class="bring-list">
+    {% if notice %}<p class="bring-saved rsvp-saved" role="status">{{ notice }}</p>{% endif %}
     {% if bring %}
     <ul>
         {% for b in bring %}

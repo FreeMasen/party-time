@@ -153,6 +153,18 @@
     {% endif %}
 </section>
 
+{% elif page == "edit_comment" %}
+<form method="post" action="/events/{{ invite.id }}/comments/{{ comment.id }}/edit">
+    <label>
+        <span>Your {% if comment.announcement %}announcement{% elif comment.reply %}reply{% else %}comment{% endif %}</span>
+        <textarea name="content" class="{{ cls.textarea }}" rows="8" required>{{ comment.content }}</textarea>
+    </label>
+    <p class="{{ cls.muted }}">{% if comment.private %}It stays private. {% endif %}Everyone who can see it will see
+        it's been edited{% if comment.announcement %}; nobody's emailed again{% endif %}.</p>
+    <button type="submit" class="{{ cls.button }}">Save</button>
+    <a href="/events/{{ invite.id }}#comment-{{ comment.id }}">Cancel</a>
+</form>
+
 {% elif page == "restore" %}
 <section class="{{ cls.card }}">
     <p>{{ invite.title }} is called off. Put it back on? Guests' answers come back as they were.</p>

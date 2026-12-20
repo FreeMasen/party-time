@@ -24,7 +24,7 @@
     {% for a in announcements | reverse %}
     <aside class="announcement{% if a.new %} comment-new{% endif %}">
         <p class="comment-meta"><strong>📌 From {% if a.mine %}you{% else %}{{ a.author }}{% endif %}</strong>
-            <span class="{{ cls.muted }}">· {{ a.submitted }}</span>{% if a.new %} <mark>New</mark>{% endif %}</p>
+            <span class="{{ cls.muted }}">· {{ a.submitted }}</span>{% if a.edited %} <span class="{{ cls.muted }}">(edited {{ a.edited }})</span>{% endif %}{% if a.new %} <mark>New</mark>{% endif %}</p>
         <p class="comment-content">{{ a.content }}</p>
     </aside>
     {% endfor %}
@@ -166,11 +166,14 @@
             {% if comment.announcement %}<mark>📌 Announcement</mark>{% endif %}
             {% if comment.new %}<mark>New</mark>{% endif %}
             {% if comment.id == posted %}<mark class="comment-posted" role="status">✓ Posted</mark>{% endif %}
+            {% if comment.id == edited %}<mark class="comment-posted" role="status">✓ Saved</mark>{% endif %}
+            {% if comment.edited %}<span class="{{ cls.muted }}">(edited {{ comment.edited }})</span>{% endif %}
             {% if comment.private %}
             {% if not comment.reply %}<mark>Private: only {{ comment.private_with }} and the hosts can see this</mark>{% endif %}
             {% endif %}
         </p>
         <p class="comment-content">{{ comment.content }}</p>
+        {% if comment.mine %}<p class="comment-edit-link"><a href="/events/{{ invite.id }}/comments/{{ comment.id }}/edit">Edit</a></p>{% endif %}
         {#- One Reply per thread, after its last reply: replies answer the thread. -#}
         {% if loop.last or not loop.nextitem.reply %}
         <p class="comment-reply-link"><a href="/events/{{ invite.id }}?reply={{ comment.id }}#comment-form">Reply{% if comment.reply %} to this thread{% endif %}</a></p>

@@ -166,6 +166,8 @@ UPDATE guests SET email_invites = false, email_changes = false, email_reminders 
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS announcement BOOLEAN DEFAULT false;
 -- A reply: the comment that starts its thread (threads are one level deep).
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS parent_id BIGINT;
+-- When its author last edited it (NULL: never).
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;
 -- A note to the hosts with an RSVP ('no nuts, please'); only hosts see it.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 -- Keep my answer private: other guests don't see my name among who's going.
@@ -1495,12 +1497,15 @@ pub struct Comment {
     pub announcement: bool,
     /// A reply: the comment that starts its thread.
     pub parent_id: Option<i64>,
+    /// When its author last edited it.
+    pub edited_at: Option<Timestamp>,
 }
 
 fn comment_select() -> String {
     format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
-                c.content, c.private, coalesce(c.announcement, false), c.parent_id \
+                c.content, c.private, coalesce(c.announcement, false), c.parent_id, \
+                strftime(c.edited_at, {SQL_ISO}) \
          FROM comments c JOIN guests g ON g.id = c.guest_id"
     )
 }
@@ -1522,7 +1527,27 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
         private: r.get(6)?,
         announcement: r.get(7)?,
         parent_id: r.get(8)?,
+        edited_at: parse_datetime(r, 9)?
+            .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|z| z.timestamp()),
     })
+}
+
+/// Replaces a comment's words, if `guest_id` wrote it. Its privacy, thread
+/// and announcement stay as they were; it's marked edited. False if it
+/// isn't theirs (or doesn't exist).
+pub fn edit_comment(c: &Connection, comment_id: i64, guest_id: i64, content: &str, now: Timestamp) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE comments SET content = ?, edited_at = CAST(? AS TIMESTAMP) WHERE id = ? AND guest_id = ?",
+        params![content, utc_civil(now).to_string(), comment_id, guest_id],
+    )? == 1)
+}
+
+/// One of the guest's own comments, to edit.
+pub fn own_comment(c: &Connection, comment_id: i64, guest_id: i64) -> anyhow::Result<Option<Comment>> {
+    Ok(c
+        .query_row(&format!("{} WHERE c.id = ? AND c.guest_id = ?", comment_select()), [comment_id, guest_id], comment_from_row)
+        .optional()?)
 }
 
 /// Adds a comment from an invited guest. Returns false if they aren't
@@ -3427,7 +3452,8 @@ pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::R
     // Same leading columns as `comment_select`, so `comment_from_row` reads them.
     let mut stmt = c.prepare(&format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
-                c.content, c.private, coalesce(c.announcement, false), c.parent_id, e.title \
+                c.content, c.private, coalesce(c.announcement, false), c.parent_id, \
+                strftime(c.edited_at, {SQL_ISO}), e.title \
          FROM comments c \
          JOIN guests g ON g.id = c.guest_id \
          JOIN events e ON e.id = c.event_id \
@@ -3440,7 +3466,7 @@ pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::R
          ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
     ))?;
     let rows = stmt.query_map(params![guest_id, guest_id, guest_id, guest_id, limit], |r| {
-        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(9)? })
+        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(10)? })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -4221,6 +4247,21 @@ mod notification_tests {
         else { panic!() };
         assert!(matches!(add_comment(&mut c, ev, 3, NewComment { content: "I've got two", private: false, announce: false, parent: Some(open) }, at).unwrap(), CommentAdded::Added { .. }));
         assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Hm", private: false, announce: false, parent: Some(thanks + 1000) }, at).unwrap(), CommentAdded::NoSuchComment);
+    }
+
+    #[test]
+    fn only_the_author_edits_a_comment() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let CommentAdded::Added { id, .. } =
+            add_comment(&mut c, ev, 2, NewComment { content: "Bringing chips", private: true, ..Default::default() }, now()).unwrap()
+        else { panic!() };
+        assert!(!edit_comment(&c, id, 1, "Hacked", now()).unwrap(), "not even a host edits someone else's");
+        assert!(edit_comment(&c, id, 2, "Bringing chips and salsa", now()).unwrap());
+        let mine = own_comment(&c, id, 2).unwrap().unwrap();
+        assert_eq!(mine.content, "Bringing chips and salsa");
+        assert!(mine.private, "still private");
+        assert!(mine.edited_at.is_some());
+        assert!(own_comment(&c, id, 1).unwrap().is_none());
     }
 
     fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {

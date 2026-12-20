@@ -51,6 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", get(rsvp_page).post(rsvp))
         .route("/events/{id}/comments", post(add_comment))
+        .route("/events/{id}/comments/{comment}/edit", get(edit_comment_page).post(edit_comment))
         .route("/events/{id}/bring", get(bring_page).post(bring_add))
         .route("/events/{id}/bring/{item}", post(bring_change))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
@@ -1094,6 +1095,8 @@ struct SavedQuery {
     reply: Option<i64>,
     /// The comment they just posted, marked as posted.
     posted: Option<i64>,
+    /// The comment they just edited, marked as saved.
+    edited: Option<i64>,
 }
 
 /// The notice at the top of a changed event.
@@ -1250,6 +1253,8 @@ struct CommentView {
     announcement: bool,
     /// Written by someone else since the guest last opened the page.
     new: bool,
+    /// "Mar 3 at 2:05 PM" if its author edited it.
+    edited: String,
 }
 
 fn invite_views(
@@ -1292,8 +1297,13 @@ impl CommentView {
             .parent_id
             .and_then(|p| starters.get(&p).cloned())
             .unwrap_or_else(|| (c.guest_id, c.author.clone()));
+        let edited = c
+            .edited_at
+            .map(|t| t.to_zoned_datetime(tz.clone()).strftime("%b %-d at %-I:%M %p").to_string())
+            .unwrap_or_default();
         Self {
             id: c.id,
+            edited,
             reply: c.parent_id.is_some(),
             private_with: if starter == viewer_id { "you".to_string() } else { starter_name },
             new: c.guest_id != viewer_id && since.is_some_and(|s| c.created_at > s),
@@ -1498,9 +1508,10 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             } else {
                 format!("{who} commented on {}{private}", fc.event_title)
             },
-            updated: c.created_at.to_string(),
+            // An edit makes it new to feed readers again.
+            updated: c.edited_at.unwrap_or(c.created_at).to_string(),
             sort_key: c.created_at,
-            link: format!("{base}/events/{}#comments", c.event_id),
+            link: format!("{base}/events/{}#comment-{}", c.event_id, c.id),
             author: c.author,
             summary: None,
             content: Some(c.content),
@@ -1895,6 +1906,7 @@ async fn event_page(
             comments => Serde(&comments),
             replying_to => replying_to,
             posted => q.posted,
+            edited => q.edited,
             whats_new => Serde(whats_new),
             bring => Serde(bring),
             hosted => hosted,
@@ -3038,6 +3050,80 @@ struct CommentForm {
     /// A reply: the comment it answers (from `?reply=`); empty for none.
     #[serde(default)]
     parent: String,
+}
+
+/// "Edit" on one of your own comments: a page with its words to change.
+async fn edit_comment_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, comment_id)): Path<(i64, i64)>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let found = state
+        .db(move |c| {
+            let Some(invite) = data::guest_invitation(c, guest_id, event_id)? else { return Ok(None) };
+            let Some(comment) = data::own_comment(c, comment_id, guest_id)?.filter(|x| x.event_id == event_id) else {
+                return Ok(None);
+            };
+            Ok(Some((invite, data::banner_changes(c, &[event_id])?, comment)))
+        })
+        .await?;
+    let Some((invite, changes, comment)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let now = state.now();
+    render(
+        &state,
+        "event_form.html",
+        minijinja::context! {
+            page => "edit_comment",
+            heading => if comment.announcement { "Edit your announcement" } else { "Edit your comment" },
+            guest => Serde(&guest),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
+            comment => minijinja::context! {
+                id => comment.id, content => comment.content, private => comment.private,
+                reply => comment.parent_id.is_some(), announcement => comment.announcement,
+            },
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct EditCommentForm {
+    content: String,
+}
+
+async fn edit_comment(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, comment_id)): Path<(i64, i64)>,
+    Form(form): Form<EditCommentForm>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let content = form.content.trim().to_string();
+    if content.is_empty() {
+        let back = format!("/events/{event_id}/comments/{comment_id}/edit");
+        return Ok(ErrorPage::bad_request("A comment can't be empty.", back).into_response());
+    }
+    let (guest_id, now) = (guest.id, crate::clock::now());
+    let done = state
+        .db(move |c| {
+            // Only on this party, and only their own.
+            if !data::own_comment(c, comment_id, guest_id)?.is_some_and(|x| x.event_id == event_id) {
+                return Ok(false);
+            }
+            data::edit_comment(c, comment_id, guest_id, &content, now)
+        })
+        .await?;
+    if !done {
+        return Ok(ErrorPage::not_found().into_response());
+    }
+    Ok(back_to_event_page(event_id, &format!("?edited={comment_id}#comment-{comment_id}")))
 }
 
 async fn add_comment(

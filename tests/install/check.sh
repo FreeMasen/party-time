@@ -16,6 +16,9 @@
 # certbot and Caddy get real certificates from Pebble (Let's Encrypt's test
 # server, https://pebble:14000); "files" uses a self-signed certificate.
 set -euo pipefail
+# Never pipe a command into `grep -q`: grep stops reading at the first match,
+# the command can die writing to the closed pipe, and with pipefail the match
+# counts as a failure. Capture the output first: grep -q pattern <<< "$(cmd)".
 
 PROXY=$1
 TLS=$2
@@ -173,12 +176,12 @@ if [[ "$PROXY" != none ]]; then
     CONFIRM=$(tr -d '\r' < "$eml" | sed -e ':a' -e '/=$/{N;s/=\n//;ba}' | grep -o "$BASE/email/confirm/[0-9a-f]*" | head -1)
     [[ -n "$CONFIRM" ]] || fail "no confirmation link in $eml"
     echo "link: $CONFIRM"
-    party-admin guest list | grep -q "web.guest@party.test" && fail "the email changed before it was confirmed"
+    grep -q "web.guest@party.test" <<< "$(party-admin guest list)" && fail "the email changed before it was confirmed"
     "${CURL[@]}" -o /dev/null --fail "$CONFIRM" || fail "the confirmation page didn't load"
-    party-admin guest list | grep -q "web.guest@party.test" && fail "opening the link (not the button) changed the email"
+    grep -q "web.guest@party.test" <<< "$(party-admin guest list)" && fail "opening the link (not the button) changed the email"
     "${CURL[@]}" -X POST -o /tmp/confirmed.html --fail "$CONFIRM" || fail "confirming failed"
     grep -q "is now the email address" /tmp/confirmed.html || fail "the confirmation page didn't say it worked"
-    party-admin guest list | grep -q "<web.guest@party.test>" || fail "party-admin doesn't show the new email"
+    grep -q "<web.guest@party.test>" <<< "$(party-admin guest list)" || fail "party-admin doesn't show the new email"
     echo "confirmed; party-admin shows <web.guest@party.test>"
     SECRETS+=("${CONFIRM##*/}")
 fi
@@ -189,7 +192,7 @@ for TOKEN in "${SECRETS[@]}"; do
         grep -rls -- "$TOKEN" /var/log >&2
         fail "a secret token is in a log file"
     fi
-    if journalctl --no-pager 2> /dev/null | grep -q -- "$TOKEN"; then
+    if grep -q -- "$TOKEN" <<< "$(journalctl --no-pager 2> /dev/null)"; then
         journalctl --no-pager | grep -- "$TOKEN" | head -3 >&2
         fail "a secret token is in the journal"
     fi

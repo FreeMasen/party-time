@@ -246,11 +246,24 @@ html[data-fw="spcss"][data-theme="dark"] :is(blockquote, pre) { background: #000
 html[data-fw="spcss"][data-theme="dark"] blockquote { border-color: #333; }
 html[data-fw="spcss"][data-theme="dark"] :is(td, th) { border-color: #666; }
 
-/* magick.css cuts the page's side padding to 0.2rem on phones, which puts
-   text against the screen's edge. */
+/* magick.css centres the page in a 76rem column and the header's title
+   under it, but leaves <header> full width: the events list's greeting
+   ("Hi Rosa!") and "Plan a party" sat at the window's left edge. Give the
+   header the page's column and centre them under the title. */
+html[data-fw="magick"] body > header {
+  max-width: 76rem;
+  margin-inline: auto;
+  padding-inline: 1rem;
+}
+html[data-fw="magick"] body > header > p {
+  text-align: center;
+}
+/* On phones magick cuts the side padding to 0.2rem, which puts text against
+   the screen's edge. */
 @media (max-width: 600px) {
+  html[data-fw="magick"] body > header,
   html[data-fw="magick"] main {
-    padding: 0 1.6rem;
+    padding-inline: 1.6rem;
   }
 }
 

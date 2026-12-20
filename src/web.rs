@@ -1891,12 +1891,13 @@ async fn event_page(
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
     let whats_new = since.map(|since| WhatsNew::new(since, guest_id, &comments, &changes, &guest_list, &bring, &state.tz));
-    // Threads in the order they started, each followed by its replies.
+    // Newest thread first, each followed by its replies oldest first, so a
+    // conversation reads top to bottom.
     let starters: HashMap<i64, (i64, String)> =
         comments.iter().filter(|c| c.parent_id.is_none()).map(|c| (c.id, (c.guest_id, c.author.clone()))).collect();
     let mut threaded: Vec<data::Comment> = Vec::with_capacity(comments.len());
     let (roots, mut replies): (Vec<_>, Vec<_>) = comments.into_iter().partition(|c| c.parent_id.is_none());
-    for root in roots {
+    for root in roots.into_iter().rev() {
         let id = root.id;
         threaded.push(root);
         let (mine, rest): (Vec<_>, Vec<_>) = replies.into_iter().partition(|r| r.parent_id == Some(id));
@@ -1908,15 +1909,14 @@ async fn event_page(
         .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
         .collect();
     let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
-    // A long thread shows its newest comments (and any new since they last
-    // looked); the older ones fold away, a whole thread at a time.
-    let mut shown = comments.len().saturating_sub(
-        comments.iter().position(|c| c.new).map_or(COMMENTS_SHOWN, |first| (comments.len() - first).max(COMMENTS_SHOWN)),
-    );
-    while shown > 0 && comments[shown].reply {
-        shown -= 1;
+    // A long page shows its newest threads (and everything new since they
+    // last looked); older threads fold away at the bottom, whole.
+    let mut shown = comments.iter().rposition(|c| c.new).map_or(0, |last| last + 1).max(COMMENTS_SHOWN);
+    while shown < comments.len() && comments[shown].reply {
+        shown += 1;
     }
-    let folded = if comments.len() > COMMENTS_FOLD_OVER { shown } else { 0 };
+    let folded = if comments.len() > COMMENTS_FOLD_OVER { comments.len().saturating_sub(shown) } else { 0 };
+    let shown = comments.len() - folded;
     // "Reply" on a comment: the comment form answers its thread.
     let replying_to = q.reply.and_then(|id| {
         let c = comments.iter().find(|c| c.id == id)?;
@@ -1939,6 +1939,7 @@ async fn event_page(
             description_html => minijinja::Value::from_safe_string(description_html),
             announcements => Serde(&announcements),
             folded => folded,
+            shown => shown,
             comments => Serde(&comments),
             replying_to => replying_to,
             posted => q.posted,

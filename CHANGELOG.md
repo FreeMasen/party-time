@@ -82,6 +82,12 @@ bringing what, and the talk about each party, in one place.
   their party, and the details box says it goes out in emails and feeds.
 - `event add` and `event edit` take `--door-code` and `--no-code`, so the
   CLI can set them too.
+- `party-time init` on a machine with an earlier install but no database
+  asks for the default host again. It used to assume an upgrade, because
+  it couldn't see into the data directory, and finish with no database
+  and the service stopped. It now checks with sudo, and the install step
+  asks too if it finds no database. `init --defaults`, and `init
+  --answers` without a "default_host", stop and say so instead.
 
 ## 0.1.0-rc4
 

@@ -207,10 +207,13 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
 
     let plan = if let Some(path) = &opts.answers {
         let (answers, host, start, smtp_password, test_email) = answers_from_file(path, &defaults)?;
-        let host = match db_state(&answers.db()) {
+        let host = match db_state_checked(&answers.db(), staging) {
             _ if staging => None,
             DbState::Exists => None,
-            _ if host.is_none() && !installed => {
+            DbState::Missing if host.is_none() => {
+                bail!("there's no database at {} yet, so {} needs a \"default_host\"", answers.db().display(), path.display())
+            }
+            DbState::Unknown if host.is_none() && !installed => {
                 bail!("{} needs a \"default_host\" for a first install", path.display())
             }
             _ => host,
@@ -219,9 +222,16 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         print_summary(&plan);
         plan
     } else if opts.defaults {
-        let db = db_state(&defaults.db());
+        let db = db_state_checked(&defaults.db(), staging);
         if !staging && !installed && db != DbState::Exists {
             bail!("a first install needs a default host; run `party-time init` in a terminal to answer its questions");
+        }
+        if !staging && db == DbState::Missing {
+            bail!(
+                "there's no database at {} yet. Run `party-time init` in a terminal, which asks for the default \
+                 host, or create it with: party-admin init --name \"Your Name\" --email you@example.com",
+                defaults.db().display()
+            );
         }
         Plan { answers: defaults, host: None, start: true, root: opts.root, binary, source, smtp_password: None, test_email: None }
     } else {
@@ -229,12 +239,14 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         let form = Form { theme: &theme, staging };
         let password_saved = db_state(&files::Target::new(opts.root.clone()).at(&defaults.smtp_password_file())) != DbState::Missing;
         let (answers, smtp_password, test_email) = form.ask(&defaults, installed, password_saved)?;
-        let host = match db_state(&answers.db()) {
+        let host = match db_state_checked(&answers.db(), staging) {
             _ if staging => None,
             DbState::Exists => {
                 say(&format!("{} already exists; keeping it and its hosts.", answers.db().display()));
                 None
             }
+            // sudo couldn't tell either: assume an upgrade, and let the
+            // install (as root) ask if there's no database after all.
             DbState::Unknown if installed => None,
             _ => Some(form.default_host()?),
         };
@@ -841,6 +853,16 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
             }
         }
         (Some(_), true) => say(&format!("{} already exists; kept it as it is", db.display())),
+        (None, true) if !db.exists() && io::stdin().is_terminal() && io::stderr().is_terminal() => {
+            say(&format!("There's no database at {} yet", db.display()));
+            let theme = ColorfulTheme::default();
+            let h = Form { theme: &theme, staging: false }.default_host()?;
+            say("Setting up the database");
+            crate::init(&db, &a.public_url, party::data::HostSpec::New { name: h.name, email: h.email })?;
+            if let Some(o) = &owner {
+                o.chown_tree(&a.data_dir, 0o600)?;
+            }
+        }
         (None, true) if !db.exists() => {
             say("There's no database yet. Create it with: party-admin init --name \"Your Name\" --email you@example.com")
         }
@@ -1196,6 +1218,24 @@ fn find_source(binary: &Path, installed: Option<&Path>) -> anyhow::Result<PathBu
         "couldn't find public/templates near {}; run the party-time from an unpacked release (or a build in the checkout)",
         binary.display()
     )
+}
+
+/// `db_state`, but when this user can't see into the data directory (it
+/// belongs to the service user), asks `sudo test` instead of guessing.
+/// Guessing "it's an upgrade, so it's there" skipped the default host
+/// question on a machine with an earlier install but no database.
+fn db_state_checked(db: &Path, staging: bool) -> DbState {
+    match db_state(db) {
+        DbState::Unknown if !staging && !is_root() => {
+            say(&format!("Checking for {} with sudo", db.display()));
+            match Command::new("sudo").arg("--").args(["test", "-e"]).arg(db).status() {
+                Ok(s) if s.success() => DbState::Exists,
+                Ok(s) if s.code() == Some(1) => DbState::Missing,
+                _ => DbState::Unknown,
+            }
+        }
+        state => state,
+    }
 }
 
 fn is_root() -> bool {

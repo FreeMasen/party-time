@@ -709,3 +709,20 @@ main, header, .comment-content, .event-title, td {
     font-size: 1.25em;
     letter-spacing: 0.05em;
 }
+
+/* The version line at the foot of every page. Frameworks style
+   `body > footer` as a big band (Simple, MVP, Pico); keep this one quiet. */
+footer.version {
+    margin: 2rem auto 1rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    text-align: center;
+    opacity: 0.65;
+    /* Sakura, Chota and magick shrink the root size; stay readable. */
+    font-size: max(0.8rem, 12px);
+}
+footer.version small {
+    font-size: inherit;
+}

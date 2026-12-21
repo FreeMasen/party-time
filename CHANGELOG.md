@@ -73,6 +73,8 @@ bringing what, and the talk about each party, in one place.
 - Simple, MVP and magick headers take less room, so the party starts near
   the top, and their centred titles no longer wrap around the Theme button
   on phones.
+- Every page shows the party-time version at the bottom, and
+  `party-time --version` prints it.
 
 ## 0.1.0-rc4
 

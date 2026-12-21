@@ -20,7 +20,7 @@ mod install;
 
 /// Invite-only party planning.
 #[derive(Parser)]
-#[command(name = "party-time")]
+#[command(name = "party-time", version, propagate_version = true)]
 struct Cli {
     /// Address of the server's admin API.
     #[arg(long, env = "PARTY_ADMIN_URL", default_value = "http://127.0.0.1:6566", global = true)]

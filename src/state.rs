@@ -69,6 +69,9 @@ impl AppState {
         let mgr = DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default())?;
         let mgr = DuckManager::new(mgr, deadpool_r2d2::Runtime::Tokio1);
         let db = Pool::builder(mgr).build()?;
+        let mut templates = templates;
+        // Shown in every page's footer.
+        templates.add_global("version", env!("CARGO_PKG_VERSION"));
         let state = Self {
             db,
             db_path: db_path.as_ref().to_path_buf(),

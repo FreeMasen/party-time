@@ -592,11 +592,13 @@ pub const SECRET_WITHOUT_END: jiff::SignedDuration = jiff::SignedDuration::from_
 /// A party's secret code, or the host's word that none is needed. Kept out
 /// of `Event` on purpose, so emails, feeds, calendars and exports can't
 /// include it by accident.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoorCode {
     /// Empty: none set.
+    #[serde(default)]
     pub code: String,
     /// The host said guests don't need one. Never set alongside a code.
+    #[serde(default)]
     pub none_needed: bool,
 }
 

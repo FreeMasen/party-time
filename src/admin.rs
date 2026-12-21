@@ -272,6 +272,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
         .route("/events/{id}/edit", post(edit_event))
+        .route("/events/{id}/door", post(set_door_code))
         .route("/events/{id}/cancel", post(cancel_event))
         .route("/events/{id}/restore", post(restore_event))
         .route("/events/{id}/comments", get(comments))
@@ -385,6 +386,25 @@ async fn edit_event(
         data::EditOutcome::NoSuchEvent => Err(ApiError::not_found(format!("no event with id {event_id}"))),
         data::EditOutcome::Invalid(msg) => Err(ApiError::bad_request(msg)),
     }
+}
+
+/// Sets a party's door code, or says none is needed (an empty code and
+/// `none_needed: false` clears both). Returns what's saved.
+async fn set_door_code(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+    Json(door): Json<data::DoorCode>,
+) -> Result<Json<data::DoorCode>, ApiError> {
+    let saved = state
+        .db(move |c| {
+            if data::get_event(c, event_id)?.is_none() {
+                return Ok(None);
+            }
+            data::set_event_secret(c, event_id, &door.code, door.none_needed)?;
+            Ok(Some(data::event_secret(c, event_id)?))
+        })
+        .await?;
+    saved.map(Json).ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))
 }
 
 async fn cancel_event(

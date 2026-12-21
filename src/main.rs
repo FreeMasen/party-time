@@ -210,6 +210,15 @@ enum EventCommand {
         /// party; guests can still answer after it.
         #[arg(long, value_parser = parse_datetime)]
         rsvp_by: Option<DateTime>,
+        /// A door, gate or buzzer code: "Buzz 4B". Shown only to invited
+        /// guests, on the party's page, until it ends; never in emails,
+        /// calendars or feeds (so keep it out of --description).
+        #[arg(long, conflicts_with = "no_code")]
+        door_code: Option<String>,
+        /// Guests don't need a code: the party's page says so, so nobody
+        /// goes looking for one.
+        #[arg(long)]
+        no_code: bool,
     },
     /// List all events.
     List,
@@ -248,6 +257,13 @@ enum EventCommand {
         /// A message for guests, shown in the banner: "Rain! Moved a week".
         #[arg(long, default_value = "")]
         note: String,
+        /// Set the door, gate or buzzer code; "" removes it. Guests aren't
+        /// emailed about it: it's only on the party's page.
+        #[arg(long, conflicts_with = "no_code")]
+        door_code: Option<String>,
+        /// Say guests don't need a code (removes any code).
+        #[arg(long)]
+        no_code: bool,
     },
     /// Call an event off. Guests see a "Cancelled" banner and can't RSVP;
     /// RSVPs and comments are kept in case you restore it.
@@ -644,6 +660,19 @@ fn describe_plus_ones(limit: i64) -> String {
     }
 }
 
+fn set_door(client: &AdminClient, event: i64, code: Option<String>, no_code: bool) -> anyhow::Result<data::DoorCode> {
+    let body = data::DoorCode { code: code.unwrap_or_default(), none_needed: no_code };
+    client.post(&format!("/events/{event}/door"), &body)
+}
+
+fn describe_door(door: &data::DoorCode) -> String {
+    match (door.code.as_str(), door.none_needed) {
+        ("", true) => "No door code needed: the party's page tells guests so.".into(),
+        ("", false) => "No door code.".into(),
+        (code, _) => format!("Door code: {code} (only on the party's page, for invited guests)"),
+    }
+}
+
 fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()> {
     match command {
         Command::Serve { .. } | Command::Init { .. } => unreachable!("handled in main"),
@@ -657,6 +686,8 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             hosts,
             plus_ones,
             rsvp_by,
+            door_code,
+            no_code,
         }) => {
             let description = match description_file {
                 Some(path) => std::fs::read_to_string(&path)
@@ -679,6 +710,10 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
             println!("{}", describe_plus_ones(event.plus_one_limit));
             println!("Hosted by {}", event.hosts.join(", "));
+            if door_code.is_some() || no_code {
+                let door = set_door(&client, event.id, door_code, no_code)?;
+                println!("{}", describe_door(&door));
+            }
         }
         Command::Event(EventCommand::Edit {
             id,
@@ -693,7 +728,28 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             rsvp_by,
             no_rsvp_by,
             note,
+            door_code,
+            no_code,
         }) => {
+            let door_only = door_code.is_some() || no_code;
+            if door_only {
+                let door = set_door(&client, id, door_code, no_code)?;
+                println!("Event {id}: {}", describe_door(&door));
+            }
+            let door_only = door_only
+                && title.is_none()
+                && when.is_none()
+                && ends.is_none()
+                && !no_ends
+                && location.is_none()
+                && description.is_none()
+                && description_file.is_none()
+                && plus_ones.is_none()
+                && rsvp_by.is_none()
+                && !no_rsvp_by;
+            if door_only {
+                return Ok(());
+            }
             let description = match description_file {
                 Some(path) => Some(
                     std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,

@@ -80,6 +80,8 @@ bringing what, and the talk about each party, in one place.
   with a "No code needed" box: the party's page then says so, so guests
   don't go looking for one. A host who sets neither sees a reminder on
   their party, and the details box says it goes out in emails and feeds.
+- `event add` and `event edit` take `--door-code` and `--no-code`, so the
+  CLI can set them too.
 
 ## 0.1.0-rc4
 

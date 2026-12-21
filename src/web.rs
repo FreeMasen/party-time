@@ -2005,11 +2005,19 @@ async fn event_page(
     let now = state.now();
     let limit = invite.event.plus_one_limit;
     // The secret code: hosts always see it; guests until the party ends.
-    let secret = (!secret.is_empty() && !invite.event.cancelled).then(|| {
-        let until = invite.event.secret_until();
+    // With none set, the page says whether that's on purpose: the host
+    // ticked "No code needed", or (to the host only) that guests can't tell.
+    let until = invite.event.secret_until();
+    let open = !invite.event.cancelled && now.datetime() < until;
+    let door_note = match (&*secret.code, secret.none_needed) {
+        ("", true) if open => Some("none_needed"),
+        ("", false) if open && invite.is_host => Some("unset"),
+        _ => None,
+    };
+    let secret = (!secret.code.is_empty() && !invite.event.cancelled).then(|| {
         minijinja::context! {
             shown => invite.is_host || now.datetime() < until,
-            code => if invite.is_host || now.datetime() < until { secret.clone() } else { String::new() },
+            code => if invite.is_host || now.datetime() < until { secret.code.clone() } else { String::new() },
             until => describe_when(until, None),
             no_end => invite.event.ends_at.is_none(),
         }
@@ -2076,6 +2084,7 @@ async fn event_page(
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
             going => Serde(going),
             secret => secret,
+            door_note => door_note,
             requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
             max_name => MAX_NAME_CHARS,
         },
@@ -2829,6 +2838,9 @@ struct NewEventForm {
     /// A door or gate code, shown to guests on the party's page only.
     #[serde(default)]
     secret_code: String,
+    /// The "No code needed" checkbox: "on" when ticked.
+    #[serde(default)]
+    no_code: String,
 }
 
 async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
@@ -2903,8 +2915,9 @@ fn form_for(event: &data::Event) -> NewEventForm {
         rsvp_by: event.rsvp_by.map(at).unwrap_or_default(),
         far_ok: String::new(),
         note: String::new(),
-        // Not on `Event`; the edit form's handler fills it in.
+        // Not on `Event`; the edit form's handler fills them in.
         secret_code: String::new(),
+        no_code: String::new(),
     }
 }
 
@@ -2927,8 +2940,9 @@ async fn edit_event_form(
     if event.over_at() <= state.now().datetime() {
         return Ok(party_over(event_id));
     }
-    let secret = state.db(move |c| data::event_secret(c, event_id)).await?;
-    render_event_form(&state, &guest, &NewEventForm { secret_code: secret, ..form_for(&event) }, None, Some(&event))
+    let door = state.db(move |c| data::event_secret(c, event_id)).await?;
+    let no_code = if door.none_needed { "on".to_string() } else { String::new() };
+    render_event_form(&state, &guest, &NewEventForm { secret_code: door.code, no_code, ..form_for(&event) }, None, Some(&event))
 }
 
 async fn edit_event(
@@ -2952,7 +2966,7 @@ async fn edit_event(
         Err(message) => return render_event_form(&state, &guest, &form, Some(message), Some(&event)),
     };
     let note: String = form.note.trim().to_string();
-    let secret = form.secret_code.clone();
+    let (secret, no_code) = (form.secret_code.clone(), !form.no_code.is_empty());
     let edit = data::EventEdit {
         title: Some(parsed.title),
         starts_at: Some(parsed.starts_at),
@@ -2970,7 +2984,7 @@ async fn edit_event(
             let outcome = data::edit_event(c, event_id, &edit)?;
             if matches!(outcome, data::EditOutcome::Edited(..)) {
                 // Not a change guests are told about: it's only on the page.
-                data::set_event_secret(c, event_id, &secret)?;
+                data::set_event_secret(c, event_id, &secret, no_code)?;
             }
             Ok(outcome)
         })
@@ -3060,7 +3074,7 @@ async fn create_event(
         Err(message) => return render_new_event(&state, &guest, &form, Some(message)),
     };
     let guest_id = guest.id;
-    let secret = form.secret_code.clone();
+    let (secret, no_code) = (form.secret_code.clone(), !form.no_code.is_empty());
     let outcome = state
         .db(move |c| {
             let created = data::create_event(
@@ -3078,7 +3092,7 @@ async fn create_event(
                 },
             )?;
             if let data::CreateEvent::Created(e) = &created {
-                data::set_event_secret(c, e.id, &secret)?;
+                data::set_event_secret(c, e.id, &secret, no_code)?;
             }
             Ok(created)
         })

@@ -53,6 +53,11 @@
             it, ask the host.</p>
         {% endif %}
     </section>
+    {% elif door_note == "none_needed" %}
+    <p class="secret-code" id="secret-code">🔑 No door code needed: just knock or come in.</p>
+    {% elif door_note == "unset" %}
+    <p class="secret-code {{ cls.muted }}" id="secret-code">🔑 No door code set, so guests can't tell whether they
+        need one. <a href="/events/{{ invite.id }}/edit">Add it, or say none is needed</a>.</p>
     {% endif %}
     {{ rsvp_status(invite, going=going, show_saved=false) }}
     {% if not invite.cancelled and invite.rsvp_open %}

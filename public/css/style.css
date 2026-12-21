@@ -492,6 +492,24 @@ html[data-fw="mvp"] body > header h1 {
     display: block;
     margin-bottom: 0.25rem;
 }
+/* A checkbox beside its words, like the email settings. */
+.new-event label.checkbox-row {
+    display: flex;
+    /* Holiday and bahunya stack a label's children. */
+    flex-flow: row nowrap;
+    gap: 0.5rem;
+    align-items: flex-start;
+}
+.new-event label.checkbox-row > input {
+    /* Top-aligned, not on the text's baseline: bahunya gives every input
+       44px and a bottom margin, which pushed the words below the box. */
+    margin-block: 0.2em 0;
+    flex: none;
+}
+.new-event label.checkbox-row > span {
+    display: inline;
+    margin: 0;
+}
 .new-event input[type="text"],
 .new-event textarea {
     width: 100%;

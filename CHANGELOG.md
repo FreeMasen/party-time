@@ -22,7 +22,8 @@ bringing what, and the talk about each party, in one place.
 - The secret code (door, gate, buzzer) is shown only to invited guests, only
   on the party's page, until the party ends (12 hours after the start if it
   has no end). Never in emails, calendars or feeds: don't put codes in the
-  details, which do go out.
+  details, which do go out. A host can say no code is needed instead, and
+  the page tells guests so.
 - Hosts invite people from the party's Invite page, one per line
   (`Name <email>`), with an optional note for the invitation email, or invite
   everyone from another party they hosted. With email on, invitations go out
@@ -75,6 +76,10 @@ bringing what, and the talk about each party, in one place.
   on phones.
 - Every page shows the party-time version at the bottom, and
   `party-time --version` prints it.
+- The secret code is now "Door, gate or buzzer code" on the party form,
+  with a "No code needed" box: the party's page then says so, so guests
+  don't go looking for one. A host who sets neither sees a reminder on
+  their party, and the details box says it goes out in emails and feeds.
 
 ## 0.1.0-rc4
 

@@ -174,6 +174,9 @@ ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS rsvp_private BOOLEAN DEFAULT false;
 -- A door or gate code: shown to invited guests on the party's page until it ends, nowhere else.
 ALTER TABLE events ADD COLUMN IF NOT EXISTS secret_code VARCHAR DEFAULT '';
+-- The host said there's no code: knock or walk in. Says so on the page, so
+-- guests don't go looking for one.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS no_code BOOLEAN DEFAULT false;
 -- An optional password (an Argon2id hash, see password.rs), and wrong tries in a row.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS password_hash VARCHAR;
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS password_failures INTEGER DEFAULT 0;
@@ -586,17 +589,35 @@ impl Event {
 /// How long a party with no end time shows its secret code after it starts.
 pub const SECRET_WITHOUT_END: jiff::SignedDuration = jiff::SignedDuration::from_hours(12);
 
-/// A party's secret code (empty: none). Kept out of `Event` on purpose, so
-/// emails, feeds, calendars and exports can't include it by accident.
-pub fn event_secret(c: &Connection, event_id: i64) -> anyhow::Result<String> {
+/// A party's secret code, or the host's word that none is needed. Kept out
+/// of `Event` on purpose, so emails, feeds, calendars and exports can't
+/// include it by accident.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DoorCode {
+    /// Empty: none set.
+    pub code: String,
+    /// The host said guests don't need one. Never set alongside a code.
+    pub none_needed: bool,
+}
+
+pub fn event_secret(c: &Connection, event_id: i64) -> anyhow::Result<DoorCode> {
     Ok(c
-        .query_row("SELECT coalesce(secret_code, '') FROM events WHERE id = ?", [event_id], |r| r.get(0))
+        .query_row(
+            "SELECT coalesce(secret_code, ''), coalesce(no_code, false) FROM events WHERE id = ?",
+            [event_id],
+            |r| Ok(DoorCode { code: r.get(0)?, none_needed: r.get(1)? }),
+        )
         .optional()?
         .unwrap_or_default())
 }
 
-pub fn set_event_secret(c: &Connection, event_id: i64, code: &str) -> anyhow::Result<()> {
-    c.execute("UPDATE events SET secret_code = ? WHERE id = ?", params![code.trim(), event_id])?;
+/// Saves the code; `none_needed` only counts when there's no code.
+pub fn set_event_secret(c: &Connection, event_id: i64, code: &str, none_needed: bool) -> anyhow::Result<()> {
+    let code = code.trim();
+    c.execute(
+        "UPDATE events SET secret_code = ?, no_code = ? WHERE id = ?",
+        params![code, none_needed && code.is_empty(), event_id],
+    )?;
     Ok(())
 }
 
@@ -4410,9 +4431,11 @@ mod notification_tests {
     #[test]
     fn the_secret_code_lasts_until_the_party_ends() {
         let (c, ev) = db("2099-05-15T18:00", 48);
-        assert_eq!(event_secret(&c, ev).unwrap(), "");
-        set_event_secret(&c, ev, "  Buzz 4B  ").unwrap();
-        assert_eq!(event_secret(&c, ev).unwrap(), "Buzz 4B");
+        assert_eq!(event_secret(&c, ev).unwrap(), DoorCode::default());
+        set_event_secret(&c, ev, "  Buzz 4B  ", true).unwrap();
+        assert_eq!(event_secret(&c, ev).unwrap(), DoorCode { code: "Buzz 4B".into(), none_needed: false }, "a code wins");
+        set_event_secret(&c, ev, " ", true).unwrap();
+        assert_eq!(event_secret(&c, ev).unwrap(), DoorCode { code: String::new(), none_needed: true });
         let mut e = get_event(&c, ev).unwrap().unwrap();
         assert_eq!(e.secret_until(), "2099-05-16T06:00".parse().unwrap(), "no end time: 12 hours after the start");
         e.ends_at = Some("2099-05-15T23:00".parse().unwrap());

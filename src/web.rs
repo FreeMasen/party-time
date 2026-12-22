@@ -2109,7 +2109,7 @@ async fn feed(
             content: None,
         });
     }
-    entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.sort_key));
     entries.truncate(FEED_ENTRIES as usize);
     let updated = entries
         .first()

@@ -63,7 +63,9 @@ bringing what, and the talk about each party, in one place.
   (PARTY_LINK_DAYS), letting guests ask to host (PARTY_HOST_REQUESTS) and
   passkeys (PARTY_PASSKEYS).
 
-## 0.1.0-rc5 (unreleased)
+## 0.1.0-rc6 (unreleased)
+
+## 0.1.0-rc5
 
 - Eight more looks for `party-time css set`: classless, spcss, sumi,
   bahunya, magick, axist, mercury and fieber. Each follows the visitor's

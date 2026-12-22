@@ -18,7 +18,7 @@
 {% if whats_new %}
 <section class="whats-new" role="status">
     <p><strong>Since you last looked</strong> <span class="{{ cls.muted }}">({{ whats_new.since }})</span>:
-        {{ whats_new.parts | join("; ") }}.{% if whats_new.comments %} <a href="#comments">Read them</a>{% endif %}</p>
+        {{ whats_new.parts | join("; ") }}.{% if whats_new.comments %} <a href="#{% if first_new %}comment-{{ first_new }}{% else %}comments{% endif %}">Read them</a>{% endif %}</p>
 </section>
 {% endif %}
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">

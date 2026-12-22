@@ -2585,6 +2585,9 @@ async fn event_page(
         .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
         .collect();
     let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
+    // "Read them" goes straight to the first new comment down the page,
+    // not to the comment form above them all.
+    let first_new = comments.iter().find(|c| c.new).map(|c| c.id);
     // A long page shows its newest threads (and everything new since they
     // last looked); older threads fold away at the bottom, whole.
     let mut shown = comments
@@ -2639,6 +2642,7 @@ async fn event_page(
             posted => q.posted,
             edited => q.edited,
             whats_new => Serde(whats_new),
+            first_new => first_new,
             bring => Serde(bring),
             hosted => hosted,
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),

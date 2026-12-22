@@ -88,6 +88,8 @@ bringing what, and the talk about each party, in one place.
   and the service stopped. It now checks with sudo, and the install step
   asks too if it finds no database. `init --defaults`, and `init
   --answers` without a "default_host", stop and say so instead.
+- "Read them" in the "Since you last looked" note goes to the first new
+  comment, not the comment form above them all.
 
 ## 0.1.0-rc4
 

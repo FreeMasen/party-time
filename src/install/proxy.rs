@@ -28,7 +28,13 @@ pub enum Proxy {
 }
 
 impl Proxy {
-    pub const ALL: [Proxy; 5] = [Proxy::None, Proxy::Haproxy, Proxy::Nginx, Proxy::Caddy, Proxy::Apache];
+    pub const ALL: [Proxy; 5] = [
+        Proxy::None,
+        Proxy::Haproxy,
+        Proxy::Nginx,
+        Proxy::Caddy,
+        Proxy::Apache,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -103,7 +109,9 @@ impl Tls {
 
     pub fn describe(&self) -> String {
         match self {
-            Tls::Certbot { email: Some(e) } => format!("Let's Encrypt via certbot (notices to {e})"),
+            Tls::Certbot { email: Some(e) } => {
+                format!("Let's Encrypt via certbot (notices to {e})")
+            }
             Tls::Certbot { email: None } => "Let's Encrypt via certbot".into(),
             Tls::Files { cert, key } => format!("{} and {}", cert.display(), key.display()),
             Tls::Auto => "Caddy's automatic HTTPS".into(),
@@ -132,7 +140,10 @@ fn live_dir(host: &str) -> PathBuf {
 /// Caddy runs as its own user, which usually can't read a private key, so
 /// it gets copies it owns.
 fn caddy_copies(host: &str) -> (PathBuf, PathBuf) {
-    (PathBuf::from(format!("/etc/caddy/certs/{host}.crt")), PathBuf::from(format!("/etc/caddy/certs/{host}.key")))
+    (
+        PathBuf::from(format!("/etc/caddy/certs/{host}.crt")),
+        PathBuf::from(format!("/etc/caddy/certs/{host}.key")),
+    )
 }
 
 fn haproxy_pem(host: &str) -> PathBuf {
@@ -146,7 +157,10 @@ pub fn render(a: &Answers, https: bool) -> anyhow::Result<String> {
     let (cert, key) = match (&a.tls, a.proxy) {
         (Tls::Files { .. }, Proxy::Caddy) => caddy_copies(&host),
         (Tls::Files { cert, key }, _) => (cert.clone(), key.clone()),
-        _ => (live_dir(&host).join("fullchain.pem"), live_dir(&host).join("privkey.pem")),
+        _ => (
+            live_dir(&host).join("fullchain.pem"),
+            live_dir(&host).join("privkey.pem"),
+        ),
     };
     let ctx = minijinja::context! {
         https => https,
@@ -209,7 +223,11 @@ impl Site {
             Proxy::Apache => ("/etc/httpd/conf.d/party-time.conf".into(), None),
             Proxy::None => (PathBuf::new(), None),
         };
-        Site { proxy, config, enabled_link }
+        Site {
+            proxy,
+            config,
+            enabled_link,
+        }
     }
 
     /// Writes the config, switches it on and runs the proxy's check. If the
@@ -229,7 +247,8 @@ impl Site {
                     }));
                 } else {
                     let _ = std::fs::remove_file(link);
-                    symlink(&self.config, link).with_context(|| format!("linking {}", link.display()))?;
+                    symlink(&self.config, link)
+                        .with_context(|| format!("linking {}", link.display()))?;
                     let link = link.clone();
                     undo.push(Box::new(move || {
                         let _ = std::fs::remove_file(&link);
@@ -251,18 +270,43 @@ impl Site {
                     fs.remove_if_exists(&self.config)?;
                 }
             }
-            return Err(e.context(format!("{} rejected the new config, so it was put back", self.proxy.label())));
+            return Err(e.context(format!(
+                "{} rejected the new config, so it was put back",
+                self.proxy.label()
+            )));
         }
         Ok(())
     }
 
     fn check(&self) -> anyhow::Result<()> {
         match self.proxy {
-            Proxy::Haproxy => sh("haproxy", &["-c", "-f", "/etc/haproxy/haproxy.cfg", "-f", "/etc/haproxy/conf.d"]),
+            Proxy::Haproxy => sh(
+                "haproxy",
+                &[
+                    "-c",
+                    "-f",
+                    "/etc/haproxy/haproxy.cfg",
+                    "-f",
+                    "/etc/haproxy/conf.d",
+                ],
+            ),
             Proxy::Nginx => sh("nginx", &["-t", "-q"]),
-            Proxy::Caddy => sh("caddy", &["validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]),
+            Proxy::Caddy => sh(
+                "caddy",
+                &[
+                    "validate",
+                    "--config",
+                    "/etc/caddy/Caddyfile",
+                    "--adapter",
+                    "caddyfile",
+                ],
+            ),
             Proxy::Apache => {
-                let ctl = if find_command("apache2ctl").is_some() { "apache2ctl" } else { "apachectl" };
+                let ctl = if find_command("apache2ctl").is_some() {
+                    "apache2ctl"
+                } else {
+                    "apachectl"
+                };
                 sh(ctl, &["configtest"])
             }
             Proxy::None => Ok(()),
@@ -278,7 +322,10 @@ impl Site {
                 Ok(haproxy_running_without_conf_d())
             }
             Proxy::Apache if self.enabled_link.is_some() => {
-                sh("a2enmod", &["-q", "proxy", "proxy_http", "headers", "rewrite", "ssl"])?;
+                sh(
+                    "a2enmod",
+                    &["-q", "proxy", "proxy_http", "headers", "rewrite", "ssl"],
+                )?;
                 Ok(false)
             }
             _ => Ok(false),
@@ -310,7 +357,11 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
     let certbot = matches!(a.tls, Tls::Certbot { .. });
 
     if !fs.is_live() {
-        say(&format!("Writing the {} config to {}", a.proxy.label(), fs.show(&site.config)));
+        say(&format!(
+            "Writing the {} config to {}",
+            a.proxy.label(),
+            fs.show(&site.config)
+        ));
         fs.write(&site.config, render(a, a.tls.https())?.as_bytes(), 0o644)?;
         if certbot {
             fs.write(Path::new(HOOK), render_hook(a)?.as_bytes(), 0o755)?;
@@ -319,7 +370,11 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
     }
 
     for other in Proxy::ALL {
-        if other != Proxy::None && other != a.proxy && other.installed() == Some(true) && systemctl_active(other.service()) {
+        if other != Proxy::None
+            && other != a.proxy
+            && other.installed() == Some(true)
+            && systemctl_active(other.service())
+        {
             eprintln!(
                 "warning: {} is running too; if it holds port 80{}, {} can't have it.",
                 other.label(),
@@ -338,7 +393,9 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
     if certbot {
         fs.write(Path::new(HOOK), render_hook(a)?.as_bytes(), 0o755)?;
         if !live_dir(&host).join("fullchain.pem").exists() {
-            say(&format!("Getting a certificate for {host} from Let's Encrypt"));
+            say(&format!(
+                "Getting a certificate for {host} from Let's Encrypt"
+            ));
             site.install(fs, &render(a, false)?)?;
             site.activate(restart)?;
             restart = false;
@@ -371,19 +428,26 @@ pub fn setup(a: &Answers, fs: &Target) -> anyhow::Result<()> {
         std::fs::create_dir_all(cert_copy.parent().unwrap())?;
         let caddy = files::Owner::lookup("caddy")?;
         for (from, to, mode) in [(cert, &cert_copy, 0o644), (key, &key_copy, 0o600)] {
-            let bytes = std::fs::read(from).with_context(|| format!("reading {}", from.display()))?;
+            let bytes =
+                std::fs::read(from).with_context(|| format!("reading {}", from.display()))?;
             files::write(to, &bytes, mode)?;
             caddy.chown(to)?;
         }
     }
 
-    say(&format!("Installing the {} config as {}", a.proxy.label(), site.config.display()));
+    say(&format!(
+        "Installing the {} config as {}",
+        a.proxy.label(),
+        site.config.display()
+    ));
     site.install(fs, &render(a, a.tls.https())?)?;
     site.activate(restart)
 }
 
 fn obtain_certificate(a: &Answers) -> anyhow::Result<()> {
-    let Tls::Certbot { email } = &a.tls else { unreachable!() };
+    let Tls::Certbot { email } = &a.tls else {
+        unreachable!()
+    };
     let host = a.host();
     let port = ACME_PORT.to_string();
     let mut args = vec![
@@ -404,13 +468,16 @@ fn obtain_certificate(a: &Answers) -> anyhow::Result<()> {
         Some(e) => args.extend(["-m", e]),
         None => args.push("--register-unsafely-without-email"),
     }
-    sh("certbot", &args).context("certbot couldn't get a certificate (is port 80 open, and does DNS point here?)")
+    sh("certbot", &args)
+        .context("certbot couldn't get a certificate (is port 80 open, and does DNS point here?)")
 }
 
 /// The deploy hook only runs on renewals, so run it by hand for a new
 /// certificate.
 fn run_hook(host: &str) -> anyhow::Result<()> {
-    let status = Command::new(HOOK).env("RENEWED_LINEAGE", live_dir(host)).status()?;
+    let status = Command::new(HOOK)
+        .env("RENEWED_LINEAGE", live_dir(host))
+        .status()?;
     if !status.success() {
         bail!("{HOOK} failed ({status})");
     }
@@ -419,9 +486,14 @@ fn run_hook(host: &str) -> anyhow::Result<()> {
 
 /// Warns if renewals for an existing certificate won't go through port 8888.
 fn check_renewal(host: &str) {
-    let conf = std::fs::read_to_string(format!("/etc/letsencrypt/renewal/{host}.conf")).unwrap_or_default();
-    let standalone = conf.lines().any(|l| l.replace(' ', "") == "authenticator=standalone");
-    let port = conf.lines().any(|l| l.replace(' ', "") == format!("http01_port={ACME_PORT}"));
+    let conf = std::fs::read_to_string(format!("/etc/letsencrypt/renewal/{host}.conf"))
+        .unwrap_or_default();
+    let standalone = conf
+        .lines()
+        .any(|l| l.replace(' ', "") == "authenticator=standalone");
+    let port = conf
+        .lines()
+        .any(|l| l.replace(' ', "") == format!("http01_port={ACME_PORT}"));
     if !(standalone && port) {
         eprintln!(
             "warning: renewals for {host}'s certificate don't go through the proxy yet. Run:\n  \
@@ -434,25 +506,34 @@ fn check_renewal(host: &str) {
 fn haproxy_port_conflicts() -> anyhow::Result<()> {
     let mut files = vec![PathBuf::from("/etc/haproxy/haproxy.cfg")];
     if let Ok(dir) = std::fs::read_dir("/etc/haproxy/conf.d") {
-        files.extend(
-            dir.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "cfg") && !p.ends_with("party-time.cfg")),
-        );
+        files.extend(dir.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| {
+            p.extension().is_some_and(|x| x == "cfg") && !p.ends_with("party-time.cfg")
+        }));
     }
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         let binds = text.lines().any(|l| {
             let mut words = l.split_whitespace();
-            words.next() == Some("bind") && words.next().is_some_and(|addr| addr.ends_with(":80") || addr.ends_with(":443"))
+            words.next() == Some("bind")
+                && words
+                    .next()
+                    .is_some_and(|addr| addr.ends_with(":80") || addr.ends_with(":443"))
         });
         if binds {
             let stock = Path::new("/etc/haproxy/haproxy.cfg.dpkg-dist");
             let hint = if f == Path::new("/etc/haproxy/haproxy.cfg") && stock.exists() {
-                format!(" To go back to the stock file: sudo cp {} {}", stock.display(), f.display())
+                format!(
+                    " To go back to the stock file: sudo cp {} {}",
+                    stock.display(),
+                    f.display()
+                )
             } else {
                 String::new()
             };
-            bail!("{} already binds port 80 or 443; move that frontend out of the way and rerun.{hint}", f.display());
+            bail!(
+                "{} already binds port 80 or 443; move that frontend out of the way and rerun.{hint}",
+                f.display()
+            );
         }
     }
     Ok(())
@@ -463,7 +544,10 @@ fn haproxy_port_conflicts() -> anyhow::Result<()> {
 fn haproxy_load_conf_d() -> anyhow::Result<()> {
     let defaults = Path::new("/etc/default/haproxy");
     let text = std::fs::read_to_string(defaults).unwrap_or_default();
-    let live_extraopts = text.lines().map(str::trim).find(|l| l.starts_with("EXTRAOPTS="));
+    let live_extraopts = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("EXTRAOPTS="));
     match live_extraopts {
         Some(l) if l.contains("-f /etc/haproxy/conf.d") => return Ok(()),
         Some(_) => bail!(
@@ -472,11 +556,18 @@ fn haproxy_load_conf_d() -> anyhow::Result<()> {
         ),
         None => {}
     }
-    let unit = Command::new("systemctl").args(["cat", "haproxy"]).output()?;
+    let unit = Command::new("systemctl")
+        .args(["cat", "haproxy"])
+        .output()?;
     if !String::from_utf8_lossy(&unit.stdout).contains("EXTRAOPTS=-S /run/haproxy-master.sock") {
-        bail!("HAProxy's service isn't Debian's, so init can't add /etc/haproxy/conf.d to it; add `-f /etc/haproxy/conf.d` to its command line and rerun");
+        bail!(
+            "HAProxy's service isn't Debian's, so init can't add /etc/haproxy/conf.d to it; add `-f /etc/haproxy/conf.d` to its command line and rerun"
+        );
     }
-    say(&format!("Making HAProxy load /etc/haproxy/conf.d ({})", defaults.display()));
+    say(&format!(
+        "Making HAProxy load /etc/haproxy/conf.d ({})",
+        defaults.display()
+    ));
     let mut text = text;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -490,8 +581,12 @@ fn haproxy_load_conf_d() -> anyhow::Result<()> {
 /// A reload keeps HAProxy's command line, so a running HAProxy started
 /// without conf.d needs a restart to pick it up.
 fn haproxy_running_without_conf_d() -> bool {
-    let pid = Command::new("systemctl").args(["show", "-p", "MainPID", "--value", "haproxy"]).output();
-    let pid = pid.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let pid = Command::new("systemctl")
+        .args(["show", "-p", "MainPID", "--value", "haproxy"])
+        .output();
+    let pid = pid
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
     if pid.is_empty() || pid == "0" {
         return false;
     }
@@ -541,7 +636,10 @@ mod tests {
     fn every_proxy_and_tls_combination_renders() {
         let tls_modes = [
             Tls::Certbot { email: None },
-            Tls::Files { cert: "/srv/c.pem".into(), key: "/srv/k.pem".into() },
+            Tls::Files {
+                cert: "/srv/c.pem".into(),
+                key: "/srv/k.pem".into(),
+            },
             Tls::Auto,
             Tls::None,
         ];
@@ -550,7 +648,10 @@ mod tests {
                 for https in [false, true] {
                     let a = answers(proxy, tls.clone());
                     let out = render(&a, https && tls.https()).unwrap();
-                    assert!(!out.contains("{{") && !out.contains("{%"), "{proxy:?}/{tls:?}:\n{out}");
+                    assert!(
+                        !out.contains("{{") && !out.contains("{%"),
+                        "{proxy:?}/{tls:?}:\n{out}"
+                    );
                     assert!(out.contains("party.example.com"), "{proxy:?}/{tls:?}");
                     assert!(out.contains("127.0.0.1:6565"), "{proxy:?}/{tls:?}");
                     let acme = matches!(tls, Tls::Certbot { .. });
@@ -578,7 +679,9 @@ mod tests {
     #[test]
     fn nginx_certbot_paths() {
         let out = render(&answers(Proxy::Nginx, Tls::Certbot { email: None }), true).unwrap();
-        assert!(out.contains("ssl_certificate /etc/letsencrypt/live/party.example.com/fullchain.pem;"));
+        assert!(
+            out.contains("ssl_certificate /etc/letsencrypt/live/party.example.com/fullchain.pem;")
+        );
         assert!(out.contains("return 301 https://"));
     }
 
@@ -588,8 +691,20 @@ mod tests {
         assert!(auto.contains("\nparty.example.com {"));
         let plain = render(&answers(Proxy::Caddy, Tls::None), false).unwrap();
         assert!(plain.contains("\nhttp://party.example.com {"));
-        let files = render(&answers(Proxy::Caddy, Tls::Files { cert: "/c".into(), key: "/k".into() }), true).unwrap();
-        assert!(files.contains("tls /etc/caddy/certs/party.example.com.crt /etc/caddy/certs/party.example.com.key"));
+        let files = render(
+            &answers(
+                Proxy::Caddy,
+                Tls::Files {
+                    cert: "/c".into(),
+                    key: "/k".into(),
+                },
+            ),
+            true,
+        )
+        .unwrap();
+        assert!(files.contains(
+            "tls /etc/caddy/certs/party.example.com.crt /etc/caddy/certs/party.example.com.key"
+        ));
     }
 
     #[test]

@@ -114,7 +114,10 @@ pub struct Mailer {
 
 impl std::fmt::Debug for Mailer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mailer").field("via", &self.description).field("from", &self.from.to_string()).finish()
+        f.debug_struct("Mailer")
+            .field("via", &self.description)
+            .field("from", &self.from.to_string())
+            .finish()
     }
 }
 
@@ -128,7 +131,12 @@ impl EmailConfig {
     /// Checks everything it can without sending anything. Call it inside a
     /// Tokio runtime: the SMTP connection pool starts a task.
     pub fn mailer(&self) -> anyhow::Result<Option<Mailer>> {
-        let empty = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let empty = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         if self.transport == Transport::Off {
             return Ok(None);
         }
@@ -137,35 +145,49 @@ impl EmailConfig {
             .parse()
             .context("PARTY_EMAIL_FROM should look like \"Parties <parties@example.com>\"")?;
         let reply_to: Option<Mailbox> = match empty(&self.email_reply_to) {
-            Some(r) => Some(r.parse().context("PARTY_EMAIL_REPLY_TO isn't an email address")?),
+            Some(r) => Some(
+                r.parse()
+                    .context("PARTY_EMAIL_REPLY_TO isn't an email address")?,
+            ),
             None => None,
         };
         let (inner, description) = match self.transport {
             Transport::Off => unreachable!(),
             Transport::File => {
-                let dir = self.email_dir.clone().context("PARTY_EMAIL_DIR is needed for PARTY_EMAIL=file")?;
-                std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+                let dir = self
+                    .email_dir
+                    .clone()
+                    .context("PARTY_EMAIL_DIR is needed for PARTY_EMAIL=file")?;
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
                 let description = format!("files in {}", dir.display());
                 (Inner::File(AsyncFileTransport::new(dir)), description)
             }
             Transport::Smtp => {
-                let host = empty(&self.smtp_host).context("PARTY_SMTP_HOST is needed for PARTY_EMAIL=smtp")?;
+                let host = empty(&self.smtp_host)
+                    .context("PARTY_SMTP_HOST is needed for PARTY_EMAIL=smtp")?;
                 let port = self.smtp_port.unwrap_or(self.smtp_security.default_port());
                 let tls = match self.smtp_security {
                     Security::None => Tls::None,
                     Security::Starttls => Tls::Required(TlsParameters::new(host.clone())?),
                     Security::Tls => Tls::Wrapper(TlsParameters::new(host.clone())?),
                 };
-                let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host).port(port).tls(tls);
+                let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
+                    .port(port)
+                    .tls(tls);
                 let username = empty(&self.smtp_username);
                 if let Some(user) = &username {
                     let file = self
                         .smtp_password_file
                         .as_ref()
                         .context("PARTY_SMTP_PASSWORD_FILE is needed with PARTY_SMTP_USERNAME")?;
-                    let password = std::fs::read_to_string(file)
-                        .with_context(|| format!("reading the SMTP password from {}", file.display()))?;
-                    builder = builder.credentials(Credentials::new(user.clone(), password.trim_end_matches(['\r', '\n']).to_string()));
+                    let password = std::fs::read_to_string(file).with_context(|| {
+                        format!("reading the SMTP password from {}", file.display())
+                    })?;
+                    builder = builder.credentials(Credentials::new(
+                        user.clone(),
+                        password.trim_end_matches(['\r', '\n']).to_string(),
+                    ));
                 }
                 let description = format!(
                     "SMTP {host}:{port} ({}){}",
@@ -175,7 +197,12 @@ impl EmailConfig {
                 (Inner::Smtp(builder.build()), description)
             }
         };
-        Ok(Some(Mailer { inner, from, reply_to, description }))
+        Ok(Some(Mailer {
+            inner,
+            from,
+            reply_to,
+            description,
+        }))
     }
 }
 
@@ -191,8 +218,13 @@ impl Mailer {
 
     /// Sends a plain-text email.
     pub async fn send(&self, to: &str, subject: &str, body: String) -> anyhow::Result<()> {
-        let to: Mailbox = to.parse().with_context(|| format!("{to:?} isn't an email address"))?;
-        let mut message = Message::builder().from(self.from.clone()).to(to).subject(subject);
+        let to: Mailbox = to
+            .parse()
+            .with_context(|| format!("{to:?} isn't an email address"))?;
+        let mut message = Message::builder()
+            .from(self.from.clone())
+            .to(to)
+            .subject(subject);
         if let Some(r) = &self.reply_to {
             message = message.reply_to(r.clone());
         }
@@ -211,7 +243,10 @@ impl Mailer {
     /// Connects (and logs in) without sending, to check the settings.
     pub async fn check(&self) -> anyhow::Result<()> {
         if let Inner::Smtp(t) = &self.inner
-            && !t.test_connection().await.context("connecting to the SMTP server")?
+            && !t
+                .test_connection()
+                .await
+                .context("connecting to the SMTP server")?
         {
             bail!("the SMTP server didn't accept the connection");
         }
@@ -230,15 +265,28 @@ mod tests {
 
     #[tokio::test]
     async fn smtp_needs_a_host_and_from() {
-        let mut c = EmailConfig { transport: Transport::Smtp, ..Default::default() };
+        let mut c = EmailConfig {
+            transport: Transport::Smtp,
+            ..Default::default()
+        };
         assert!(c.mailer().is_err());
         c.email_from = Some("Parties <parties@example.com>".into());
-        assert!(c.mailer().unwrap_err().to_string().contains("PARTY_SMTP_HOST"));
+        assert!(
+            c.mailer()
+                .unwrap_err()
+                .to_string()
+                .contains("PARTY_SMTP_HOST")
+        );
         c.smtp_host = Some("smtp.example.com".into());
         let m = c.mailer().unwrap().unwrap();
         assert_eq!(m.describe(), "SMTP smtp.example.com:587 (starttls)");
         c.smtp_username = Some("parties@example.com".into());
-        assert!(c.mailer().unwrap_err().to_string().contains("PARTY_SMTP_PASSWORD_FILE"));
+        assert!(
+            c.mailer()
+                .unwrap_err()
+                .to_string()
+                .contains("PARTY_SMTP_PASSWORD_FILE")
+        );
     }
 
     #[test]

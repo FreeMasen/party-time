@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 mod files;
 mod proxy;
 
-pub use proxy::{Proxy, Tls};
 use party::email::{Security, Transport};
+pub use proxy::{Proxy, Tls};
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/party-time";
 const ANSWERS_FILE: &str = "install.json";
@@ -87,13 +87,21 @@ impl EmailAnswers {
     fn describe(&self) -> String {
         match self.transport {
             Transport::Off => "off".into(),
-            Transport::File => format!("files in {}", self.dir.as_ref().map_or("the outbox".into(), |d| d.display().to_string())),
+            Transport::File => format!(
+                "files in {}",
+                self.dir
+                    .as_ref()
+                    .map_or("the outbox".into(), |d| d.display().to_string())
+            ),
             Transport::Smtp => format!(
                 "SMTP {}:{} ({}){}, from {}",
                 self.smtp_host.as_deref().unwrap_or("?"),
                 self.port(),
                 self.smtp_security.as_str(),
-                self.smtp_username.as_ref().map(|u| format!(" as {u}")).unwrap_or_default(),
+                self.smtp_username
+                    .as_ref()
+                    .map(|u| format!(" as {u}"))
+                    .unwrap_or_default(),
                 self.from.as_deref().unwrap_or("?")
             ),
         }
@@ -126,7 +134,10 @@ impl Answers {
     }
 
     fn email_dir(&self) -> PathBuf {
-        self.email.dir.clone().unwrap_or_else(|| self.data_dir.join("outbox"))
+        self.email
+            .dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("outbox"))
     }
 
     /// The settings `serve` will read, for sending a test from here.
@@ -184,9 +195,14 @@ pub struct Options {
 pub fn run(opts: Options) -> anyhow::Result<()> {
     let staging = opts.root.is_some();
     if !staging && !cfg!(target_os = "linux") {
-        bail!("this installs a systemd service, so it needs Linux (use --root DIR for a trial run elsewhere)");
+        bail!(
+            "this installs a systemd service, so it needs Linux (use --root DIR for a trial run elsewhere)"
+        );
     }
-    if !opts.defaults && opts.answers.is_none() && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    if !opts.defaults
+        && opts.answers.is_none()
+        && !(io::stdin().is_terminal() && io::stderr().is_terminal())
+    {
         bail!(
             "init asks questions, so it needs a terminal. Use `init --defaults` to rerun with the last answers, \
              or `init --name ...` to only set up a database"
@@ -202,7 +218,9 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
 
     let binary = std::env::current_exe().context("finding the party-time binary")?;
     // Rerun from the installed binary, the installed templates are the source.
-    let installed_app = previous.as_ref().map(|a| files::Target::new(opts.root.clone()).at(&a.app_dir));
+    let installed_app = previous
+        .as_ref()
+        .map(|a| files::Target::new(opts.root.clone()).at(&a.app_dir));
     let source = find_source(&binary, installed_app.as_deref())?;
 
     let plan = if let Some(path) = &opts.answers {
@@ -211,20 +229,38 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
             _ if staging => None,
             DbState::Exists => None,
             DbState::Missing if host.is_none() => {
-                bail!("there's no database at {} yet, so {} needs a \"default_host\"", answers.db().display(), path.display())
+                bail!(
+                    "there's no database at {} yet, so {} needs a \"default_host\"",
+                    answers.db().display(),
+                    path.display()
+                )
             }
             DbState::Unknown if host.is_none() && !installed => {
-                bail!("{} needs a \"default_host\" for a first install", path.display())
+                bail!(
+                    "{} needs a \"default_host\" for a first install",
+                    path.display()
+                )
             }
             _ => host,
         };
-        let plan = Plan { answers, host, start, root: opts.root, binary, source, smtp_password, test_email };
+        let plan = Plan {
+            answers,
+            host,
+            start,
+            root: opts.root,
+            binary,
+            source,
+            smtp_password,
+            test_email,
+        };
         print_summary(&plan);
         plan
     } else if opts.defaults {
         let db = db_state_checked(&defaults.db(), staging);
         if !staging && !installed && db != DbState::Exists {
-            bail!("a first install needs a default host; run `party-time init` in a terminal to answer its questions");
+            bail!(
+                "a first install needs a default host; run `party-time init` in a terminal to answer its questions"
+            );
         }
         if !staging && db == DbState::Missing {
             bail!(
@@ -233,16 +269,34 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
                 defaults.db().display()
             );
         }
-        Plan { answers: defaults, host: None, start: true, root: opts.root, binary, source, smtp_password: None, test_email: None }
+        Plan {
+            answers: defaults,
+            host: None,
+            start: true,
+            root: opts.root,
+            binary,
+            source,
+            smtp_password: None,
+            test_email: None,
+        }
     } else {
         let theme = ColorfulTheme::default();
-        let form = Form { theme: &theme, staging };
-        let password_saved = db_state(&files::Target::new(opts.root.clone()).at(&defaults.smtp_password_file())) != DbState::Missing;
-        let (answers, smtp_password, test_email) = form.ask(&defaults, installed, password_saved)?;
+        let form = Form {
+            theme: &theme,
+            staging,
+        };
+        let password_saved =
+            db_state(&files::Target::new(opts.root.clone()).at(&defaults.smtp_password_file()))
+                != DbState::Missing;
+        let (answers, smtp_password, test_email) =
+            form.ask(&defaults, installed, password_saved)?;
         let host = match db_state_checked(&answers.db(), staging) {
             _ if staging => None,
             DbState::Exists => {
-                say(&format!("{} already exists; keeping it and its hosts.", answers.db().display()));
+                say(&format!(
+                    "{} already exists; keeping it and its hosts.",
+                    answers.db().display()
+                ));
                 None
             }
             // sudo couldn't tell either: assume an upgrade, and let the
@@ -252,11 +306,27 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         };
         let start = installed
             || staging
-            || Confirm::with_theme(&theme).with_prompt("Start party-time when the install finishes?").default(true).interact()?;
-        let plan = Plan { answers, host, start, root: opts.root, binary, source, smtp_password, test_email };
+            || Confirm::with_theme(&theme)
+                .with_prompt("Start party-time when the install finishes?")
+                .default(true)
+                .interact()?;
+        let plan = Plan {
+            answers,
+            host,
+            start,
+            root: opts.root,
+            binary,
+            source,
+            smtp_password,
+            test_email,
+        };
         eprintln!();
         print_summary(&plan);
-        if !Confirm::with_theme(&theme).with_prompt("Install?").default(true).interact()? {
+        if !Confirm::with_theme(&theme)
+            .with_prompt("Install?")
+            .default(true)
+            .interact()?
+        {
             bail!("nothing installed");
         }
         plan
@@ -266,8 +336,13 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         return apply(&plan);
     }
     // Do the work as root, with exactly these answers.
-    let plan_file = std::env::temp_dir().join(format!("party-time-init-{}.json", party::data::new_token()));
-    files::write(&plan_file, serde_json::to_string_pretty(&plan)?.as_bytes(), 0o600)?;
+    let plan_file =
+        std::env::temp_dir().join(format!("party-time-init-{}.json", party::data::new_token()));
+    files::write(
+        &plan_file,
+        serde_json::to_string_pretty(&plan)?.as_bytes(),
+        0o600,
+    )?;
     say("Installing with sudo");
     let status = Command::new("sudo")
         .arg("--")
@@ -285,8 +360,10 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
 
 /// `party-time init --apply PLAN`, as root.
 pub fn apply_file(path: &Path) -> anyhow::Result<()> {
-    let plan: Plan = serde_json::from_slice(&fs::read(path).with_context(|| format!("reading {}", path.display()))?)
-        .context("reading the install plan")?;
+    let plan: Plan = serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .context("reading the install plan")?;
     if plan.root.is_none() && !is_root() {
         bail!("--apply needs root");
     }
@@ -300,7 +377,12 @@ struct Form<'a> {
 
 impl Form<'_> {
     /// The answers, plus a new SMTP password and a test address if given.
-    fn ask(&self, d: &Answers, installed: bool, password_saved: bool) -> anyhow::Result<(Answers, Option<String>, Option<String>)> {
+    fn ask(
+        &self,
+        d: &Answers,
+        installed: bool,
+        password_saved: bool,
+    ) -> anyhow::Result<(Answers, Option<String>, Option<String>)> {
         eprintln!(
             "\n{}\n",
             if installed {
@@ -311,7 +393,8 @@ impl Form<'_> {
         );
         let (proxy, tls) = self.proxy_and_tls(d)?;
 
-        let url_default = if url_host(&d.public_url).is_some() && (d.public_url.starts_with("https://") || !tls.https())
+        let url_default = if url_host(&d.public_url).is_some()
+            && (d.public_url.starts_with("https://") || !tls.https())
         {
             d.public_url.clone()
         } else {
@@ -325,14 +408,23 @@ impl Form<'_> {
             .interact_text()?;
         let public_url = public_url.trim().trim_end_matches('/').to_string();
         if proxy == Proxy::None && public_url.starts_with("https://") {
-            say("Guests will use https:// but party-time doesn't do TLS itself; something in front of it has to.");
+            say(
+                "Guests will use https:// but party-time doesn't do TLS itself; something in front of it has to.",
+            );
         }
 
         let timezone: String = Input::with_theme(self.theme)
             .with_prompt("Time zone for event times")
-            .default(d.timezone.clone().or_else(system_timezone).unwrap_or_else(|| "UTC".into()))
+            .default(
+                d.timezone
+                    .clone()
+                    .or_else(system_timezone)
+                    .unwrap_or_else(|| "UTC".into()),
+            )
             .validate_with(|s: &String| {
-                jiff::tz::TimeZone::get(s.trim()).map(|_| ()).map_err(|_| "not an IANA time zone like America/Chicago")
+                jiff::tz::TimeZone::get(s.trim())
+                    .map(|_| ())
+                    .map_err(|_| "not an IANA time zone like America/Chicago")
             })
             .interact_text()?;
 
@@ -359,7 +451,9 @@ impl Form<'_> {
         // A proxy reaches party-time on loopback; without one guests do.
         let listen_default = match (d.listen.parse::<SocketAddr>(), proxy) {
             (Ok(a), Proxy::None) if a.ip().is_loopback() => format!("0.0.0.0:{}", a.port()),
-            (Ok(a), p) if p != Proxy::None && a.ip().is_unspecified() => format!("127.0.0.1:{}", a.port()),
+            (Ok(a), p) if p != Proxy::None && a.ip().is_unspecified() => {
+                format!("127.0.0.1:{}", a.port())
+            }
             (Ok(_), _) => d.listen.clone(),
             (Err(_), Proxy::None) => "0.0.0.0:6565".into(),
             (Err(_), _) => "127.0.0.1:6565".into(),
@@ -367,7 +461,12 @@ impl Form<'_> {
         let listen: String = Input::with_theme(self.theme)
             .with_prompt("Address party-time listens on")
             .default(listen_default)
-            .validate_with(|s: &String| s.trim().parse::<SocketAddr>().map(|_| ()).map_err(|_| "an address like 127.0.0.1:6565"))
+            .validate_with(|s: &String| {
+                s.trim()
+                    .parse::<SocketAddr>()
+                    .map(|_| ())
+                    .map_err(|_| "an address like 127.0.0.1:6565")
+            })
             .interact_text()?;
 
         let mut a = Answers {
@@ -417,8 +516,15 @@ impl Form<'_> {
     }
 
     /// Outgoing email. Off by default; rerunning init turns it on later.
-    fn email(&self, d: &EmailAnswers, host: &str, password_saved: bool) -> anyhow::Result<(EmailAnswers, Option<String>, Option<String>)> {
-        let local = d.transport == Transport::Smtp && d.smtp_host.as_deref() == Some("localhost") && d.smtp_username.is_none();
+    fn email(
+        &self,
+        d: &EmailAnswers,
+        host: &str,
+        password_saved: bool,
+    ) -> anyhow::Result<(EmailAnswers, Option<String>, Option<String>)> {
+        let local = d.transport == Transport::Smtp
+            && d.smtp_host.as_deref() == Some("localhost")
+            && d.smtp_username.is_none();
         let mut items = vec![
             "Off: guests use their link, feed and calendar (rerun init to turn it on later)",
             "My mail provider's SMTP server",
@@ -441,13 +547,32 @@ impl Form<'_> {
         let mut e = d.clone();
         let mut password = None;
         match choice {
-            0 => return Ok((EmailAnswers { transport: Transport::Off, ..d.clone() }, None, None)),
+            0 => {
+                return Ok((
+                    EmailAnswers {
+                        transport: Transport::Off,
+                        ..d.clone()
+                    },
+                    None,
+                    None,
+                ));
+            }
             1 => {
                 e.transport = Transport::Smtp;
-                let host_default = d.smtp_host.clone().filter(|h| h != "localhost").unwrap_or_default();
+                let host_default = d
+                    .smtp_host
+                    .clone()
+                    .filter(|h| h != "localhost")
+                    .unwrap_or_default();
                 let mut input = Input::<String>::with_theme(self.theme)
                     .with_prompt("SMTP server")
-                    .validate_with(|s: &String| if s.trim().is_empty() || s.contains(char::is_whitespace) { Err("a host name like smtp.example.com") } else { Ok(()) });
+                    .validate_with(|s: &String| {
+                        if s.trim().is_empty() || s.contains(char::is_whitespace) {
+                            Err("a host name like smtp.example.com")
+                        } else {
+                            Ok(())
+                        }
+                    });
                 if !host_default.is_empty() {
                     input = input.default(host_default);
                 }
@@ -455,22 +580,45 @@ impl Form<'_> {
                 let securities = [Security::Starttls, Security::Tls, Security::None];
                 let i = Select::with_theme(self.theme)
                     .with_prompt("Connection security")
-                    .items(["STARTTLS (usually port 587)", "TLS (usually port 465)", "None (only for a server on this machine)"])
-                    .default(securities.iter().position(|s| *s == d.smtp_security).unwrap_or(0))
+                    .items([
+                        "STARTTLS (usually port 587)",
+                        "TLS (usually port 465)",
+                        "None (only for a server on this machine)",
+                    ])
+                    .default(
+                        securities
+                            .iter()
+                            .position(|s| *s == d.smtp_security)
+                            .unwrap_or(0),
+                    )
                     .interact()?;
                 e.smtp_security = securities[i];
-                let port_default = if e.smtp_security == d.smtp_security { d.port() } else { e.smtp_security.default_port() };
-                let port: u16 = Input::with_theme(self.theme).with_prompt("Port").default(port_default).interact_text()?;
+                let port_default = if e.smtp_security == d.smtp_security {
+                    d.port()
+                } else {
+                    e.smtp_security.default_port()
+                };
+                let port: u16 = Input::with_theme(self.theme)
+                    .with_prompt("Port")
+                    .default(port_default)
+                    .interact_text()?;
                 e.smtp_port = (port != e.smtp_security.default_port()).then_some(port);
-                let mut user = Input::<String>::with_theme(self.theme).with_prompt("Username (optional)").allow_empty(true);
+                let mut user = Input::<String>::with_theme(self.theme)
+                    .with_prompt("Username (optional)")
+                    .allow_empty(true);
                 if let Some(u) = &d.smtp_username {
                     user = user.default(u.clone());
                 }
-                e.smtp_username = Some(user.interact_text()?.trim().to_string()).filter(|u| !u.is_empty());
+                e.smtp_username =
+                    Some(user.interact_text()?.trim().to_string()).filter(|u| !u.is_empty());
                 if e.smtp_username.is_some() {
                     let keep = password_saved && d.smtp_username.is_some();
                     let p = dialoguer::Password::with_theme(self.theme)
-                        .with_prompt(if keep { "Password (Enter keeps the saved one)" } else { "Password" })
+                        .with_prompt(if keep {
+                            "Password (Enter keeps the saved one)"
+                        } else {
+                            "Password"
+                        })
                         .allow_empty_password(keep)
                         .interact()?;
                     password = Some(p).filter(|p| !p.is_empty());
@@ -485,7 +633,10 @@ impl Form<'_> {
             }
             _ => e.transport = Transport::File,
         }
-        let from_default = d.from.clone().unwrap_or_else(|| format!("Parties <parties@{host}>"));
+        let from_default = d
+            .from
+            .clone()
+            .unwrap_or_else(|| format!("Parties <parties@{host}>"));
         let from: String = Input::with_theme(self.theme)
             .with_prompt("Emails come from")
             .default(from_default)
@@ -495,7 +646,13 @@ impl Form<'_> {
         let mut reply = Input::<String>::with_theme(self.theme)
             .with_prompt("Replies go to (optional)")
             .allow_empty(true)
-            .validate_with(|s: &String| if s.trim().is_empty() { Ok(()) } else { check_mailbox(s) });
+            .validate_with(|s: &String| {
+                if s.trim().is_empty() {
+                    Ok(())
+                } else {
+                    check_mailbox(s)
+                }
+            });
         if let Some(r) = &d.reply_to {
             reply = reply.default(r.clone());
         }
@@ -503,7 +660,13 @@ impl Form<'_> {
         let test: String = Input::with_theme(self.theme)
             .with_prompt("Send a test email to (optional)")
             .allow_empty(true)
-            .validate_with(|s: &String| if s.trim().is_empty() { Ok(()) } else { check_mailbox(s) })
+            .validate_with(|s: &String| {
+                if s.trim().is_empty() {
+                    Ok(())
+                } else {
+                    check_mailbox(s)
+                }
+            })
             .interact_text()?;
         let test = Some(test.trim().to_string()).filter(|t| !t.is_empty());
         Ok((e, password, test))
@@ -548,7 +711,11 @@ impl Form<'_> {
         } else {
             "Let's Encrypt, with certbot"
         };
-        let items = [first, "Certificate files I already have", "None: plain HTTP on port 80 (TLS is handled elsewhere)"];
+        let items = [
+            first,
+            "Certificate files I already have",
+            "None: plain HTTP on port 80 (TLS is handled elsewhere)",
+        ];
         let default = match (&d.tls, proxy) {
             (Tls::Files { .. }, _) => 1,
             (Tls::None, _) if d.proxy != Proxy::None => 2,
@@ -564,7 +731,9 @@ impl Form<'_> {
                 0 if proxy == Proxy::Caddy => return Ok(Some(Tls::Auto)),
                 0 => {
                     if !self.staging && proxy::find_command("certbot").is_none() {
-                        say("certbot isn't installed. Install it (e.g. `sudo apt install certbot`), or pick another option.");
+                        say(
+                            "certbot isn't installed. Install it (e.g. `sudo apt install certbot`), or pick another option.",
+                        );
                         continue;
                     }
                     let mut email = Input::<String>::with_theme(self.theme)
@@ -575,7 +744,11 @@ impl Form<'_> {
                     }
                     let email: String = email
                         .validate_with(|s: &String| {
-                            if s.trim().is_empty() || s.contains('@') { Ok(()) } else { Err("not an email address") }
+                            if s.trim().is_empty() || s.contains('@') {
+                                Ok(())
+                            } else {
+                                Err("not an email address")
+                            }
                         })
                         .interact_text()?;
                     if !Confirm::with_theme(self.theme)
@@ -590,14 +763,20 @@ impl Form<'_> {
                 }
                 1 => {
                     let (cert_d, key_d) = match &d.tls {
-                        Tls::Files { cert, key } => (cert.display().to_string(), key.display().to_string()),
+                        Tls::Files { cert, key } => {
+                            (cert.display().to_string(), key.display().to_string())
+                        }
                         _ => (String::new(), String::new()),
                     };
                     let cert = self.existing_file("Certificate (full chain, PEM)", cert_d)?;
                     let key = self.existing_file("Private key (PEM)", key_d)?;
                     match proxy {
-                        Proxy::Haproxy => say("HAProxy needs these in one file, so init combines them. Rerun init after you replace them."),
-                        Proxy::Caddy => say("Caddy can't read root's files, so init gives it copies. Rerun init after you replace them."),
+                        Proxy::Haproxy => say(
+                            "HAProxy needs these in one file, so init combines them. Rerun init after you replace them.",
+                        ),
+                        Proxy::Caddy => say(
+                            "Caddy can't read root's files, so init gives it copies. Rerun init after you replace them.",
+                        ),
                         _ => {}
                     }
                     return Ok(Some(Tls::Files { cert, key }));
@@ -609,20 +788,22 @@ impl Form<'_> {
 
     fn existing_file(&self, prompt: &str, default: String) -> anyhow::Result<PathBuf> {
         let staging = self.staging;
-        let mut input = Input::<String>::with_theme(self.theme).with_prompt(prompt).validate_with(move |s: &String| {
-            let p = Path::new(s.trim());
-            if !p.is_absolute() {
-                return Err("needs an absolute path".to_string());
-            }
-            match fs::metadata(p) {
-                Ok(m) if m.is_file() => Ok(()),
-                Ok(_) => Err("not a file".into()),
-                // Fine: root will read it (e.g. under /etc/letsencrypt).
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-                Err(_) if staging => Ok(()),
-                Err(e) => Err(e.to_string()),
-            }
-        });
+        let mut input = Input::<String>::with_theme(self.theme)
+            .with_prompt(prompt)
+            .validate_with(move |s: &String| {
+                let p = Path::new(s.trim());
+                if !p.is_absolute() {
+                    return Err("needs an absolute path".to_string());
+                }
+                match fs::metadata(p) {
+                    Ok(m) if m.is_file() => Ok(()),
+                    Ok(_) => Err("not a file".into()),
+                    // Fine: root will read it (e.g. under /etc/letsencrypt).
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+                    Err(_) if staging => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                }
+            });
         if !default.is_empty() {
             input = input.default(default);
         }
@@ -633,7 +814,13 @@ impl Form<'_> {
         let s: String = Input::with_theme(self.theme)
             .with_prompt(prompt)
             .default(default.display().to_string())
-            .validate_with(|s: &String| if Path::new(s.trim()).is_absolute() { Ok(()) } else { Err("needs an absolute path") })
+            .validate_with(|s: &String| {
+                if Path::new(s.trim()).is_absolute() {
+                    Ok(())
+                } else {
+                    Err("needs an absolute path")
+                }
+            })
             .interact_text()?;
         Ok(PathBuf::from(s.trim()))
     }
@@ -642,14 +829,29 @@ impl Form<'_> {
         eprintln!("\nThe default host owns parties created from the command line.");
         let name: String = Input::with_theme(self.theme)
             .with_prompt("Default host's name")
-            .validate_with(|s: &String| if s.trim().is_empty() { Err("can't be empty") } else { Ok(()) })
+            .validate_with(|s: &String| {
+                if s.trim().is_empty() {
+                    Err("can't be empty")
+                } else {
+                    Ok(())
+                }
+            })
             .interact_text()?;
         let email: String = Input::with_theme(self.theme)
             .with_prompt("Their email (optional)")
             .allow_empty(true)
-            .validate_with(|s: &String| if s.trim().is_empty() || s.contains('@') { Ok(()) } else { Err("not an email address") })
+            .validate_with(|s: &String| {
+                if s.trim().is_empty() || s.contains('@') {
+                    Ok(())
+                } else {
+                    Err("not an email address")
+                }
+            })
             .interact_text()?;
-        Ok(NewHost { name: name.trim().into(), email: Some(email.trim().to_lowercase()).filter(|e| !e.is_empty()) })
+        Ok(NewHost {
+            name: name.trim().into(),
+            email: Some(email.trim().to_lowercase()).filter(|e| !e.is_empty()),
+        })
     }
 }
 
@@ -659,22 +861,40 @@ impl Form<'_> {
 fn answers_from_file(
     path: &Path,
     defaults: &Answers,
-) -> anyhow::Result<(Answers, Option<NewHost>, bool, Option<String>, Option<String>)> {
+) -> anyhow::Result<(
+    Answers,
+    Option<NewHost>,
+    bool,
+    Option<String>,
+    Option<String>,
+)> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let serde_json::Value::Object(mut given) = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+    let serde_json::Value::Object(mut given) =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
     else {
         bail!("{} should hold a JSON object", path.display());
     };
     let host: Option<NewHost> = match given.remove("default_host") {
-        Some(v) => Some(serde_json::from_value(v).context("default_host needs a \"name\" (and optionally \"email\")")?),
+        Some(v) => Some(
+            serde_json::from_value(v)
+                .context("default_host needs a \"name\" (and optionally \"email\")")?,
+        ),
         None => None,
     };
     let smtp_password = match given.remove("smtp_password") {
-        Some(v) => Some(v.as_str().context("smtp_password should be a string")?.to_string()),
+        Some(v) => Some(
+            v.as_str()
+                .context("smtp_password should be a string")?
+                .to_string(),
+        ),
         None => None,
     };
     let test_email = match given.remove("test_email") {
-        Some(v) => Some(v.as_str().context("test_email should be a string")?.to_string()),
+        Some(v) => Some(
+            v.as_str()
+                .context("test_email should be a string")?
+                .to_string(),
+        ),
         None => None,
     };
     let start = match given.remove("start") {
@@ -682,14 +902,21 @@ fn answers_from_file(
         None => true,
     };
     let listen_given = given.contains_key("listen");
-    let serde_json::Value::Object(mut merged) = serde_json::to_value(defaults)? else { unreachable!() };
+    let serde_json::Value::Object(mut merged) = serde_json::to_value(defaults)? else {
+        unreachable!()
+    };
     merged.extend(given);
     let mut a: Answers = serde_json::from_value(serde_json::Value::Object(merged))
         .with_context(|| format!("reading the answers in {}", path.display()))?;
     a.public_url = a.public_url.trim().trim_end_matches('/').to_string();
     // A proxy reaches party-time on loopback; without one, guests do.
     if !listen_given {
-        a.listen = if a.proxy == Proxy::None { "0.0.0.0:6565" } else { "127.0.0.1:6565" }.into();
+        a.listen = if a.proxy == Proxy::None {
+            "0.0.0.0:6565"
+        } else {
+            "127.0.0.1:6565"
+        }
+        .into();
     }
     check_url(&a.public_url, a.tls.https()).map_err(|e| anyhow::anyhow!("public_url {}", e))?;
     if a.proxy == Proxy::None && a.tls != Tls::None {
@@ -702,13 +929,16 @@ fn answers_from_file(
         bail!("Caddy gets its own certificates; use tls mode \"auto\"");
     }
     crate::parse_grace(&a.rsvp_grace).map_err(|e| anyhow::anyhow!("rsvp_grace: {e}"))?;
-    a.listen.parse::<SocketAddr>().map_err(|_| anyhow::anyhow!("listen should be an address like 127.0.0.1:6565"))?;
+    a.listen
+        .parse::<SocketAddr>()
+        .map_err(|_| anyhow::anyhow!("listen should be an address like 127.0.0.1:6565"))?;
     if let Some(tz) = &a.timezone {
         jiff::tz::TimeZone::get(tz).with_context(|| format!("unknown time zone {tz:?}"))?;
     }
     check_user(&a.service_user).map_err(|e| anyhow::anyhow!("service_user: {e}"))?;
     if a.email.transport != Transport::Off {
-        check_mailbox(a.email.from.as_deref().unwrap_or("")).map_err(|e| anyhow::anyhow!("email.from: {e}"))?;
+        check_mailbox(a.email.from.as_deref().unwrap_or(""))
+            .map_err(|e| anyhow::anyhow!("email.from: {e}"))?;
     }
     Ok((a, host, start, smtp_password, test_email))
 }
@@ -726,17 +956,29 @@ fn print_summary(plan: &Plan) {
         ("party-time listens on", a.listen.clone()),
         ("Time zone", a.timezone.clone().unwrap_or_default()),
         ("RSVPs stay open", format!("{} after a party", a.rsvp_grace)),
-        ("Guests can ask to host", if a.host_requests { "yes" } else { "no" }.to_string()),
-        ("Passkeys", if a.passkeys { "on" } else { "off" }.to_string()),
-        ("Personal links work", match (a.email.transport, a.link_days) {
-            (Transport::Off, _) | (_, 0) => "forever".to_string(),
-            (_, 1) => "until unused for 1 day".to_string(),
-            (_, n) => format!("until unused for {n} days"),
-        }),
+        (
+            "Guests can ask to host",
+            if a.host_requests { "yes" } else { "no" }.to_string(),
+        ),
+        (
+            "Passkeys",
+            if a.passkeys { "on" } else { "off" }.to_string(),
+        ),
+        (
+            "Personal links work",
+            match (a.email.transport, a.link_days) {
+                (Transport::Off, _) | (_, 0) => "forever".to_string(),
+                (_, 1) => "until unused for 1 day".to_string(),
+                (_, n) => format!("until unused for {n} days"),
+            },
+        ),
         ("Binaries", a.prefix.join("bin").display().to_string()),
         ("Templates", a.app_dir.join("public").display().to_string()),
         ("Database", a.db().display().to_string()),
-        ("Settings", a.config_dir.join("party-time.env").display().to_string()),
+        (
+            "Settings",
+            a.config_dir.join("party-time.env").display().to_string(),
+        ),
         ("Service user", a.service_user.clone()),
         ("Outgoing email", a.email.describe()),
     ]);
@@ -769,27 +1011,52 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
         say(&format!("Creating system user {}", a.service_user));
         sh(
             "useradd",
-            &["--system", "--home-dir", &a.data_dir.display().to_string(), "--no-create-home", "--shell", "/usr/sbin/nologin", &a.service_user],
+            &[
+                "--system",
+                "--home-dir",
+                &a.data_dir.display().to_string(),
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                &a.service_user,
+            ],
         )?;
     }
-    let owner = if live { Some(files::Owner::lookup(&a.service_user)?) } else { None };
+    let owner = if live {
+        Some(files::Owner::lookup(&a.service_user)?)
+    } else {
+        None
+    };
 
     let bin = a.prefix.join("bin");
     say(&format!("Installing party-time into {}", fs.show(&bin)));
     fs.mkdir(&bin, 0o755)?;
     fs.install_binary(&plan.binary, &bin.join("party-time"))?;
-    fs.write(&bin.join("party-admin"), files::render("party-admin", &files::context(a))?.as_bytes(), 0o755)?;
+    fs.write(
+        &bin.join("party-admin"),
+        files::render("party-admin", &files::context(a))?.as_bytes(),
+        0o755,
+    )?;
     // Older versions shipped DuckDB as a separate library; it's built in now.
-    for old in [a.prefix.join("lib/libduckdb.so"), PathBuf::from("/etc/ld.so.conf.d/party-time.conf")] {
+    for old in [
+        a.prefix.join("lib/libduckdb.so"),
+        PathBuf::from("/etc/ld.so.conf.d/party-time.conf"),
+    ] {
         if fs.remove_if_exists(&old)? {
-            say(&format!("Removed the old {} (DuckDB is built in now)", fs.show(&old)));
+            say(&format!(
+                "Removed the old {} (DuckDB is built in now)",
+                fs.show(&old)
+            ));
             if live {
                 let _ = sh("ldconfig", &[]);
             }
         }
     }
 
-    say(&format!("Installing templates and stylesheets into {}", fs.show(&a.app_dir)));
+    say(&format!(
+        "Installing templates and stylesheets into {}",
+        fs.show(&a.app_dir)
+    ));
     fs.mkdir(&a.app_dir, 0o755)?;
     fs.replace_dir(&plan.source.join("public"), &a.app_dir.join("public"))?;
 
@@ -804,7 +1071,10 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
     let smtp_auth = a.email.transport == Transport::Smtp && a.email.smtp_username.is_some();
     match (&plan.smtp_password, smtp_auth) {
         (Some(p), true) => {
-            say(&format!("Saving the SMTP password to {}", fs.show(&password_file)));
+            say(&format!(
+                "Saving the SMTP password to {}",
+                fs.show(&password_file)
+            ));
             fs.write(&password_file, format!("{p}\n").as_bytes(), 0o640)?;
             if let Some(o) = &owner {
                 o.chgrp(&password_file)?;
@@ -829,7 +1099,11 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
         Some(text) => text,
         None => files::render("party-time.env", &files::context(a))?,
     };
-    fs.write(&env_path, files::set_env(&base, &env_settings(a)).as_bytes(), 0o640)?;
+    fs.write(
+        &env_path,
+        files::set_env(&base, &env_settings(a)).as_bytes(),
+        0o640,
+    )?;
     if let Some(o) = &owner {
         o.chgrp(&env_path)?;
     }
@@ -837,7 +1111,11 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
     let unit = PathBuf::from("/etc/systemd/system/party-time.service");
     say("Installing the systemd unit");
     fs.mkdir(unit.parent().unwrap(), 0o755)?;
-    fs.write(&unit, files::render("party-time.service", &files::context(a))?.as_bytes(), 0o644)?;
+    fs.write(
+        &unit,
+        files::render("party-time.service", &files::context(a))?.as_bytes(),
+        0o644,
+    )?;
     if live {
         sh("systemctl", &["daemon-reload"])?;
     }
@@ -847,25 +1125,46 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
         (_, false) => {}
         (Some(h), true) if !db.exists() => {
             say("Setting up the database");
-            crate::init(&db, &a.public_url, party::data::HostSpec::New { name: h.name.clone(), email: h.email.clone() })?;
+            crate::init(
+                &db,
+                &a.public_url,
+                party::data::HostSpec::New {
+                    name: h.name.clone(),
+                    email: h.email.clone(),
+                },
+            )?;
             if let Some(o) = &owner {
                 o.chown_tree(&a.data_dir, 0o600)?;
             }
         }
-        (Some(_), true) => say(&format!("{} already exists; kept it as it is", db.display())),
+        (Some(_), true) => say(&format!(
+            "{} already exists; kept it as it is",
+            db.display()
+        )),
         (None, true) if !db.exists() && io::stdin().is_terminal() && io::stderr().is_terminal() => {
             say(&format!("There's no database at {} yet", db.display()));
             let theme = ColorfulTheme::default();
-            let h = Form { theme: &theme, staging: false }.default_host()?;
+            let h = Form {
+                theme: &theme,
+                staging: false,
+            }
+            .default_host()?;
             say("Setting up the database");
-            crate::init(&db, &a.public_url, party::data::HostSpec::New { name: h.name, email: h.email })?;
+            crate::init(
+                &db,
+                &a.public_url,
+                party::data::HostSpec::New {
+                    name: h.name,
+                    email: h.email,
+                },
+            )?;
             if let Some(o) = &owner {
                 o.chown_tree(&a.data_dir, 0o600)?;
             }
         }
-        (None, true) if !db.exists() => {
-            say("There's no database yet. Create it with: party-admin init --name \"Your Name\" --email you@example.com")
-        }
+        (None, true) if !db.exists() => say(
+            "There's no database yet. Create it with: party-admin init --name \"Your Name\" --email you@example.com",
+        ),
         (None, true) => {}
     }
 
@@ -886,16 +1185,27 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
         eprintln!("warning: {} wasn't set up: {e:#}", a.proxy.label());
     }
 
-    if let Some(to) = plan.test_email.as_deref().filter(|_| live && a.email.transport != Transport::Off) {
+    if let Some(to) = plan
+        .test_email
+        .as_deref()
+        .filter(|_| live && a.email.transport != Transport::Off)
+    {
         send_test_email(a, &fs, to);
     }
 
     let answers_path = a.config_dir.join(ANSWERS_FILE);
-    fs.write(&answers_path, (serde_json::to_string_pretty(a)? + "\n").as_bytes(), 0o644)?;
+    fs.write(
+        &answers_path,
+        (serde_json::to_string_pretty(a)? + "\n").as_bytes(),
+        0o644,
+    )?;
 
     eprintln!();
     if !live {
-        say(&format!("Staged under {}", plan.root.as_ref().unwrap().display()));
+        say(&format!(
+            "Staged under {}",
+            plan.root.as_ref().unwrap().display()
+        ));
         return Ok(());
     }
     let ports = match (a.proxy, a.tls.https()) {
@@ -903,10 +1213,18 @@ fn apply(plan: &Plan) -> anyhow::Result<()> {
         (_, true) => "80 and 443".into(),
         (_, false) => "80".into(),
     };
-    say(&format!("Done. Guests reach the site at {}; open port {ports} in the firewall.", a.public_url));
-    say("Manage it with party-admin, e.g. `party-admin guest list`. Rerun `party-time init` to upgrade or change answers.");
+    say(&format!(
+        "Done. Guests reach the site at {}; open port {ports} in the firewall.",
+        a.public_url
+    ));
+    say(
+        "Manage it with party-admin, e.g. `party-admin guest list`. Rerun `party-time init` to upgrade or change answers.",
+    );
     if proxy_result.is_err() {
-        bail!("party-time is installed, but {} isn't set up (see the warning above)", a.proxy.label());
+        bail!(
+            "party-time is installed, but {} isn't set up (see the warning above)",
+            a.proxy.label()
+        );
     }
     Ok(())
 }
@@ -937,19 +1255,29 @@ fn preflight(plan: &Plan) -> anyhow::Result<()> {
     let a = &plan.answers;
     let e = &a.email;
     if e.transport != Transport::Off {
-        check_mailbox(e.from.as_deref().unwrap_or("")).map_err(|m| anyhow::anyhow!("the From address: {m}"))?;
+        check_mailbox(e.from.as_deref().unwrap_or(""))
+            .map_err(|m| anyhow::anyhow!("the From address: {m}"))?;
     }
     if e.transport == Transport::Smtp {
         if e.smtp_host.as_deref().is_none_or(|h| h.trim().is_empty()) {
             bail!("outgoing email needs an SMTP server");
         }
         let target = files::Target::new(plan.root.clone());
-        if e.smtp_username.is_some() && plan.smtp_password.is_none() && !target.at(&a.smtp_password_file()).exists() {
-            bail!("the SMTP username needs a password (there's no saved one in {})", a.smtp_password_file().display());
+        if e.smtp_username.is_some()
+            && plan.smtp_password.is_none()
+            && !target.at(&a.smtp_password_file()).exists()
+        {
+            bail!(
+                "the SMTP username needs a password (there's no saved one in {})",
+                a.smtp_password_file().display()
+            );
         }
     }
     if !plan.source.join("public/templates").is_dir() {
-        bail!("no public/templates next to the binary in {}", plan.source.display());
+        bail!(
+            "no public/templates next to the binary in {}",
+            plan.source.display()
+        );
     }
     if plan.root.is_some() {
         return Ok(());
@@ -960,7 +1288,11 @@ fn preflight(plan: &Plan) -> anyhow::Result<()> {
         }
     }
     if a.proxy.installed() == Some(false) {
-        bail!("{} isn't installed (e.g. `sudo apt install {}`)", a.proxy.label(), a.proxy.package());
+        bail!(
+            "{} isn't installed (e.g. `sudo apt install {}`)",
+            a.proxy.label(),
+            a.proxy.package()
+        );
     }
     match &a.tls {
         Tls::Certbot { .. } if proxy::find_command("certbot").is_none() => {
@@ -983,15 +1315,40 @@ fn env_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
         ("PARTY_PUBLIC_URL", Some(a.public_url.clone())),
         ("PARTY_TZ", a.timezone.clone()),
         ("PARTY_RSVP_GRACE", Some(a.rsvp_grace.clone())),
-        ("PARTY_HOST_REQUESTS", Some(if a.host_requests { "on" } else { "off" }.to_string())),
-        ("PARTY_PASSKEYS", Some(if a.passkeys { "on" } else { "off" }.to_string())),
+        (
+            "PARTY_HOST_REQUESTS",
+            Some(if a.host_requests { "on" } else { "off" }.to_string()),
+        ),
+        (
+            "PARTY_PASSKEYS",
+            Some(if a.passkeys { "on" } else { "off" }.to_string()),
+        ),
         // What applies: links can't expire without email to sign in by.
-        ("PARTY_LINK_DAYS", Some(if a.email.transport == Transport::Off { 0 } else { a.link_days }.to_string())),
+        (
+            "PARTY_LINK_DAYS",
+            Some(
+                if a.email.transport == Transport::Off {
+                    0
+                } else {
+                    a.link_days
+                }
+                .to_string(),
+            ),
+        ),
         ("PARTY_LISTEN", Some(a.listen.clone())),
-        ("PARTY_ADMIN_LISTEN", Some(format!("127.0.0.1:{}", a.admin_port))),
-        ("PARTY_ADMIN_URL", Some(format!("http://127.0.0.1:{}", a.admin_port))),
+        (
+            "PARTY_ADMIN_LISTEN",
+            Some(format!("127.0.0.1:{}", a.admin_port)),
+        ),
+        (
+            "PARTY_ADMIN_URL",
+            Some(format!("http://127.0.0.1:{}", a.admin_port)),
+        ),
         ("PARTY_DB", Some(a.db().display().to_string())),
-        ("PARTY_ADMIN_TOKEN_FILE", Some(a.data_dir.join("admin.token").display().to_string())),
+        (
+            "PARTY_ADMIN_TOKEN_FILE",
+            Some(a.data_dir.join("admin.token").display().to_string()),
+        ),
     ]
     .into_iter()
     .chain(email_settings(a))
@@ -1006,17 +1363,33 @@ fn email_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
     let smtp = e.transport == Transport::Smtp;
     vec![
         ("PARTY_EMAIL", Some(e.transport.as_str().to_string())),
-        ("PARTY_EMAIL_FROM", e.from.as_deref().filter(|_| on).map(env_quote)),
-        ("PARTY_EMAIL_REPLY_TO", e.reply_to.as_deref().filter(|_| on).map(env_quote)),
+        (
+            "PARTY_EMAIL_FROM",
+            e.from.as_deref().filter(|_| on).map(env_quote),
+        ),
+        (
+            "PARTY_EMAIL_REPLY_TO",
+            e.reply_to.as_deref().filter(|_| on).map(env_quote),
+        ),
         ("PARTY_SMTP_HOST", e.smtp_host.clone().filter(|_| smtp)),
         ("PARTY_SMTP_PORT", smtp.then(|| e.port().to_string())),
-        ("PARTY_SMTP_SECURITY", smtp.then(|| e.smtp_security.as_str().to_string())),
-        ("PARTY_SMTP_USERNAME", e.smtp_username.as_deref().filter(|_| smtp).map(env_quote)),
+        (
+            "PARTY_SMTP_SECURITY",
+            smtp.then(|| e.smtp_security.as_str().to_string()),
+        ),
+        (
+            "PARTY_SMTP_USERNAME",
+            e.smtp_username.as_deref().filter(|_| smtp).map(env_quote),
+        ),
         (
             "PARTY_SMTP_PASSWORD_FILE",
-            (smtp && e.smtp_username.is_some()).then(|| a.smtp_password_file().display().to_string()),
+            (smtp && e.smtp_username.is_some())
+                .then(|| a.smtp_password_file().display().to_string()),
         ),
-        ("PARTY_EMAIL_DIR", (e.transport == Transport::File).then(|| a.email_dir().display().to_string())),
+        (
+            "PARTY_EMAIL_DIR",
+            (e.transport == Transport::File).then(|| a.email_dir().display().to_string()),
+        ),
     ]
 }
 
@@ -1024,10 +1397,18 @@ fn email_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
 /// party-admin) read: "Parties <parties@example.com>" would otherwise be a
 /// shell redirect.
 fn env_quote(v: &str) -> String {
-    if v.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-:/".contains(&b)) {
+    if v.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"@._+-:/".contains(&b))
+    {
         v.to_string()
     } else {
-        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+        format!(
+            "\"{}\"",
+            v.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
+        )
     }
 }
 
@@ -1045,7 +1426,12 @@ fn fresh_answers() -> Answers {
     };
     Answers {
         public_url: default_url(proxy, &tls),
-        listen: if proxy == Proxy::None { "0.0.0.0:6565" } else { "127.0.0.1:6565" }.into(),
+        listen: if proxy == Proxy::None {
+            "0.0.0.0:6565"
+        } else {
+            "127.0.0.1:6565"
+        }
+        .into(),
         proxy,
         tls,
         timezone: system_timezone(),
@@ -1095,7 +1481,10 @@ fn previous_answers(config_dir: &Path, target: &files::Target) -> (Option<Answer
     };
     let env = files::parse_env(&text);
     let mut a = fresh_answers();
-    if let Some(v) = env.get("PARTY_PUBLIC_URL").filter(|v| url_host(v).is_some()) {
+    if let Some(v) = env
+        .get("PARTY_PUBLIC_URL")
+        .filter(|v| url_host(v).is_some())
+    {
         a.public_url = v.clone();
     }
     a.timezone = env.get("PARTY_TZ").cloned().or(a.timezone);
@@ -1103,27 +1492,46 @@ fn previous_answers(config_dir: &Path, target: &files::Target) -> (Option<Answer
         a.rsvp_grace = v.clone();
     }
     // Before PARTY_LINK_DAYS existed, links were permanent: keep them so.
-    a.link_days = env.get("PARTY_LINK_DAYS").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    a.link_days = env
+        .get("PARTY_LINK_DAYS")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
     if let Some(v) = env.get("PARTY_HOST_REQUESTS") {
-        a.host_requests = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1");
+        a.host_requests = matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "on" | "yes" | "true" | "1"
+        );
     }
     // Before PARTY_PASSKEYS existed the server didn't have them; they're on
     // by default now, where browsers allow them.
     a.passkeys = match env.get("PARTY_PASSKEYS") {
-        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1"),
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "on" | "yes" | "true" | "1"
+        ),
         None => a.public_url.starts_with("https://"),
     };
     if let Some(v) = env.get("PARTY_LISTEN") {
         a.listen = v.clone();
     }
-    if let Some(port) = env.get("PARTY_ADMIN_LISTEN").and_then(|v| v.parse::<SocketAddr>().ok()).map(|s| s.port()) {
+    if let Some(port) = env
+        .get("PARTY_ADMIN_LISTEN")
+        .and_then(|v| v.parse::<SocketAddr>().ok())
+        .map(|s| s.port())
+    {
         a.admin_port = port;
     }
-    if let Some(dir) = env.get("PARTY_DB").and_then(|v| Path::new(v).parent().map(Path::to_path_buf)) {
+    if let Some(dir) = env
+        .get("PARTY_DB")
+        .and_then(|v| Path::new(v).parent().map(Path::to_path_buf))
+    {
         a.data_dir = dir;
     }
     a.config_dir = config_dir.to_path_buf();
-    notes.push(format!("Starting from the settings in {}.", env_path.display()));
+    notes.push(format!(
+        "Starting from the settings in {}.",
+        env_path.display()
+    ));
     (Some(a), notes)
 }
 
@@ -1137,8 +1545,15 @@ fn default_url(proxy: Proxy, tls: &Tls) -> String {
 }
 
 fn system_hostname() -> Option<String> {
-    let out = Command::new("hostname").arg("-f").output().ok().filter(|o| o.status.success())?;
-    let name = String::from_utf8(out.stdout).ok()?.trim().to_ascii_lowercase();
+    let out = Command::new("hostname")
+        .arg("-f")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let name = String::from_utf8(out.stdout)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
     valid_host(&name).then_some(name)
 }
 
@@ -1150,7 +1565,10 @@ fn system_timezone() -> Option<String> {
 
 /// The host name in an http(s) URL, lowercased.
 pub fn url_host(url: &str) -> Option<String> {
-    let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://"))?;
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let host = authority.split(':').next()?.to_ascii_lowercase();
     valid_host(&host).then_some(host)
@@ -1159,7 +1577,8 @@ pub fn url_host(url: &str) -> Option<String> {
 fn valid_host(h: &str) -> bool {
     !h.is_empty()
         && h.len() <= 253
-        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && h.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
         && !h.starts_with(['.', '-'])
         && !h.ends_with(['.', '-'])
 }
@@ -1176,14 +1595,22 @@ fn check_url(s: &str, needs_https: bool) -> Result<(), String> {
 }
 
 fn check_mailbox(s: &str) -> Result<(), &'static str> {
-    s.trim().parse::<lettre::message::Mailbox>().map(|_| ()).map_err(|_| "an address like you@example.com or \"Name <you@example.com>\"")
+    s.trim()
+        .parse::<lettre::message::Mailbox>()
+        .map(|_| ())
+        .map_err(|_| "an address like you@example.com or \"Name <you@example.com>\"")
 }
 
 fn check_user(s: &str) -> Result<(), &'static str> {
     let ok = s.len() <= 32
         && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-    if ok { Ok(()) } else { Err("lowercase letters, digits, _ and -, starting with a letter") }
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err("lowercase letters, digits, _ and -, starting with a letter")
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -1208,7 +1635,9 @@ fn db_state(db: &Path) -> DbState {
 /// the checkout root for target/{debug,release}/party-time, or else the
 /// installed copy (rerunning init from the installed binary).
 fn find_source(binary: &Path, installed: Option<&Path>) -> anyhow::Result<PathBuf> {
-    let binary = binary.canonicalize().unwrap_or_else(|_| binary.to_path_buf());
+    let binary = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
     for dir in binary.ancestors().skip(1).take(3).chain(installed) {
         if dir.join("public/templates").is_dir() {
             return Ok(dir.to_path_buf());
@@ -1228,7 +1657,12 @@ fn db_state_checked(db: &Path, staging: bool) -> DbState {
     match db_state(db) {
         DbState::Unknown if !staging && !is_root() => {
             say(&format!("Checking for {} with sudo", db.display()));
-            match Command::new("sudo").arg("--").args(["test", "-e"]).arg(db).status() {
+            match Command::new("sudo")
+                .arg("--")
+                .args(["test", "-e"])
+                .arg(db)
+                .status()
+            {
                 Ok(s) if s.success() => DbState::Exists,
                 Ok(s) if s.code() == Some(1) => DbState::Missing,
                 _ => DbState::Unknown,
@@ -1239,15 +1673,25 @@ fn db_state_checked(db: &Path, staging: bool) -> DbState {
 }
 
 fn is_root() -> bool {
-    Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.trim_ascii() == b"0")
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"0")
 }
 
 fn user_exists(name: &str) -> bool {
-    Command::new("id").arg("-u").arg(name).output().is_ok_and(|o| o.status.success())
+    Command::new("id")
+        .arg("-u")
+        .arg(name)
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 pub(crate) fn systemctl_active(unit: &str) -> bool {
-    Command::new("systemctl").args(["is-active", "--quiet", unit]).status().is_ok_and(|s| s.success())
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub(crate) fn say(msg: &str) {
@@ -1256,7 +1700,10 @@ pub(crate) fn say(msg: &str) {
 
 /// Runs a command with its output shown, failing if it fails.
 pub(crate) fn sh(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new(cmd).args(args).status().with_context(|| format!("running {cmd}"))?;
+    let status = Command::new(cmd)
+        .args(args)
+        .status()
+        .with_context(|| format!("running {cmd}"))?;
     if !status.success() {
         bail!("`{cmd} {}` failed ({status})", args.join(" "));
     }
@@ -1269,8 +1716,14 @@ mod tests {
 
     #[test]
     fn hosts_from_urls() {
-        assert_eq!(url_host("https://Mashton.Party/").as_deref(), Some("mashton.party"));
-        assert_eq!(url_host("http://party.example.com:6565/x?y").as_deref(), Some("party.example.com"));
+        assert_eq!(
+            url_host("https://Mashton.Party/").as_deref(),
+            Some("mashton.party")
+        );
+        assert_eq!(
+            url_host("http://party.example.com:6565/x?y").as_deref(),
+            Some("party.example.com")
+        );
         assert_eq!(url_host("ftp://party.example.com"), None);
         assert_eq!(url_host("https://"), None);
         assert_eq!(url_host("https://bad_host"), None);
@@ -1290,25 +1743,48 @@ mod tests {
     #[test]
     fn env_values_are_quoted_for_the_shell() {
         assert_eq!(env_quote("parties@example.com"), "parties@example.com");
-        assert_eq!(env_quote("Parties <parties@example.com>"), "\"Parties <parties@example.com>\"");
+        assert_eq!(
+            env_quote("Parties <parties@example.com>"),
+            "\"Parties <parties@example.com>\""
+        );
         assert_eq!(env_quote("Pat \"P\" $HOME"), "\"Pat \\\"P\\\" \\$HOME\"");
     }
 
     #[test]
     fn email_settings_comment_out_what_doesnt_apply() {
         let mut a = fresh_answers();
-        let get = |a: &Answers, k: &str| email_settings(a).into_iter().find(|(key, _)| *key == k).unwrap().1;
+        let get = |a: &Answers, k: &str| {
+            email_settings(a)
+                .into_iter()
+                .find(|(key, _)| *key == k)
+                .unwrap()
+                .1
+        };
         assert_eq!(get(&a, "PARTY_EMAIL").as_deref(), Some("off"));
         a.email.from = Some("Parties <p@example.com>".into());
-        assert_eq!(get(&a, "PARTY_EMAIL_FROM"), None, "off leaves the rest commented out");
+        assert_eq!(
+            get(&a, "PARTY_EMAIL_FROM"),
+            None,
+            "off leaves the rest commented out"
+        );
         a.email.transport = Transport::Smtp;
         a.email.smtp_host = Some("smtp.example.com".into());
         a.email.smtp_security = Security::Tls;
         assert_eq!(get(&a, "PARTY_SMTP_PORT").as_deref(), Some("465"));
-        assert_eq!(get(&a, "PARTY_EMAIL_FROM").as_deref(), Some("\"Parties <p@example.com>\""));
-        assert_eq!(get(&a, "PARTY_SMTP_PASSWORD_FILE"), None, "no username, no password");
+        assert_eq!(
+            get(&a, "PARTY_EMAIL_FROM").as_deref(),
+            Some("\"Parties <p@example.com>\"")
+        );
+        assert_eq!(
+            get(&a, "PARTY_SMTP_PASSWORD_FILE"),
+            None,
+            "no username, no password"
+        );
         a.email.smtp_username = Some("p@example.com".into());
-        assert_eq!(get(&a, "PARTY_SMTP_PASSWORD_FILE").as_deref(), Some("/etc/party-time/smtp.password"));
+        assert_eq!(
+            get(&a, "PARTY_SMTP_PASSWORD_FILE").as_deref(),
+            Some("/etc/party-time/smtp.password")
+        );
         assert_eq!(get(&a, "PARTY_EMAIL_DIR"), None);
     }
 
@@ -1324,7 +1800,10 @@ mod tests {
     fn answers_round_trip_through_json() {
         let mut a = fresh_answers();
         a.proxy = Proxy::Nginx;
-        a.tls = Tls::Files { cert: "/c.pem".into(), key: "/k.pem".into() };
+        a.tls = Tls::Files {
+            cert: "/c.pem".into(),
+            key: "/k.pem".into(),
+        };
         let back: Answers = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(back, a);
     }

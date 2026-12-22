@@ -305,7 +305,10 @@ fn backfill_feed_columns(c: &mut Connection) -> anyhow::Result<()> {
         rows.collect::<Result<_, _>>()?
     };
     for id in &missing {
-        t.execute("UPDATE guests SET feed_token = ? WHERE id = ?", params![new_token(), id])?;
+        t.execute(
+            "UPDATE guests SET feed_token = ? WHERE id = ?",
+            params![new_token(), id],
+        )?;
     }
     t.execute(
         "UPDATE invitations SET invited_at = CAST(? AS TIMESTAMP) WHERE invited_at IS NULL",
@@ -317,7 +320,10 @@ fn backfill_feed_columns(c: &mut Connection) -> anyhow::Result<()> {
     )?;
     // Calendars had the feed's address until rc4: existing subscriptions
     // keep working until the guest resets one of them.
-    t.execute("UPDATE guests SET calendar_token = feed_token WHERE calendar_token IS NULL", [])?;
+    t.execute(
+        "UPDATE guests SET calendar_token = feed_token WHERE calendar_token IS NULL",
+        [],
+    )?;
     t.commit()?;
     c.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS guests_feed_token_idx ON guests (feed_token); \
@@ -361,9 +367,12 @@ const DEFAULT_HOST_KEY: &str = "default_host_id";
 pub const CSS_KEY: &str = "css";
 
 pub fn get_setting(c: &Connection, key: &str) -> anyhow::Result<Option<String>> {
-    Ok(c
-        .query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0))
-        .optional()?)
+    Ok(
+        c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| {
+            r.get(0)
+        })
+        .optional()?,
+    )
 }
 
 pub fn set_setting(c: &Connection, key: &str, value: &str) -> anyhow::Result<()> {
@@ -421,13 +430,19 @@ pub fn initialize(c: &mut Connection, host: HostSpec) -> anyhow::Result<InitOutc
         params![DEFAULT_HOST_KEY, host.id.to_string()],
     )?;
     // The admin can always plan parties on the site too.
-    t.execute("UPDATE guests SET can_create_events = true WHERE id = ?", [host.id])?;
+    t.execute(
+        "UPDATE guests SET can_create_events = true WHERE id = ?",
+        [host.id],
+    )?;
     let orphans = hostless_events(&t)?;
     for event_id in &orphans {
         make_host(&t, *event_id, host.id)?;
     }
     t.commit()?;
-    Ok(InitOutcome::Initialized { host, events_assigned: orphans.len() })
+    Ok(InitOutcome::Initialized {
+        host,
+        events_assigned: orphans.len(),
+    })
 }
 
 const HOSTLESS_EVENTS: &str = "SELECT e.id FROM events e WHERE NOT EXISTS \
@@ -523,7 +538,11 @@ pub fn remove_host(c: &mut Connection, event_id: i64, guest_id: i64) -> anyhow::
 }
 
 fn event_exists(c: &Connection, event_id: i64) -> anyhow::Result<bool> {
-    Ok(c.query_row("SELECT count(*) > 0 FROM events WHERE id = ?", [event_id], |r| r.get(0))?)
+    Ok(c.query_row(
+        "SELECT count(*) > 0 FROM events WHERE id = ?",
+        [event_id],
+        |r| r.get(0),
+    )?)
 }
 
 fn utc_civil(ts: Timestamp) -> DateTime {
@@ -563,7 +582,11 @@ pub struct Event {
 
 /// "1 person", "3 people".
 pub fn people(n: i64) -> String {
-    if n == 1 { "1 person".into() } else { format!("{n} people") }
+    if n == 1 {
+        "1 person".into()
+    } else {
+        format!("{n} people")
+    }
 }
 
 /// How many people a guest may bring to a new event, unless its host says.
@@ -582,7 +605,11 @@ impl Event {
     /// `SECRET_WITHOUT_END` after it starts if it has no end time (late
     /// arrivals still need the door code).
     pub fn secret_until(&self) -> DateTime {
-        self.ends_at.unwrap_or_else(|| self.starts_at.checked_add(SECRET_WITHOUT_END).unwrap_or(self.starts_at))
+        self.ends_at.unwrap_or_else(|| {
+            self.starts_at
+                .checked_add(SECRET_WITHOUT_END)
+                .unwrap_or(self.starts_at)
+        })
     }
 }
 
@@ -603,18 +630,27 @@ pub struct DoorCode {
 }
 
 pub fn event_secret(c: &Connection, event_id: i64) -> anyhow::Result<DoorCode> {
-    Ok(c
-        .query_row(
-            "SELECT coalesce(secret_code, ''), coalesce(no_code, false) FROM events WHERE id = ?",
-            [event_id],
-            |r| Ok(DoorCode { code: r.get(0)?, none_needed: r.get(1)? }),
-        )
-        .optional()?
-        .unwrap_or_default())
+    Ok(c.query_row(
+        "SELECT coalesce(secret_code, ''), coalesce(no_code, false) FROM events WHERE id = ?",
+        [event_id],
+        |r| {
+            Ok(DoorCode {
+                code: r.get(0)?,
+                none_needed: r.get(1)?,
+            })
+        },
+    )
+    .optional()?
+    .unwrap_or_default())
 }
 
 /// Saves the code; `none_needed` only counts when there's no code.
-pub fn set_event_secret(c: &Connection, event_id: i64, code: &str, none_needed: bool) -> anyhow::Result<()> {
+pub fn set_event_secret(
+    c: &Connection,
+    event_id: i64,
+    code: &str,
+    none_needed: bool,
+) -> anyhow::Result<()> {
     let code = code.trim();
     c.execute(
         "UPDATE events SET secret_code = ?, no_code = ? WHERE id = ?",
@@ -715,8 +751,7 @@ impl Guest {
     }
 }
 
-const GUEST_COLS: &str =
-    "id, name, email, token, feed_token, coalesce(can_create_events, false), added_by, claimed_at IS NOT NULL, \
+const GUEST_COLS: &str = "id, name, email, token, feed_token, coalesce(can_create_events, false), added_by, claimed_at IS NOT NULL, \
      coalesce(calendar_token, feed_token)";
 /// `GUEST_COLS` for a query that aliases `guests` as `g`.
 const GUEST_COLS_G: &str = "g.id, g.name, g.email, g.token, g.feed_token, coalesce(g.can_create_events, false), \
@@ -778,7 +813,10 @@ impl Going {
     /// `viewer` counts as named ("you") whatever they chose: it's their own answer.
     pub fn from_rsvps(rsvps: &[Rsvp], viewer: i64) -> Self {
         let mut going = Going::default();
-        for r in rsvps.iter().filter(|r| r.response.as_deref() == Some("yes")) {
+        for r in rsvps
+            .iter()
+            .filter(|r| r.response.as_deref() == Some("yes"))
+        {
             going.more += r.plus_ones.max(0);
             if r.guest.id == viewer {
                 going.names.insert(0, "you".to_string());
@@ -874,13 +912,12 @@ pub fn create_event(c: &mut Connection, new: NewEventRow<'_>) -> anyhow::Result<
 }
 
 pub fn get_event(c: &Connection, id: i64) -> anyhow::Result<Option<Event>> {
-    Ok(c
-        .query_row(
-            &format!("SELECT {} FROM events e WHERE e.id = ?", event_cols()),
-            [id],
-            event_from_row,
-        )
-        .optional()?)
+    Ok(c.query_row(
+        &format!("SELECT {} FROM events e WHERE e.id = ?", event_cols()),
+        [id],
+        event_from_row,
+    )
+    .optional()?)
 }
 
 pub fn list_events(c: &mut Connection) -> anyhow::Result<Vec<Event>> {
@@ -928,29 +965,35 @@ fn create_guest_in(c: &Connection, name: &str, email: Option<&str>) -> anyhow::R
             "INSERT INTO guests (name, email, token, feed_token, calendar_token, token_issued_at) \
              VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING {GUEST_COLS}"
         ),
-        params![name, email, new_token(), new_token(), new_token(), utc_civil(crate::clock::now()).to_string()],
+        params![
+            name,
+            email,
+            new_token(),
+            new_token(),
+            new_token(),
+            utc_civil(crate::clock::now()).to_string()
+        ],
         guest_from_row,
     )?;
     Ok(CreateGuest::Created(guest))
 }
 
 pub fn get_guest(c: &Connection, id: i64) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(
-            &format!("SELECT {GUEST_COLS} FROM guests WHERE id = ?"),
-            [id],
-            guest_from_row,
-        )
-        .optional()?)
+    Ok(c.query_row(
+        &format!("SELECT {GUEST_COLS} FROM guests WHERE id = ?"),
+        [id],
+        guest_from_row,
+    )
+    .optional()?)
 }
 
 /// Every guest, with how many events they're invited to.
 pub fn list_guests(c: &mut Connection) -> anyhow::Result<Vec<(Guest, i64)>> {
-    let mut stmt = c.prepare(
-        &format!("SELECT {GUEST_COLS_G}, count(i.event_id) \
+    let mut stmt = c.prepare(&format!(
+        "SELECT {GUEST_COLS_G}, count(i.event_id) \
          FROM guests g LEFT JOIN invitations i ON i.guest_id = g.id \
-         GROUP BY ALL ORDER BY g.name, g.id"),
-    )?;
+         GROUP BY ALL ORDER BY g.name, g.id"
+    ))?;
     let rows = stmt.query_map([], |r| Ok((guest_from_row(r)?, r.get(GUEST_COL_COUNT)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -986,7 +1029,11 @@ fn invite_in(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<boo
     let inserted = c.execute(
         "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at) \
          VALUES (?, ?, CAST(? AS TIMESTAMP))",
-        params![event_id, guest_id, utc_civil(crate::clock::now()).to_string()],
+        params![
+            event_id,
+            guest_id,
+            utc_civil(crate::clock::now()).to_string()
+        ],
     )?;
     Ok(inserted == 1)
 }
@@ -1057,7 +1104,8 @@ pub fn host_invite(
         let (guest, created) = match existing {
             Some(g) => (g, false),
             None => {
-                let Some(name) = row.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+                let Some(name) = row.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                else {
                     return Ok(HostInviteOutcome::Rejected(format!(
                         "Line {}: {} isn't on the site yet, so add their name too, like \"Their Name <{}>\".",
                         row.line, row.email, row.email
@@ -1066,7 +1114,9 @@ pub fn host_invite(
                 match create_guest_in(&t, name, Some(&row.email))? {
                     CreateGuest::Created(g) => {
                         let g = t.query_row(
-                            &format!("UPDATE guests SET added_by = ? WHERE id = ? RETURNING {GUEST_COLS}"),
+                            &format!(
+                                "UPDATE guests SET added_by = ? WHERE id = ? RETURNING {GUEST_COLS}"
+                            ),
                             params![host_id, g.id],
                             guest_from_row,
                         )?;
@@ -1079,9 +1129,18 @@ pub fn host_invite(
         let inserted = t.execute(
             "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at, invited_by) \
              VALUES (?, ?, CAST(? AS TIMESTAMP), ?)",
-            params![event_id, guest.id, utc_civil(crate::clock::now()).to_string(), host_id],
+            params![
+                event_id,
+                guest.id,
+                utc_civil(crate::clock::now()).to_string(),
+                host_id
+            ],
         )?;
-        done.push(HostInvited { guest, created, already_invited: inserted == 0 });
+        done.push(HostInvited {
+            guest,
+            created,
+            already_invited: inserted == 0,
+        });
     }
     t.commit()?;
     Ok(HostInviteOutcome::Done(done))
@@ -1099,7 +1158,11 @@ pub struct HostedParty {
 
 /// The other parties `host_id` hosted, newest first, that have guests not
 /// yet invited to `event_id`.
-pub fn hosted_parties(c: &Connection, host_id: i64, event_id: i64) -> anyhow::Result<Vec<HostedParty>> {
+pub fn hosted_parties(
+    c: &Connection,
+    host_id: i64,
+    event_id: i64,
+) -> anyhow::Result<Vec<HostedParty>> {
     let mut stmt = c.prepare(&format!(
         "SELECT e.id, e.title, strftime(e.starts_at, {SQL_ISO}), \
             (SELECT count(*) FROM invitations g WHERE g.event_id = e.id AND NOT coalesce(g.host, false) \
@@ -1142,7 +1205,8 @@ pub fn host_invite_from(
             "SELECT guest_id FROM invitations WHERE event_id = ? AND NOT coalesce(host, false) \
                AND (NOT ? OR response = 'yes') ORDER BY guest_id",
         )?;
-        stmt.query_map(params![from_event, only_yes], |r| r.get(0))?.collect::<Result<_, _>>()?
+        stmt.query_map(params![from_event, only_yes], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
     };
     host_invite_ids(c, event_id, host_id, &ids, now)
 }
@@ -1174,13 +1238,24 @@ fn host_invite_ids(
     }
     let mut done = Vec::with_capacity(ids.len());
     for &id in ids {
-        let Some(guest) = get_guest(&t, id)? else { continue };
+        let Some(guest) = get_guest(&t, id)? else {
+            continue;
+        };
         let inserted = t.execute(
             "INSERT OR IGNORE INTO invitations (event_id, guest_id, invited_at, invited_by) \
              VALUES (?, ?, CAST(? AS TIMESTAMP), ?)",
-            params![event_id, guest.id, utc_civil(crate::clock::now()).to_string(), host_id],
+            params![
+                event_id,
+                guest.id,
+                utc_civil(crate::clock::now()).to_string(),
+                host_id
+            ],
         )?;
-        done.push(HostInvited { guest, created: false, already_invited: inserted == 0 });
+        done.push(HostInvited {
+            guest,
+            created: false,
+            already_invited: inserted == 0,
+        });
     }
     t.commit()?;
     Ok(HostInviteOutcome::Done(done))
@@ -1253,11 +1328,19 @@ pub fn import_guests(
         let found = if let Some(id) = row.guest_id {
             match get_guest(&t, id)? {
                 Some(g) => Some((g, Matched::ById)),
-                None => return Ok(ImportOutcome::Rejected(format!("line {line}: no guest with id {id}"))),
+                None => {
+                    return Ok(ImportOutcome::Rejected(format!(
+                        "line {line}: no guest with id {id}"
+                    )));
+                }
             }
         } else if let Some(g) = match &row.email {
             Some(email) => t
-                .query_row(&format!("SELECT {GUEST_COLS} FROM guests WHERE email = ?"), [email], guest_from_row)
+                .query_row(
+                    &format!("SELECT {GUEST_COLS} FROM guests WHERE email = ?"),
+                    [email],
+                    guest_from_row,
+                )
                 .optional()?,
             None => None,
         } {
@@ -1266,7 +1349,9 @@ pub fn import_guests(
             let mut stmt = t.prepare(&format!(
                 "SELECT {GUEST_COLS} FROM guests WHERE lower(trim(name)) = lower(trim(?)) ORDER BY id LIMIT 2"
             ))?;
-            let same: Vec<Guest> = stmt.query_map([&row.name], guest_from_row)?.collect::<Result<_, _>>()?;
+            let same: Vec<Guest> = stmt
+                .query_map([&row.name], guest_from_row)?
+                .collect::<Result<_, _>>()?;
             match same.len() {
                 0 => None,
                 1 => same.into_iter().next().map(|g| (g, Matched::ByName)),
@@ -1284,7 +1369,9 @@ pub fn import_guests(
             Some(found) => found,
             None => {
                 if row.name.trim().is_empty() {
-                    return Ok(ImportOutcome::Rejected(format!("line {line}: a new guest needs a name")));
+                    return Ok(ImportOutcome::Rejected(format!(
+                        "line {line}: a new guest needs a name"
+                    )));
                 }
                 match create_guest_in(&t, row.name.trim(), row.email.as_deref())? {
                     CreateGuest::Created(g) => (g, Matched::Created),
@@ -1317,20 +1404,24 @@ pub fn import_guests(
                 }
             }
         };
-        done.push(ImportedGuest { line, guest, matched, invited });
+        done.push(ImportedGuest {
+            line,
+            guest,
+            matched,
+            invited,
+        });
     }
     t.commit()?;
     Ok(ImportOutcome::Done(done))
 }
 
 pub fn guest_by_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(
-            &format!("SELECT {GUEST_COLS} FROM guests WHERE token = ?"),
-            [token],
-            guest_from_row,
-        )
-        .optional()?)
+    Ok(c.query_row(
+        &format!("SELECT {GUEST_COLS} FROM guests WHERE token = ?"),
+        [token],
+        guest_from_row,
+    )
+    .optional()?)
 }
 
 fn guest_invite_from_row(r: &Row<'_>) -> duckdb::Result<GuestInvite> {
@@ -1381,17 +1472,16 @@ pub fn guest_invitation(
     guest_id: i64,
     event_id: i64,
 ) -> anyhow::Result<Option<GuestInvite>> {
-    Ok(c
-        .query_row(
-            &format!(
-                "SELECT {} FROM invitations i JOIN events e ON e.id = i.event_id \
+    Ok(c.query_row(
+        &format!(
+            "SELECT {} FROM invitations i JOIN events e ON e.id = i.event_id \
                  WHERE i.guest_id = ? AND i.event_id = ?",
-                guest_invite_cols()
-            ),
-            [guest_id, event_id],
-            guest_invite_from_row,
-        )
-        .optional()?)
+            guest_invite_cols()
+        ),
+        [guest_id, event_id],
+        guest_invite_from_row,
+    )
+    .optional()?)
 }
 
 /// The guest's invitations to events that are still upcoming, or were over
@@ -1407,7 +1497,10 @@ pub fn recent_invitations(
          ORDER BY e.starts_at, e.id",
         guest_invite_cols()
     ))?;
-    let rows = stmt.query_map(params![guest_id, over_since.to_string()], guest_invite_from_row)?;
+    let rows = stmt.query_map(
+        params![guest_id, over_since.to_string()],
+        guest_invite_from_row,
+    )?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -1475,7 +1568,11 @@ pub fn set_rsvp(
 ) -> anyhow::Result<RsvpOutcome> {
     let going = answer.response == "yes";
     let plus_ones = if going { answer.plus_ones.max(0) } else { 0 };
-    let names = if going && plus_ones > 0 { answer.plus_one_names.trim() } else { "" };
+    let names = if going && plus_ones > 0 {
+        answer.plus_one_names.trim()
+    } else {
+        ""
+    };
     // Closed once over_at + grace <= now, i.e. over_at <= now - grace.
     let cutoff = now.checked_sub(grace).unwrap_or(DateTime::MIN);
     let t = c.transaction()?;
@@ -1572,8 +1669,11 @@ fn comment_select() -> String {
 }
 
 fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
-    let created_utc = parse_datetime(r, 4)?
-        .ok_or(duckdb::Error::InvalidColumnType(4, "created_at".into(), Type::Null))?;
+    let created_utc = parse_datetime(r, 4)?.ok_or(duckdb::Error::InvalidColumnType(
+        4,
+        "created_at".into(),
+        Type::Null,
+    ))?;
     let created_at = created_utc
         .to_zoned_datetime(TimeZone::UTC)
         .map_err(|e| duckdb::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e)))?
@@ -1597,7 +1697,13 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
 /// Replaces a comment's words, if `guest_id` wrote it. Its privacy, thread
 /// and announcement stay as they were; it's marked edited. False if it
 /// isn't theirs (or doesn't exist).
-pub fn edit_comment(c: &Connection, comment_id: i64, guest_id: i64, content: &str, now: Timestamp) -> anyhow::Result<bool> {
+pub fn edit_comment(
+    c: &Connection,
+    comment_id: i64,
+    guest_id: i64,
+    content: &str,
+    now: Timestamp,
+) -> anyhow::Result<bool> {
     Ok(c.execute(
         "UPDATE comments SET content = ?, edited_at = CAST(? AS TIMESTAMP) WHERE id = ? AND guest_id = ?",
         params![content, utc_civil(now).to_string(), comment_id, guest_id],
@@ -1605,10 +1711,17 @@ pub fn edit_comment(c: &Connection, comment_id: i64, guest_id: i64, content: &st
 }
 
 /// One of the guest's own comments, to edit.
-pub fn own_comment(c: &Connection, comment_id: i64, guest_id: i64) -> anyhow::Result<Option<Comment>> {
-    Ok(c
-        .query_row(&format!("{} WHERE c.id = ? AND c.guest_id = ?", comment_select()), [comment_id, guest_id], comment_from_row)
-        .optional()?)
+pub fn own_comment(
+    c: &Connection,
+    comment_id: i64,
+    guest_id: i64,
+) -> anyhow::Result<Option<Comment>> {
+    Ok(c.query_row(
+        &format!("{} WHERE c.id = ? AND c.guest_id = ?", comment_select()),
+        [comment_id, guest_id],
+        comment_from_row,
+    )
+    .optional()?)
 }
 
 /// Adds a comment from an invited guest. Returns false if they aren't
@@ -1644,7 +1757,12 @@ pub fn add_comment(
     new: NewComment<'_>,
     now: Timestamp,
 ) -> anyhow::Result<CommentAdded> {
-    let NewComment { content, private, announce, parent } = new;
+    let NewComment {
+        content,
+        private,
+        announce,
+        parent,
+    } = new;
     let t = c.transaction()?;
     let invite: Option<bool> = t
         .query_row(
@@ -1672,7 +1790,9 @@ pub fn add_comment(
                 )
                 .optional()?;
             match thread {
-                Some((root, starter, thread_private)) if !thread_private || is_host || starter == guest_id => {
+                Some((root, starter, thread_private))
+                    if !thread_private || is_host || starter == guest_id =>
+                {
                     (Some(root), thread_private)
                 }
                 _ => return Ok(CommentAdded::NoSuchComment),
@@ -1778,30 +1898,35 @@ pub fn bring(
     let changed = match action {
         BringAction::Add { what, bringing } => {
             let what = what.trim();
-            let count: i64 =
-                t.query_row("SELECT count(*) FROM bring_items WHERE event_id = ?", [event_id], |r| r.get(0))?;
+            let count: i64 = t.query_row(
+                "SELECT count(*) FROM bring_items WHERE event_id = ?",
+                [event_id],
+                |r| r.get(0),
+            )?;
             if what.is_empty() || count >= MAX_BRING_ITEMS {
                 false
             } else {
                 t.execute(
                     "INSERT INTO bring_items (event_id, what, added_by, bringer, created_at) \
                      VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP))",
-                    params![event_id, what, guest_id, bringing.then_some(guest_id), utc_civil(now).to_string()],
+                    params![
+                        event_id,
+                        what,
+                        guest_id,
+                        bringing.then_some(guest_id),
+                        utc_civil(now).to_string()
+                    ],
                 )? == 1
             }
         }
-        BringAction::Claim(id) => {
-            t.execute(
-                "UPDATE bring_items SET bringer = ? WHERE id = ? AND event_id = ? AND bringer IS NULL",
-                params![guest_id, id, event_id],
-            )? == 1
-        }
-        BringAction::Unclaim(id) => {
-            t.execute(
-                "UPDATE bring_items SET bringer = NULL WHERE id = ? AND event_id = ? AND bringer = ?",
-                params![id, event_id, guest_id],
-            )? == 1
-        }
+        BringAction::Claim(id) => t.execute(
+            "UPDATE bring_items SET bringer = ? WHERE id = ? AND event_id = ? AND bringer IS NULL",
+            params![guest_id, id, event_id],
+        )? == 1,
+        BringAction::Unclaim(id) => t.execute(
+            "UPDATE bring_items SET bringer = NULL WHERE id = ? AND event_id = ? AND bringer = ?",
+            params![id, event_id, guest_id],
+        )? == 1,
         BringAction::Remove(id) => {
             t.execute(
                 "DELETE FROM bring_items WHERE id = ? AND event_id = ? AND (added_by = ? OR ?)",
@@ -1815,7 +1940,12 @@ pub fn bring(
 
 /// Records that the guest opened the party's page at `now`, and returns
 /// when they last had (None: never).
-pub fn mark_seen(c: &mut Connection, guest_id: i64, event_id: i64, now: Timestamp) -> anyhow::Result<Option<Timestamp>> {
+pub fn mark_seen(
+    c: &mut Connection,
+    guest_id: i64,
+    event_id: i64,
+    now: Timestamp,
+) -> anyhow::Result<Option<Timestamp>> {
     let t = c.transaction()?;
     let before: Option<String> = t
         .query_row(
@@ -1839,7 +1969,11 @@ pub fn mark_seen(c: &mut Connection, guest_id: i64, event_id: i64, now: Timestam
 /// For the party list: per event, how many comments the guest can see that
 /// others wrote since they last opened it (all of them if they never have),
 /// and whether the party changed (time, place, cancelled) since then.
-pub fn unseen(c: &Connection, guest_id: i64, event_ids: &[i64]) -> anyhow::Result<std::collections::HashMap<i64, (i64, bool)>> {
+pub fn unseen(
+    c: &Connection,
+    guest_id: i64,
+    event_ids: &[i64],
+) -> anyhow::Result<std::collections::HashMap<i64, (i64, bool)>> {
     if event_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1855,7 +1989,9 @@ pub fn unseen(c: &Connection, guest_id: i64, event_ids: &[i64]) -> anyhow::Resul
          FROM invitations i WHERE i.guest_id = ? AND i.event_id IN ({placeholders})"
     ))?;
     let args = std::iter::once(guest_id).chain(event_ids.iter().copied());
-    let rows = stmt.query_map(duckdb::params_from_iter(args), |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+    let rows = stmt.query_map(duckdb::params_from_iter(args), |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -1883,7 +2019,10 @@ pub fn comments_visible_to(
          ORDER BY c.created_at, c.id",
         comment_select()
     ))?;
-    let args = event_ids.iter().copied().chain([guest_id, guest_id, guest_id, guest_id]);
+    let args = event_ids
+        .iter()
+        .copied()
+        .chain([guest_id, guest_id, guest_id, guest_id]);
     let rows = stmt.query_map(duckdb::params_from_iter(args), comment_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -1902,18 +2041,21 @@ pub fn comments_for_event(c: &mut Connection, event_id: i64) -> anyhow::Result<V
 /// Lets a guest create parties on the site, or stops them. Parties they
 /// already made are unaffected.
 /// Allowing a guest also answers any request they made to host.
-pub fn set_can_create_events(c: &mut Connection, guest_id: i64, allowed: bool) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(
-            &format!(
-                "UPDATE guests SET can_create_events = ?, \
+pub fn set_can_create_events(
+    c: &mut Connection,
+    guest_id: i64,
+    allowed: bool,
+) -> anyhow::Result<Option<Guest>> {
+    Ok(c.query_row(
+        &format!(
+            "UPDATE guests SET can_create_events = ?, \
                  host_requested_at = CASE WHEN ? THEN NULL ELSE host_requested_at END \
                  WHERE id = ? RETURNING {GUEST_COLS}"
-            ),
-            params![allowed, allowed, guest_id],
-            guest_from_row,
-        )
-        .optional()?)
+        ),
+        params![allowed, allowed, guest_id],
+        guest_from_row,
+    )
+    .optional()?)
 }
 
 /// When the guest asked to host (UTC), if they're waiting on an answer.
@@ -1991,13 +2133,12 @@ pub fn host_requests(c: &Connection) -> anyhow::Result<Vec<(Guest, DateTime)>> {
 /// Answers a guest's request to host with no, which lets them ask again.
 /// None if there's no such guest.
 pub fn deny_host(c: &mut Connection, guest_id: i64) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(
-            &format!("UPDATE guests SET host_requested_at = NULL WHERE id = ? RETURNING {GUEST_COLS}"),
-            [guest_id],
-            guest_from_row,
-        )
-        .optional()?)
+    Ok(c.query_row(
+        &format!("UPDATE guests SET host_requested_at = NULL WHERE id = ? RETURNING {GUEST_COLS}"),
+        [guest_id],
+        guest_from_row,
+    )
+    .optional()?)
 }
 
 /// The first time a host-added guest opens their link, swaps in a token
@@ -2050,7 +2191,11 @@ impl Rotate {
 
 /// A guest replacing their own link or feed/calendar address, each at most
 /// once every `SELF_ROTATE_EVERY`.
-pub fn self_rotate(c: &mut Connection, guest_id: i64, what: Rotate) -> anyhow::Result<Option<SelfRotate>> {
+pub fn self_rotate(
+    c: &mut Connection,
+    guest_id: i64,
+    what: Rotate,
+) -> anyhow::Result<Option<SelfRotate>> {
     let (token_col, at_col) = what.columns();
     let t = c.transaction()?;
     let last: Option<Option<String>> = t
@@ -2064,7 +2209,10 @@ pub fn self_rotate(c: &mut Connection, guest_id: i64, what: Rotate) -> anyhow::R
         return Ok(None);
     };
     let now = crate::clock::now();
-    if let Some(last) = last.and_then(|l| l.parse::<DateTime>().ok()).and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()) {
+    if let Some(last) = last
+        .and_then(|l| l.parse::<DateTime>().ok())
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+    {
         let since = now.duration_since(last.timestamp());
         if since < SELF_ROTATE_EVERY {
             return Ok(Some(SelfRotate::TooSoon(SELF_ROTATE_EVERY - since)));
@@ -2081,7 +2229,10 @@ pub fn self_rotate(c: &mut Connection, guest_id: i64, what: Rotate) -> anyhow::R
         guest_from_row,
     )?;
     if what == Rotate::Link {
-        t.execute("UPDATE guests SET token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ?", params![now_utc, guest_id])?;
+        t.execute(
+            "UPDATE guests SET token_issued_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+            params![now_utc, guest_id],
+        )?;
     }
     if what == Rotate::Link {
         // "Lost your phone?": sign out everywhere, and forget its passkeys.
@@ -2100,8 +2251,14 @@ pub fn normalize_email(raw: &str) -> Result<Option<String>, &'static str> {
     }
     let ok = email.len() <= 254
         && !email.contains(char::is_whitespace)
-        && email.split_once('@').is_some_and(|(user, domain)| !user.is_empty() && domain.contains('.') && !domain.contains('@'));
-    if ok { Ok(Some(email)) } else { Err("That doesn't look like an email address.") }
+        && email.split_once('@').is_some_and(|(user, domain)| {
+            !user.is_empty() && domain.contains('.') && !domain.contains('@')
+        });
+    if ok {
+        Ok(Some(email))
+    } else {
+        Err("That doesn't look like an email address.")
+    }
 }
 
 pub enum UpdateGuest {
@@ -2127,7 +2284,9 @@ pub fn update_guest(
     if let Some(Some(email)) = email {
         let taken = t
             .query_row(
-                &format!("SELECT {GUEST_COLS} FROM guests WHERE lower(email) = lower(?) AND id <> ?"),
+                &format!(
+                    "SELECT {GUEST_COLS} FROM guests WHERE lower(email) = lower(?) AND id <> ?"
+                ),
                 params![email, guest_id],
                 guest_from_row,
             )
@@ -2137,10 +2296,16 @@ pub fn update_guest(
         }
     }
     if let Some(name) = name {
-        t.execute("UPDATE guests SET name = ? WHERE id = ?", params![name, guest_id])?;
+        t.execute(
+            "UPDATE guests SET name = ? WHERE id = ?",
+            params![name, guest_id],
+        )?;
     }
     if let Some(email) = email {
-        t.execute("UPDATE guests SET email = ? WHERE id = ?", params![email, guest_id])?;
+        t.execute(
+            "UPDATE guests SET email = ? WHERE id = ?",
+            params![email, guest_id],
+        )?;
         // An older confirmation link mustn't overwrite this later.
         t.execute("DELETE FROM email_changes WHERE guest_id = ?", [guest_id])?;
     }
@@ -2156,7 +2321,9 @@ pub const EMAIL_CHANGE_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_
 
 pub enum RequestEmailChange {
     /// Send this token to the new address.
-    Pending { token: String },
+    Pending {
+        token: String,
+    },
     /// Another guest has this address. (Callers answer exactly as for
     /// `Pending`, so the form doesn't reveal who's on the site.)
     Taken,
@@ -2166,18 +2333,29 @@ pub enum RequestEmailChange {
 
 /// Records that a guest wants a new email address, replacing any earlier
 /// request of theirs. Rate-limited whether or not the address is taken.
-pub fn request_email_change(c: &mut Connection, guest_id: i64, email: &str) -> anyhow::Result<RequestEmailChange> {
+pub fn request_email_change(
+    c: &mut Connection,
+    guest_id: i64,
+    email: &str,
+) -> anyhow::Result<RequestEmailChange> {
     let t = c.transaction()?;
     let last: Option<Option<String>> = t
         .query_row(
-            &format!("SELECT strftime(email_change_requested_at, {SQL_ISO}) FROM guests WHERE id = ?"),
+            &format!(
+                "SELECT strftime(email_change_requested_at, {SQL_ISO}) FROM guests WHERE id = ?"
+            ),
             [guest_id],
             |r| r.get(0),
         )
         .optional()?;
-    let Some(last) = last else { return Ok(RequestEmailChange::NotFound) };
+    let Some(last) = last else {
+        return Ok(RequestEmailChange::NotFound);
+    };
     let now = crate::clock::now();
-    if let Some(last) = last.and_then(|l| l.parse::<DateTime>().ok()).and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()) {
+    if let Some(last) = last
+        .and_then(|l| l.parse::<DateTime>().ok())
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+    {
         let since = now.duration_since(last.timestamp());
         if since < EMAIL_CHANGE_EVERY {
             return Ok(RequestEmailChange::TooSoon(EMAIL_CHANGE_EVERY - since));
@@ -2189,7 +2367,11 @@ pub fn request_email_change(c: &mut Connection, guest_id: i64, email: &str) -> a
         params![now_utc, guest_id],
     )?;
     let taken = t
-        .query_row("SELECT 1 FROM guests WHERE lower(email) = lower(?) AND id <> ?", params![email, guest_id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM guests WHERE lower(email) = lower(?) AND id <> ?",
+            params![email, guest_id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some();
     let outcome = if taken {
@@ -2208,7 +2390,10 @@ pub fn request_email_change(c: &mut Connection, guest_id: i64, email: &str) -> a
 }
 
 /// The guest and new address behind a confirmation link that still works.
-pub fn pending_email_change(c: &Connection, token: &str) -> anyhow::Result<Option<(Guest, String)>> {
+pub fn pending_email_change(
+    c: &Connection,
+    token: &str,
+) -> anyhow::Result<Option<(Guest, String)>> {
     let cutoff = utc_civil(crate::clock::now().checked_sub(EMAIL_CHANGE_VALID)?).to_string();
     let row: Option<(i64, String)> = c
         .query_row(
@@ -2217,7 +2402,9 @@ pub fn pending_email_change(c: &Connection, token: &str) -> anyhow::Result<Optio
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((guest_id, email)) = row else { return Ok(None) };
+    let Some((guest_id, email)) = row else {
+        return Ok(None);
+    };
     Ok(get_guest(c, guest_id)?.map(|g| (g, email)))
 }
 
@@ -2237,13 +2424,20 @@ pub fn confirm_email_change(c: &mut Connection, token: &str) -> anyhow::Result<C
     };
     t.execute("DELETE FROM email_changes WHERE guest_id = ?", [guest.id])?;
     let taken = t
-        .query_row("SELECT 1 FROM guests WHERE lower(email) = lower(?) AND id <> ?", params![email, guest.id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM guests WHERE lower(email) = lower(?) AND id <> ?",
+            params![email, guest.id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some();
     let outcome = if taken {
         ConfirmEmailChange::Taken
     } else {
-        t.execute("UPDATE guests SET email = ? WHERE id = ?", params![email, guest.id])?;
+        t.execute(
+            "UPDATE guests SET email = ? WHERE id = ?",
+            params![email, guest.id],
+        )?;
         ConfirmEmailChange::Done(get_guest(&t, guest.id)?.expect("just updated"))
     };
     t.commit()?;
@@ -2345,7 +2539,13 @@ pub fn request_invite(
     let id: i64 = t.query_row(
         "INSERT INTO invite_requests (event_id, requested_by, name, email, created_at) \
          VALUES (?, ?, ?, ?, CAST(? AS TIMESTAMP)) RETURNING id",
-        params![event_id, guest_id, name, email, utc_civil(crate::clock::now()).to_string()],
+        params![
+            event_id,
+            guest_id,
+            name,
+            email,
+            utc_civil(crate::clock::now()).to_string()
+        ],
         |r| r.get(0),
     )?;
     let request = invite_request(&t, event_id, id)?.expect("just inserted");
@@ -2378,7 +2578,10 @@ fn invite_request(c: &Connection, event_id: i64, id: i64) -> anyhow::Result<Opti
 }
 
 /// Requests waiting on the event's hosts, oldest first.
-pub fn pending_invite_requests(c: &Connection, event_id: i64) -> anyhow::Result<Vec<InviteRequest>> {
+pub fn pending_invite_requests(
+    c: &Connection,
+    event_id: i64,
+) -> anyhow::Result<Vec<InviteRequest>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {INVITE_REQUEST_COLS} FROM invite_requests r LEFT JOIN guests g ON g.id = r.requested_by \
          WHERE r.event_id = ? AND r.outcome IS NULL ORDER BY r.created_at, r.id"
@@ -2388,7 +2591,11 @@ pub fn pending_invite_requests(c: &Connection, event_id: i64) -> anyhow::Result<
 }
 
 /// A guest's own requests for an event, newest first.
-pub fn my_invite_requests(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<Vec<InviteRequest>> {
+pub fn my_invite_requests(
+    c: &Connection,
+    event_id: i64,
+    guest_id: i64,
+) -> anyhow::Result<Vec<InviteRequest>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {INVITE_REQUEST_COLS} FROM invite_requests r LEFT JOIN guests g ON g.id = r.requested_by \
          WHERE r.event_id = ? AND r.requested_by = ? ORDER BY r.created_at DESC, r.id DESC"
@@ -2408,7 +2615,12 @@ pub fn resolve_invite_request(
     let changed = c.execute(
         "UPDATE invite_requests SET outcome = ?, resolved_at = CAST(? AS TIMESTAMP) \
          WHERE event_id = ? AND id = ? AND outcome IS NULL",
-        params![outcome, utc_civil(crate::clock::now()).to_string(), event_id, id],
+        params![
+            outcome,
+            utc_civil(crate::clock::now()).to_string(),
+            event_id,
+            id
+        ],
     )?;
     if changed == 0 {
         return Ok(None);
@@ -2418,7 +2630,11 @@ pub fn resolve_invite_request(
 
 /// Requests made on events the guest hosts, newest first, with the event's
 /// title, for their feed.
-pub fn feed_invite_requests(c: &Connection, host_id: i64, limit: usize) -> anyhow::Result<Vec<(InviteRequest, String)>> {
+pub fn feed_invite_requests(
+    c: &Connection,
+    host_id: i64,
+    limit: usize,
+) -> anyhow::Result<Vec<(InviteRequest, String)>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {INVITE_REQUEST_COLS}, e.title FROM invite_requests r \
          LEFT JOIN guests g ON g.id = r.requested_by \
@@ -2426,7 +2642,9 @@ pub fn feed_invite_requests(c: &Connection, host_id: i64, limit: usize) -> anyho
          JOIN invitations hi ON hi.event_id = r.event_id AND hi.guest_id = ? AND hi.host \
          ORDER BY r.created_at DESC, r.id DESC LIMIT ?"
     ))?;
-    let rows = stmt.query_map(params![host_id, limit as i64], |r| Ok((invite_request_from_row(r)?, r.get(8)?)))?;
+    let rows = stmt.query_map(params![host_id, limit as i64], |r| {
+        Ok((invite_request_from_row(r)?, r.get(8)?))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -2505,7 +2723,11 @@ pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> 
 }
 
 pub fn set_email_prefs(c: &Connection, guest_id: i64, p: &EmailPrefs) -> anyhow::Result<()> {
-    let digest = if DIGESTS.contains(&p.digest.as_str()) { p.digest.as_str() } else { "off" };
+    let digest = if DIGESTS.contains(&p.digest.as_str()) {
+        p.digest.as_str()
+    } else {
+        "off"
+    };
     c.execute(
         "UPDATE guests SET email_invites = ?, email_changes = ?, email_reminders = ?, email_requests = ?, \
          email_replies = ?, digest_sent_at = CASE WHEN coalesce(comment_digest, 'off') = ? THEN digest_sent_at END, \
@@ -2545,7 +2767,8 @@ pub fn take_due_digests(
             "SELECT id, comment_digest, strftime(digest_sent_at, {SQL_ISO}) FROM guests \
              WHERE coalesce(comment_digest, 'off') IN ('daily', 'weekly') AND email IS NOT NULL"
         ))?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?
     };
     let today = now.date();
     let mut out = Vec::new();
@@ -2569,7 +2792,8 @@ pub fn take_due_digests(
         if !due {
             continue;
         }
-        let since = sent.unwrap_or(now_utc.checked_sub(jiff::SignedDuration::from_hours(24 * span))?);
+        let since =
+            sent.unwrap_or(now_utc.checked_sub(jiff::SignedDuration::from_hours(24 * span))?);
         t.execute(
             "UPDATE guests SET digest_sent_at = CAST(? AS TIMESTAMP) WHERE id = ?",
             params![utc_civil(now_utc).to_string(), guest_id],
@@ -2584,15 +2808,18 @@ pub fn take_due_digests(
                         OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id)) \
                  ORDER BY e.starts_at, e.id, cm.created_at, cm.id",
             )?;
-            stmt.query_map(params![guest_id, utc_civil(since).to_string(), guest_id], |r| {
-                Ok(DigestComment {
-                    event_id: r.get(0)?,
-                    event_title: r.get(1)?,
-                    author: r.get(2)?,
-                    content: r.get(3)?,
-                    private: r.get(4)?,
-                })
-            })?
+            stmt.query_map(
+                params![guest_id, utc_civil(since).to_string(), guest_id],
+                |r| {
+                    Ok(DigestComment {
+                        event_id: r.get(0)?,
+                        event_title: r.get(1)?,
+                        author: r.get(2)?,
+                        content: r.get(3)?,
+                        private: r.get(4)?,
+                    })
+                },
+            )?
             .collect::<Result<_, _>>()?
         };
         if !comments.is_empty()
@@ -2637,7 +2864,10 @@ pub fn recipients(
     })?;
     let all: Vec<Recipient> = rows.collect::<Result<_, _>>()?;
     Ok(match only {
-        Some(ids) => all.into_iter().filter(|r| ids.contains(&r.guest.id)).collect(),
+        Some(ids) => all
+            .into_iter()
+            .filter(|r| ids.contains(&r.guest.id))
+            .collect(),
         None => all,
     })
 }
@@ -2646,10 +2876,16 @@ pub fn recipients(
 /// (whoever started it, and whoever has replied) who is still invited, has
 /// an email and wants replies. A private thread only ever reaches its
 /// starter and hosts. Also returns the thread's first comment.
-pub fn reply_recipients(c: &Connection, reply_id: i64) -> anyhow::Result<Option<(Comment, Vec<Guest>)>> {
+pub fn reply_recipients(
+    c: &Connection,
+    reply_id: i64,
+) -> anyhow::Result<Option<(Comment, Vec<Guest>)>> {
     let root: Option<Comment> = c
         .query_row(
-            &format!("{} WHERE c.id = (SELECT parent_id FROM comments WHERE id = ?)", comment_select()),
+            &format!(
+                "{} WHERE c.id = (SELECT parent_id FROM comments WHERE id = ?)",
+                comment_select()
+            ),
             [reply_id],
             comment_from_row,
         )
@@ -2668,7 +2904,15 @@ pub fn reply_recipients(c: &Connection, reply_id: i64) -> anyhow::Result<Option<
         EmailKind::Replies.column()
     ))?;
     let rows = stmt.query_map(
-        params![root.event_id, root.id, root.id, reply_id, root.private, root.guest_id, root.id],
+        params![
+            root.event_id,
+            root.id,
+            root.id,
+            reply_id,
+            root.private,
+            root.guest_id,
+            root.id
+        ],
         guest_from_row,
     )?;
     let guests = rows.collect::<Result<_, _>>()?;
@@ -2678,7 +2922,12 @@ pub fn reply_recipients(c: &Connection, reply_id: i64) -> anyhow::Result<Option<
 /// Notes that these guests were just emailed about a reply in thread
 /// `root_id`: `reply_recipients` leaves them out until they next open the
 /// party's page.
-pub fn note_reply_mails(c: &Connection, root_id: i64, guest_ids: &[i64], now: Timestamp) -> anyhow::Result<()> {
+pub fn note_reply_mails(
+    c: &Connection,
+    root_id: i64,
+    guest_ids: &[i64],
+    now: Timestamp,
+) -> anyhow::Result<()> {
     for id in guest_ids {
         c.execute(
             "INSERT OR REPLACE INTO reply_mails (guest_id, root_id, sent_at) VALUES (?, ?, CAST(? AS TIMESTAMP))",
@@ -2697,7 +2946,11 @@ pub struct PasswordLogin {
     pub locked: bool,
 }
 
-pub fn password_login(c: &Connection, email: &str, now: Timestamp) -> anyhow::Result<Option<PasswordLogin>> {
+pub fn password_login(
+    c: &Connection,
+    email: &str,
+    now: Timestamp,
+) -> anyhow::Result<Option<PasswordLogin>> {
     let email = email.trim();
     if email.is_empty() {
         return Ok(None);
@@ -2719,7 +2972,11 @@ pub fn password_login(c: &Connection, email: &str, now: Timestamp) -> anyhow::Re
             .map(|z| z.timestamp());
         let locked = failures >= crate::password::TRIES
             && failed_at.is_some_and(|at| now.duration_since(at) < crate::password::LOCK_FOR);
-        PasswordLogin { guest_id, hash, locked }
+        PasswordLogin {
+            guest_id,
+            hash,
+            locked,
+        }
     }))
 }
 
@@ -2750,15 +3007,21 @@ pub fn set_password(c: &Connection, guest_id: i64, hash: Option<&str>) -> anyhow
 
 /// The right password: wrong tries start over.
 pub fn password_worked(c: &Connection, guest_id: i64) -> anyhow::Result<()> {
-    c.execute("UPDATE guests SET password_failures = 0, password_failed_at = NULL WHERE id = ?", [guest_id])?;
+    c.execute(
+        "UPDATE guests SET password_failures = 0, password_failed_at = NULL WHERE id = ?",
+        [guest_id],
+    )?;
     Ok(())
 }
 
 pub fn has_password(c: &Connection, guest_id: i64) -> anyhow::Result<bool> {
-    Ok(c
-        .query_row("SELECT password_hash IS NOT NULL FROM guests WHERE id = ?", [guest_id], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
+    Ok(c.query_row(
+        "SELECT password_hash IS NOT NULL FROM guests WHERE id = ?",
+        [guest_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(false))
 }
 
 /// How far ahead the day-before reminder goes out.
@@ -2793,16 +3056,24 @@ pub fn take_due_reminders(
     ))?;
     // Someone who answered within the quiet time has the party in mind.
     let answered_before = now_utc.checked_sub(REMINDER_QUIET)?.as_microsecond();
-    let rows = stmt.query_map(params![now.to_string(), until.to_string(), quiet.to_string(), answered_before], |r| {
-        Ok((
-            Recipient {
-                guest: guest_from_row(r)?,
-                response: r.get(GUEST_COL_COUNT)?,
-                is_host: r.get(GUEST_COL_COUNT + 1)?,
-            },
-            r.get::<_, i64>(GUEST_COL_COUNT + 2)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![
+            now.to_string(),
+            until.to_string(),
+            quiet.to_string(),
+            answered_before
+        ],
+        |r| {
+            Ok((
+                Recipient {
+                    guest: guest_from_row(r)?,
+                    response: r.get(GUEST_COL_COUNT)?,
+                    is_host: r.get(GUEST_COL_COUNT + 1)?,
+                },
+                r.get::<_, i64>(GUEST_COL_COUNT + 2)?,
+            ))
+        },
+    )?;
     let due: Vec<(Recipient, i64)> = rows.collect::<Result<_, _>>()?;
     drop(stmt);
     let sent = utc_civil(now_utc).to_string();
@@ -2850,16 +3121,23 @@ pub fn request_sign_in(c: &mut Connection, email: &str) -> anyhow::Result<Option
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((guest_id, last)) = row else { return Ok(None) };
+    let Some((guest_id, last)) = row else {
+        return Ok(None);
+    };
     let now = crate::clock::now();
-    if let Some(last) = last.and_then(|l| l.parse::<DateTime>().ok()).and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+    if let Some(last) = last
+        .and_then(|l| l.parse::<DateTime>().ok())
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
         && now.duration_since(last.timestamp()) < SIGN_IN_EVERY
     {
         return Ok(None);
     }
     let now_utc = utc_civil(now).to_string();
     let token = new_token();
-    t.execute("UPDATE guests SET sign_in_requested_at = CAST(? AS TIMESTAMP) WHERE id = ?", params![now_utc, guest_id])?;
+    t.execute(
+        "UPDATE guests SET sign_in_requested_at = CAST(? AS TIMESTAMP) WHERE id = ?",
+        params![now_utc, guest_id],
+    )?;
     // Keep the few most recent: each email they asked for should work.
     t.execute(
         "DELETE FROM sign_in_links WHERE guest_id = ? AND (created_at <= CAST(? AS TIMESTAMP) OR token NOT IN \
@@ -2896,7 +3174,9 @@ pub fn sign_in_link(c: &Connection, token: &str) -> anyhow::Result<Option<Guest>
 /// gets a fresh private one, as opening it would have done (`claim_link`).
 pub fn use_sign_in_link(c: &mut Connection, token: &str) -> anyhow::Result<Option<(Guest, bool)>> {
     let t = c.transaction()?;
-    let Some(guest) = sign_in_link(&t, token)? else { return Ok(None) };
+    let Some(guest) = sign_in_link(&t, token)? else {
+        return Ok(None);
+    };
     t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [guest.id])?;
     t.commit()?;
     if guest.needs_claim() {
@@ -2942,13 +3222,22 @@ pub enum MergeGuests {
 /// created or added becomes `keep`'s, then `other` is deleted (so their link
 /// stops working). `keep` keeps their own name, link and, if they have one,
 /// email. With `dry_run` nothing changes; the summary says what would.
-pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) -> anyhow::Result<MergeGuests> {
+pub fn merge_guests(
+    c: &mut Connection,
+    keep: i64,
+    other: i64,
+    dry_run: bool,
+) -> anyhow::Result<MergeGuests> {
     if keep == other {
         return Ok(MergeGuests::SameGuest);
     }
     let t = c.transaction()?;
-    let Some(kept) = get_guest(&t, keep)? else { return Ok(MergeGuests::NotFound(keep)) };
-    let Some(removed) = get_guest(&t, other)? else { return Ok(MergeGuests::NotFound(other)) };
+    let Some(kept) = get_guest(&t, keep)? else {
+        return Ok(MergeGuests::NotFound(keep));
+    };
+    let Some(removed) = get_guest(&t, other)? else {
+        return Ok(MergeGuests::NotFound(other));
+    };
 
     // Events both are invited to: fold the other's invitation into keep's.
     let invitations_combined = t.execute(
@@ -2966,28 +3255,58 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
         "DELETE FROM invitations WHERE guest_id = ? AND event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?)",
         params![other, keep],
     )?;
-    let invitations_moved = t.execute("UPDATE invitations SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
-    let invites_sent_moved = t.execute("UPDATE invitations SET invited_by = ? WHERE invited_by = ?", params![keep, other])?;
-    let comments_moved = t.execute("UPDATE comments SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
-    let events_moved = t.execute("UPDATE events SET created_by = ? WHERE created_by = ?", params![keep, other])?;
-    let guests_added_moved = t.execute("UPDATE guests SET added_by = ? WHERE added_by = ?", params![keep, other])?;
+    let invitations_moved = t.execute(
+        "UPDATE invitations SET guest_id = ? WHERE guest_id = ?",
+        params![keep, other],
+    )?;
+    let invites_sent_moved = t.execute(
+        "UPDATE invitations SET invited_by = ? WHERE invited_by = ?",
+        params![keep, other],
+    )?;
+    let comments_moved = t.execute(
+        "UPDATE comments SET guest_id = ? WHERE guest_id = ?",
+        params![keep, other],
+    )?;
+    let events_moved = t.execute(
+        "UPDATE events SET created_by = ? WHERE created_by = ?",
+        params![keep, other],
+    )?;
+    let guests_added_moved = t.execute(
+        "UPDATE guests SET added_by = ? WHERE added_by = ?",
+        params![keep, other],
+    )?;
     let default_host_moved = t.execute(
         "UPDATE settings SET value = ? WHERE key = ? AND value = ?",
         params![keep.to_string(), DEFAULT_HOST_KEY, other.to_string()],
     )? > 0;
     if removed.can_create_events {
-        t.execute("UPDATE guests SET can_create_events = true WHERE id = ?", [keep])?;
+        t.execute(
+            "UPDATE guests SET can_create_events = true WHERE id = ?",
+            [keep],
+        )?;
     }
     t.execute("DELETE FROM email_changes WHERE guest_id = ?", [other])?;
     // Browsers signed in as either stay signed in, as the kept guest.
-    t.execute("UPDATE sessions SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
-    t.execute("UPDATE passkeys SET guest_id = ? WHERE guest_id = ?", params![keep, other])?;
-    t.execute("UPDATE invite_requests SET requested_by = ? WHERE requested_by = ?", params![keep, other])?;
+    t.execute(
+        "UPDATE sessions SET guest_id = ? WHERE guest_id = ?",
+        params![keep, other],
+    )?;
+    t.execute(
+        "UPDATE passkeys SET guest_id = ? WHERE guest_id = ?",
+        params![keep, other],
+    )?;
+    t.execute(
+        "UPDATE invite_requests SET requested_by = ? WHERE requested_by = ?",
+        params![keep, other],
+    )?;
     t.execute("DELETE FROM sign_in_links WHERE guest_id = ?", [other])?;
     t.execute("DELETE FROM guests WHERE id = ?", [other])?;
     let email_moved = kept.email.is_none() && removed.email.is_some();
     if email_moved {
-        t.execute("UPDATE guests SET email = ? WHERE id = ?", params![removed.email, keep])?;
+        t.execute(
+            "UPDATE guests SET email = ? WHERE id = ?",
+            params![removed.email, keep],
+        )?;
     }
     let kept = get_guest(&t, keep)?.expect("not deleted");
     if dry_run {
@@ -3012,8 +3331,17 @@ pub fn merge_guests(c: &mut Connection, keep: i64, other: i64, dry_run: bool) ->
 /// The admin replacing a guest's link (which starts its expiry afresh),
 /// with `feed` their feed/calendar address too, and unless `keep_sessions`
 /// signing out every browser they're signed in on.
-pub fn rotate_token(c: &mut Connection, guest_id: i64, feed: bool, keep_sessions: bool) -> anyhow::Result<Option<Guest>> {
-    let (feed_token, calendar_token) = if feed { (Some(new_token()), Some(new_token())) } else { (None, None) };
+pub fn rotate_token(
+    c: &mut Connection,
+    guest_id: i64,
+    feed: bool,
+    keep_sessions: bool,
+) -> anyhow::Result<Option<Guest>> {
+    let (feed_token, calendar_token) = if feed {
+        (Some(new_token()), Some(new_token()))
+    } else {
+        (None, None)
+    };
     let t = c.transaction()?;
     let guest = t
         .query_row(
@@ -3058,11 +3386,17 @@ pub fn guest_by_session(c: &mut Connection, token: &str) -> anyhow::Result<Optio
         .query_row(
             "SELECT guest_id, last_used_at < CAST(? AS TIMESTAMP) FROM sessions \
              WHERE token = ? AND last_used_at > CAST(? AS TIMESTAMP)",
-            params![utc_civil(now.checked_sub(SESSION_TOUCH)?).to_string(), token, idle_cutoff],
+            params![
+                utc_civil(now.checked_sub(SESSION_TOUCH)?).to_string(),
+                token,
+                idle_cutoff
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((guest_id, stale)) = row else { return Ok(None) };
+    let Some((guest_id, stale)) = row else {
+        return Ok(None);
+    };
     if stale {
         c.execute(
             "UPDATE sessions SET last_used_at = CAST(? AS TIMESTAMP) WHERE token = ?",
@@ -3086,8 +3420,14 @@ pub fn link_works(c: &Connection, guest_id: i64, link_days: Option<u32>) -> anyh
 
 /// When the guest's link stops working if it isn't used before then: that
 /// many days after it last signed a browser in, or after it was issued.
-pub fn link_expires(c: &Connection, guest_id: i64, link_days: Option<u32>) -> anyhow::Result<Option<Timestamp>> {
-    let Some(days) = link_days else { return Ok(None) };
+pub fn link_expires(
+    c: &Connection,
+    guest_id: i64,
+    link_days: Option<u32>,
+) -> anyhow::Result<Option<Timestamp>> {
+    let Some(days) = link_days else {
+        return Ok(None);
+    };
     let issued: Option<String> = c
         .query_row(
             &format!(
@@ -3105,7 +3445,9 @@ pub fn link_expires(c: &Connection, guest_id: i64, link_days: Option<u32>) -> an
         .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
         .map(|z| z.timestamp())
         .unwrap_or_else(crate::clock::now);
-    Ok(Some(issued.checked_add(jiff::SignedDuration::from_hours(i64::from(days) * 24))?))
+    Ok(Some(issued.checked_add(
+        jiff::SignedDuration::from_hours(i64::from(days) * 24),
+    )?))
 }
 
 /// Notes that the guest's private link just signed a browser in, which
@@ -3121,12 +3463,22 @@ pub fn link_used(c: &Connection, guest_id: i64) -> anyhow::Result<()> {
 /// A browser from before sessions existed has the guest's link in its
 /// cookie. While that link still works, swaps it for a session (the new
 /// cookie value); otherwise None. A real session's token is left alone.
-pub fn upgrade_legacy_cookie(c: &mut Connection, value: &str, link_days: Option<u32>) -> anyhow::Result<Option<String>> {
-    let is_session: bool = c.query_row("SELECT count(*) > 0 FROM sessions WHERE token = ?", [value], |r| r.get(0))?;
+pub fn upgrade_legacy_cookie(
+    c: &mut Connection,
+    value: &str,
+    link_days: Option<u32>,
+) -> anyhow::Result<Option<String>> {
+    let is_session: bool = c.query_row(
+        "SELECT count(*) > 0 FROM sessions WHERE token = ?",
+        [value],
+        |r| r.get(0),
+    )?;
     if is_session {
         return Ok(None);
     }
-    let Some(guest) = guest_by_token(c, value)? else { return Ok(None) };
+    let Some(guest) = guest_by_token(c, value)? else {
+        return Ok(None);
+    };
     if guest.needs_claim() || !link_works(c, guest.id, link_days)? {
         return Ok(None);
     }
@@ -3206,10 +3558,23 @@ fn record_change(
     let id: i64 = c.query_row(
         "INSERT INTO event_changes (event_id, changed_at, kind, before, note) \
          VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?) RETURNING id",
-        params![event_id, utc_civil(changed_at).to_string(), kind.as_str(), serde_json::to_string(before)?, note],
+        params![
+            event_id,
+            utc_civil(changed_at).to_string(),
+            kind.as_str(),
+            serde_json::to_string(before)?,
+            note
+        ],
         |r| r.get(0),
     )?;
-    Ok(EventChange { id, event_id, changed_at, kind, before: before.clone(), note: note.to_string() })
+    Ok(EventChange {
+        id,
+        event_id,
+        changed_at,
+        kind,
+        before: before.clone(),
+        note: note.to_string(),
+    })
 }
 
 /// How long after the last edit its email waits, in case another follows.
@@ -3219,7 +3584,11 @@ pub const CHANGE_MAIL_WAIT: jiff::SignedDuration = jiff::SignedDuration::from_mi
 /// `CHANGE_MAIL_WAIT` from now, pushed back by each further edit, which
 /// joins the same email. A different actor's edits share it too (the email
 /// skips the latest actor).
-pub fn queue_change_mail(c: &Connection, change: &EventChange, actor: Option<i64>) -> anyhow::Result<()> {
+pub fn queue_change_mail(
+    c: &Connection,
+    change: &EventChange,
+    actor: Option<i64>,
+) -> anyhow::Result<()> {
     let due = utc_civil(crate::clock::now().checked_add(CHANGE_MAIL_WAIT)?).to_string();
     c.execute(
         "INSERT INTO change_mail (event_id, first_change_id, actor, due_at) VALUES (?, ?, ?, CAST(? AS TIMESTAMP)) \
@@ -3240,19 +3609,24 @@ pub fn drop_change_mail(c: &Connection, event_id: i64) -> anyhow::Result<()> {
 /// since the first queued one, merged into one change (old values from
 /// before the first edit, dropping anything that ended up back where it
 /// was), with the actor to skip. Events whose edits cancel out are skipped.
-pub fn take_due_change_mail(c: &mut Connection) -> anyhow::Result<Vec<(EventChange, Event, Option<i64>)>> {
+pub fn take_due_change_mail(
+    c: &mut Connection,
+) -> anyhow::Result<Vec<(EventChange, Event, Option<i64>)>> {
     let t = c.transaction()?;
     let now = utc_civil(crate::clock::now()).to_string();
     let due: Vec<(i64, i64, Option<i64>)> = {
         let mut stmt = t.prepare(
             "SELECT event_id, first_change_id, actor FROM change_mail WHERE due_at <= CAST(? AS TIMESTAMP) ORDER BY due_at",
         )?;
-        stmt.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+        stmt.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?
     };
     let mut out = Vec::new();
     for (event_id, first, actor) in due {
         t.execute("DELETE FROM change_mail WHERE event_id = ?", [event_id])?;
-        let Some(event) = get_event(&t, event_id)? else { continue };
+        let Some(event) = get_event(&t, event_id)? else {
+            continue;
+        };
         if event.cancelled {
             continue;
         }
@@ -3261,12 +3635,22 @@ pub fn take_due_change_mail(c: &mut Connection) -> anyhow::Result<Vec<(EventChan
                 "SELECT {CHANGE_COLS} FROM event_changes ch WHERE ch.event_id = ? AND ch.id >= ? AND ch.kind = 'edited' \
                  ORDER BY ch.changed_at, ch.id"
             ))?;
-            stmt.query_map(params![event_id, first], change_from_row)?.collect::<Result<_, _>>()?
+            stmt.query_map(params![event_id, first], change_from_row)?
+                .collect::<Result<_, _>>()?
         };
-        let Some(last) = edits.last().cloned() else { continue };
+        let Some(last) = edits.last().cloned() else {
+            continue;
+        };
         let merged = merge_edits(&edits, &event);
         if merged.moved() {
-            out.push((EventChange { before: merged, ..last }, event, actor));
+            out.push((
+                EventChange {
+                    before: merged,
+                    ..last
+                },
+                event,
+                actor,
+            ));
         }
     }
     t.commit()?;
@@ -3279,16 +3663,34 @@ fn merge_edits(edits: &[EventChange], now: &Event) -> ChangedFrom {
     let mut m = ChangedFrom::default();
     for e in edits {
         let b = &e.before;
-        if m.title.is_none() { m.title = b.title.clone(); }
-        if m.starts_at.is_none() { m.starts_at = b.starts_at; }
-        if !m.ends_changed && b.ends_changed { m.ends_changed = true; m.ends_at = b.ends_at; }
-        if m.location.is_none() { m.location = b.location.clone(); }
+        if m.title.is_none() {
+            m.title = b.title.clone();
+        }
+        if m.starts_at.is_none() {
+            m.starts_at = b.starts_at;
+        }
+        if !m.ends_changed && b.ends_changed {
+            m.ends_changed = true;
+            m.ends_at = b.ends_at;
+        }
+        if m.location.is_none() {
+            m.location = b.location.clone();
+        }
         m.description_changed |= b.description_changed;
     }
-    if m.title.as_deref() == Some(now.title.as_str()) { m.title = None; }
-    if m.starts_at == Some(now.starts_at) { m.starts_at = None; }
-    if m.ends_changed && m.ends_at == now.ends_at { m.ends_changed = false; m.ends_at = None; }
-    if m.location.as_deref() == Some(now.location.as_str()) { m.location = None; }
+    if m.title.as_deref() == Some(now.title.as_str()) {
+        m.title = None;
+    }
+    if m.starts_at == Some(now.starts_at) {
+        m.starts_at = None;
+    }
+    if m.ends_changed && m.ends_at == now.ends_at {
+        m.ends_changed = false;
+        m.ends_at = None;
+    }
+    if m.location.as_deref() == Some(now.location.as_str()) {
+        m.location = None;
+    }
     m
 }
 
@@ -3328,7 +3730,11 @@ pub enum EditOutcome {
 /// Changes an event's details in place. RSVPs and comments are kept; a
 /// change of time or place is recorded so guests see a banner and a feed
 /// entry.
-pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow::Result<EditOutcome> {
+pub fn edit_event(
+    c: &mut Connection,
+    event_id: i64,
+    edit: &EventEdit,
+) -> anyhow::Result<EditOutcome> {
     let t = c.transaction()?;
     let Some(old) = get_event(&t, event_id)? else {
         return Ok(EditOutcome::NoSuchEvent);
@@ -3345,7 +3751,11 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
     if starts_at != old.starts_at {
         before.starts_at = Some(old.starts_at);
     }
-    let end_edit = if edit.clear_ends { Some(None) } else { edit.ends_at.map(Some) };
+    let end_edit = if edit.clear_ends {
+        Some(None)
+    } else {
+        edit.ends_at.map(Some)
+    };
     let ends_at = match end_edit {
         Some(new_end) => new_end,
         // Moving the start drags an existing end along with it, keeping
@@ -3362,19 +3772,38 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
     if let Some(end) = ends_at
         && end <= starts_at
     {
-        return Ok(EditOutcome::Invalid(format!("the end ({end}) must be after the start ({starts_at})")));
+        return Ok(EditOutcome::Invalid(format!(
+            "the end ({end}) must be after the start ({starts_at})"
+        )));
     }
-    let location = edit.location.clone().unwrap_or_else(|| old.location.clone());
+    let location = edit
+        .location
+        .clone()
+        .unwrap_or_else(|| old.location.clone());
     if location != old.location {
         before.location = Some(old.location.clone());
     }
-    let description = edit.description.clone().unwrap_or_else(|| old.description.clone());
+    let description = edit
+        .description
+        .clone()
+        .unwrap_or_else(|| old.description.clone());
     before.description_changed = description != old.description;
     // Not something guests get a banner about, so not part of `before`.
-    if let Some(limit) = edit.plus_one_limit.map(|l| l.clamp(0, MAX_PLUS_ONES)).filter(|&l| l != old.plus_one_limit) {
-        t.execute("UPDATE events SET plus_one_limit = ? WHERE id = ?", params![limit, event_id])?;
+    if let Some(limit) = edit
+        .plus_one_limit
+        .map(|l| l.clamp(0, MAX_PLUS_ONES))
+        .filter(|&l| l != old.plus_one_limit)
+    {
+        t.execute(
+            "UPDATE events SET plus_one_limit = ? WHERE id = ?",
+            params![limit, event_id],
+        )?;
     }
-    let rsvp_by = if edit.clear_rsvp_by { None } else { edit.rsvp_by.or(old.rsvp_by) };
+    let rsvp_by = if edit.clear_rsvp_by {
+        None
+    } else {
+        edit.rsvp_by.or(old.rsvp_by)
+    };
     if rsvp_by != old.rsvp_by {
         t.execute(
             "UPDATE events SET rsvp_by = CAST(? AS TIMESTAMP) WHERE id = ?",
@@ -3382,7 +3811,8 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
         )?;
     }
     if before.is_empty() {
-        let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
+        let event =
+            get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
         t.commit()?;
         return Ok(EditOutcome::Edited(event, None));
     }
@@ -3393,10 +3823,14 @@ pub fn edit_event(c: &mut Connection, event_id: i64, edit: &EventEdit) -> anyhow
     )?;
     if before.starts_at.is_some() {
         // A new day deserves a new reminder.
-        t.execute("UPDATE invitations SET reminded_at = NULL WHERE event_id = ?", [event_id])?;
+        t.execute(
+            "UPDATE invitations SET reminded_at = NULL WHERE event_id = ?",
+            [event_id],
+        )?;
     }
     let change = record_change(&t, event_id, ChangeKind::Edited, &before, edit.note.trim())?;
-    let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
+    let event =
+        get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
     t.commit()?;
     Ok(EditOutcome::Edited(event, Some(change)))
 }
@@ -3410,7 +3844,12 @@ pub enum CancelOutcome {
 
 /// Calls an event off (`cancel = true`) or back on. RSVPs and comments
 /// stay, so restoring it puts everything back as it was.
-pub fn set_cancelled(c: &mut Connection, event_id: i64, cancel: bool, note: &str) -> anyhow::Result<CancelOutcome> {
+pub fn set_cancelled(
+    c: &mut Connection,
+    event_id: i64,
+    cancel: bool,
+    note: &str,
+) -> anyhow::Result<CancelOutcome> {
     let t = c.transaction()?;
     let Some(event) = get_event(&t, event_id)? else {
         return Ok(CancelOutcome::NoSuchEvent);
@@ -3423,14 +3862,20 @@ pub fn set_cancelled(c: &mut Connection, event_id: i64, cancel: bool, note: &str
         "UPDATE events SET cancelled_at = CAST(? AS TIMESTAMP) WHERE id = ?",
         params![cancel.then_some(now), event_id],
     )?;
-    let kind = if cancel { ChangeKind::Cancelled } else { ChangeKind::Restored };
+    let kind = if cancel {
+        ChangeKind::Cancelled
+    } else {
+        ChangeKind::Restored
+    };
     let change = record_change(&t, event_id, kind, &ChangedFrom::default(), note.trim())?;
-    let event = get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
+    let event =
+        get_event(&t, event_id)?.ok_or_else(|| anyhow::anyhow!("event {event_id} vanished"))?;
     t.commit()?;
     Ok(CancelOutcome::Done(event, change))
 }
 
-const CHANGE_COLS: &str = "ch.id, ch.event_id, strftime(ch.changed_at, '%Y-%m-%dT%H:%M:%S'), ch.kind, ch.before, ch.note";
+const CHANGE_COLS: &str =
+    "ch.id, ch.event_id, strftime(ch.changed_at, '%Y-%m-%dT%H:%M:%S'), ch.kind, ch.before, ch.note";
 const CHANGE_COL_COUNT: usize = 6;
 
 fn change_from_row(r: &Row<'_>) -> duckdb::Result<EventChange> {
@@ -3446,7 +3891,10 @@ fn change_from_row(r: &Row<'_>) -> duckdb::Result<EventChange> {
             _ => ChangeKind::Edited,
         },
         // Unreadable history shouldn't break the page; treat it as "details changed".
-        before: serde_json::from_str(&before).unwrap_or(ChangedFrom { description_changed: true, ..Default::default() }),
+        before: serde_json::from_str(&before).unwrap_or(ChangedFrom {
+            description_changed: true,
+            ..Default::default()
+        }),
         note: r.get(5)?,
     })
 }
@@ -3457,11 +3905,17 @@ pub fn banner_changes(c: &Connection, event_ids: &[i64]) -> anyhow::Result<Vec<E
     if event_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let ids = event_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let ids = event_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let mut stmt = c.prepare(&format!(
         "SELECT {CHANGE_COLS} FROM event_changes ch WHERE ch.event_id IN ({ids}) ORDER BY ch.changed_at, ch.id"
     ))?;
-    let all: Vec<EventChange> = stmt.query_map([], change_from_row)?.collect::<Result<_, _>>()?;
+    let all: Vec<EventChange> = stmt
+        .query_map([], change_from_row)?
+        .collect::<Result<_, _>>()?;
     let latest_status: Vec<i64> = {
         let mut seen = std::collections::HashMap::new();
         for ch in all.iter().filter(|c| c.kind != ChangeKind::Edited) {
@@ -3471,12 +3925,22 @@ pub fn banner_changes(c: &Connection, event_ids: &[i64]) -> anyhow::Result<Vec<E
     };
     Ok(all
         .into_iter()
-        .filter(|c| if c.kind == ChangeKind::Edited { c.before.moved() } else { latest_status.contains(&c.id) })
+        .filter(|c| {
+            if c.kind == ChangeKind::Edited {
+                c.before.moved()
+            } else {
+                latest_status.contains(&c.id)
+            }
+        })
         .collect())
 }
 
 /// Changes to events the guest is invited to, newest first, for the feed.
-pub fn feed_changes(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<(EventChange, Event)>> {
+pub fn feed_changes(
+    c: &mut Connection,
+    guest_id: i64,
+    limit: u32,
+) -> anyhow::Result<Vec<(EventChange, Event)>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {CHANGE_COLS}, {} FROM event_changes ch JOIN events e ON e.id = ch.event_id \
          WHERE ch.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
@@ -3494,25 +3958,30 @@ pub fn feed_changes(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Re
 // ---- Atom feed ------------------------------------------------------------
 
 pub fn guest_by_calendar_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(&format!("SELECT {GUEST_COLS} FROM guests WHERE calendar_token = ?"), [token], guest_from_row)
-        .optional()?)
+    Ok(c.query_row(
+        &format!("SELECT {GUEST_COLS} FROM guests WHERE calendar_token = ?"),
+        [token],
+        guest_from_row,
+    )
+    .optional()?)
 }
 
 pub fn guest_by_feed_token(c: &mut Connection, token: &str) -> anyhow::Result<Option<Guest>> {
-    Ok(c
-        .query_row(
-            &format!("SELECT {GUEST_COLS} FROM guests WHERE feed_token = ?"),
-            [token],
-            guest_from_row,
-        )
-        .optional()?)
+    Ok(c.query_row(
+        &format!("SELECT {GUEST_COLS} FROM guests WHERE feed_token = ?"),
+        [token],
+        guest_from_row,
+    )
+    .optional()?)
 }
 
 /// Reads a UTC `TIMESTAMP` column (selected through `strftime(.., SQL_ISO)`).
 fn utc_timestamp(r: &Row<'_>, idx: usize) -> duckdb::Result<Timestamp> {
-    let civil = parse_datetime(r, idx)?
-        .ok_or(duckdb::Error::InvalidColumnType(idx, "timestamp".into(), Type::Null))?;
+    let civil = parse_datetime(r, idx)?.ok_or(duckdb::Error::InvalidColumnType(
+        idx,
+        "timestamp".into(),
+        Type::Null,
+    ))?;
     civil
         .to_zoned_datetime(TimeZone::UTC)
         .map(|z| z.timestamp())
@@ -3527,7 +3996,11 @@ pub struct FeedInvite {
 }
 
 /// The guest's most recent invitations, newest first.
-pub fn feed_invitations(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<FeedInvite>> {
+pub fn feed_invitations(
+    c: &mut Connection,
+    guest_id: i64,
+    limit: u32,
+) -> anyhow::Result<Vec<FeedInvite>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {}, strftime(i.invited_at, {SQL_ISO}), coalesce(i.host, false) \
          FROM invitations i JOIN events e ON e.id = i.event_id \
@@ -3559,7 +4032,10 @@ pub struct CalendarInvite {
 }
 
 /// Every event the guest is invited to or hosts, soonest first.
-pub fn calendar_invitations(c: &mut Connection, guest_id: i64) -> anyhow::Result<Vec<CalendarInvite>> {
+pub fn calendar_invitations(
+    c: &mut Connection,
+    guest_id: i64,
+) -> anyhow::Result<Vec<CalendarInvite>> {
     let mut stmt = c.prepare(&format!(
         "SELECT {}, i.response, coalesce(i.host, false), strftime(i.invited_at, {SQL_ISO}), \
                 (SELECT count(*) FROM event_changes ch WHERE ch.event_id = e.id), \
@@ -3570,7 +4046,9 @@ pub fn calendar_invitations(c: &mut Connection, guest_id: i64) -> anyhow::Result
         event_cols()
     ))?;
     let utc = |r: &Row<'_>, idx| -> duckdb::Result<Option<Timestamp>> {
-        Ok(parse_datetime(r, idx)?.and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()).map(|z| z.timestamp()))
+        Ok(parse_datetime(r, idx)?
+            .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|z| z.timestamp()))
     };
     let rows = stmt.query_map([guest_id], |r| {
         Ok(CalendarInvite {
@@ -3597,7 +4075,11 @@ pub struct FeedComment {
 /// they're invited to: public ones, and private ones on events they host.
 /// Not their own: a feed is for news, and they know what they said. Newest
 /// first.
-pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::Result<Vec<FeedComment>> {
+pub fn feed_comments(
+    c: &mut Connection,
+    guest_id: i64,
+    limit: u32,
+) -> anyhow::Result<Vec<FeedComment>> {
     // Same leading columns as `comment_select`, so `comment_from_row` reads them.
     let mut stmt = c.prepare(&format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
@@ -3614,9 +4096,15 @@ pub fn feed_comments(c: &mut Connection, guest_id: i64, limit: u32) -> anyhow::R
                            WHERE h.event_id = c.event_id AND h.guest_id = ? AND h.host)) \
          ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
     ))?;
-    let rows = stmt.query_map(params![guest_id, guest_id, guest_id, guest_id, limit], |r| {
-        Ok(FeedComment { comment: comment_from_row(r)?, event_title: r.get(10)? })
-    })?;
+    let rows = stmt.query_map(
+        params![guest_id, guest_id, guest_id, guest_id, limit],
+        |r| {
+            Ok(FeedComment {
+                comment: comment_from_row(r)?,
+                event_title: r.get(10)?,
+            })
+        },
+    )?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -3652,20 +4140,35 @@ mod guest_edit_tests {
             UpdateGuest::EmailTaken(g) if g.id == 1
         ));
         // Their own address (in any case) is fine.
-        assert!(matches!(update_guest(&mut c, 1, None, Some(Some("maya@example.test"))).unwrap(), UpdateGuest::Updated(_)));
-        let UpdateGuest::Updated(g) = update_guest(&mut c, 2, Some("Theodore"), Some(Some("theo@example.test"))).unwrap()
+        assert!(matches!(
+            update_guest(&mut c, 1, None, Some(Some("maya@example.test"))).unwrap(),
+            UpdateGuest::Updated(_)
+        ));
+        let UpdateGuest::Updated(g) =
+            update_guest(&mut c, 2, Some("Theodore"), Some(Some("theo@example.test"))).unwrap()
         else {
             panic!()
         };
-        assert_eq!((g.name.as_str(), g.email.as_deref()), ("Theodore", Some("theo@example.test")));
-        let UpdateGuest::Updated(g) = update_guest(&mut c, 2, None, Some(None)).unwrap() else { panic!() };
+        assert_eq!(
+            (g.name.as_str(), g.email.as_deref()),
+            ("Theodore", Some("theo@example.test"))
+        );
+        let UpdateGuest::Updated(g) = update_guest(&mut c, 2, None, Some(None)).unwrap() else {
+            panic!()
+        };
         assert_eq!(g.email, None);
-        assert!(matches!(update_guest(&mut c, 99, Some("x"), None).unwrap(), UpdateGuest::NotFound));
+        assert!(matches!(
+            update_guest(&mut c, 99, Some("x"), None).unwrap(),
+            UpdateGuest::NotFound
+        ));
     }
 
     #[test]
     fn normalizing_emails() {
-        assert_eq!(normalize_email("  Pat@Example.COM ").unwrap().as_deref(), Some("pat@example.com"));
+        assert_eq!(
+            normalize_email("  Pat@Example.COM ").unwrap().as_deref(),
+            Some("pat@example.com")
+        );
         assert_eq!(normalize_email("   ").unwrap(), None);
         assert!(normalize_email("pat").is_err());
         assert!(normalize_email("pat@localhost").is_err());
@@ -3703,23 +4206,47 @@ mod guest_edit_tests {
     #[test]
     fn merge_dry_run_reports_and_changes_nothing() {
         let mut c = merge_fixture();
-        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, true).unwrap() else { panic!() };
-        assert_eq!((m.invitations_combined, m.invitations_moved, m.comments_moved), (1, 2, 1));
-        assert_eq!((m.events_moved, m.guests_added_moved, m.invites_sent_moved), (1, 1, 1));
+        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, true).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                m.invitations_combined,
+                m.invitations_moved,
+                m.comments_moved
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(
+            (m.events_moved, m.guests_added_moved, m.invites_sent_moved),
+            (1, 1, 1)
+        );
         assert!(m.default_host_moved && m.email_moved);
         assert_eq!(m.kept.email.as_deref(), Some("maya@example.test"));
-        assert_eq!(count(&c, "SELECT count(*) FROM guests WHERE id = 2"), 1, "dry run deleted the guest");
-        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 2"), 3);
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM guests WHERE id = 2"),
+            1,
+            "dry run deleted the guest"
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 2"),
+            3
+        );
     }
 
     #[test]
     fn merge_moves_everything_and_deletes_the_duplicate() {
         let mut c = merge_fixture();
-        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, false).unwrap() else { panic!() };
+        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, false).unwrap() else {
+            panic!()
+        };
         assert_eq!(m.kept.name, "Maya", "the kept guest keeps their name");
         assert!(m.kept.can_create_events);
         assert!(get_guest(&c, 2).unwrap().is_none());
-        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email.as_deref(), Some("maya@example.test"));
+        assert_eq!(
+            get_guest(&c, 1).unwrap().unwrap().email.as_deref(),
+            Some("maya@example.test")
+        );
 
         // Event 10: one invitation, host (from 2), RSVP from 2 since 1 had none, earliest invite.
         let (resp, host, invited): (Option<String>, bool, String) = c
@@ -3729,14 +4256,44 @@ mod guest_edit_tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!((resp.as_deref(), host, invited.as_str()), (Some("yes"), true, "2029-12-01 00:00:00"));
-        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 10"), 1);
-        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 1"), 3);
-        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 2 OR invited_by = 2"), 0);
-        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 12 AND guest_id = 3 AND invited_by = 1"), 1);
-        assert_eq!(count(&c, "SELECT count(*) FROM comments WHERE guest_id = 1"), 1);
-        assert_eq!(count(&c, "SELECT count(*) FROM events WHERE created_by = 1"), 1);
-        assert_eq!(count(&c, "SELECT count(*) FROM guests WHERE added_by = 1"), 1);
+        assert_eq!(
+            (resp.as_deref(), host, invited.as_str()),
+            (Some("yes"), true, "2029-12-01 00:00:00")
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM invitations WHERE event_id = 10"),
+            1
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM invitations WHERE guest_id = 1"),
+            3
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM invitations WHERE guest_id = 2 OR invited_by = 2"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM invitations WHERE event_id = 12 AND guest_id = 3 AND invited_by = 1"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM comments WHERE guest_id = 1"),
+            1
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM events WHERE created_by = 1"),
+            1
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM guests WHERE added_by = 1"),
+            1
+        );
         assert_eq!(default_host(&c).unwrap().unwrap().id, 1);
     }
 
@@ -3748,10 +4305,18 @@ mod guest_edit_tests {
              UPDATE invitations SET response = 'maybe' WHERE event_id = 10 AND guest_id = 1;",
         )
         .unwrap();
-        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, false).unwrap() else { panic!() };
+        let MergeGuests::Merged(m) = merge_guests(&mut c, 1, 2, false).unwrap() else {
+            panic!()
+        };
         assert!(!m.email_moved);
         assert_eq!(m.kept.email.as_deref(), Some("maya.r@example.test"));
-        assert_eq!(count(&c, "SELECT count(*) FROM invitations WHERE event_id = 10 AND guest_id = 1 AND response = 'maybe'"), 1);
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM invitations WHERE event_id = 10 AND guest_id = 1 AND response = 'maybe'"
+            ),
+            1
+        );
         // The removed guest's address is free for someone else now.
         add_guest(&c, 4, "New", Some("maya@example.test"));
     }
@@ -3761,16 +4326,29 @@ mod guest_edit_tests {
         let mut c = db();
         add_guest(&c, 1, "Maya", Some("old@example.test"));
         add_guest(&c, 2, "Theo", Some("theo@example.test"));
-        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "new@example.test").unwrap() else {
+        let RequestEmailChange::Pending { token } =
+            request_email_change(&mut c, 1, "new@example.test").unwrap()
+        else {
             panic!()
         };
-        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email.as_deref(), Some("old@example.test"));
+        assert_eq!(
+            get_guest(&c, 1).unwrap().unwrap().email.as_deref(),
+            Some("old@example.test")
+        );
         let (g, email) = pending_email_change(&c, &token).unwrap().unwrap();
         assert_eq!((g.id, email.as_str()), (1, "new@example.test"));
-        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Done(g) if g.email.as_deref() == Some("new@example.test")));
+        assert!(
+            matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Done(g) if g.email.as_deref() == Some("new@example.test"))
+        );
         // Single use.
-        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Invalid));
-        assert!(matches!(confirm_email_change(&mut c, "nope").unwrap(), ConfirmEmailChange::Invalid));
+        assert!(matches!(
+            confirm_email_change(&mut c, &token).unwrap(),
+            ConfirmEmailChange::Invalid
+        ));
+        assert!(matches!(
+            confirm_email_change(&mut c, "nope").unwrap(),
+            ConfirmEmailChange::Invalid
+        ));
     }
 
     #[test]
@@ -3778,9 +4356,18 @@ mod guest_edit_tests {
         let mut c = db();
         add_guest(&c, 1, "Maya", None);
         add_guest(&c, 2, "Theo", Some("theo@example.test"));
-        assert!(matches!(request_email_change(&mut c, 1, "THEO@example.test").unwrap(), RequestEmailChange::Taken));
-        assert!(matches!(request_email_change(&mut c, 1, "free@example.test").unwrap(), RequestEmailChange::TooSoon(_)));
-        assert!(matches!(request_email_change(&mut c, 99, "x@example.test").unwrap(), RequestEmailChange::NotFound));
+        assert!(matches!(
+            request_email_change(&mut c, 1, "THEO@example.test").unwrap(),
+            RequestEmailChange::Taken
+        ));
+        assert!(matches!(
+            request_email_change(&mut c, 1, "free@example.test").unwrap(),
+            RequestEmailChange::TooSoon(_)
+        ));
+        assert!(matches!(
+            request_email_change(&mut c, 99, "x@example.test").unwrap(),
+            RequestEmailChange::NotFound
+        ));
     }
 
     #[test]
@@ -3788,41 +4375,73 @@ mod guest_edit_tests {
         let mut c = db();
         add_guest(&c, 1, "Maya", None);
         add_guest(&c, 2, "Theo", None);
-        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "shared@example.test").unwrap() else {
+        let RequestEmailChange::Pending { token } =
+            request_email_change(&mut c, 1, "shared@example.test").unwrap()
+        else {
             panic!()
         };
         // Someone else gets the address (the admin, say) before Maya clicks.
         update_guest(&mut c, 2, None, Some(Some("shared@example.test"))).unwrap();
-        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Taken));
+        assert!(matches!(
+            confirm_email_change(&mut c, &token).unwrap(),
+            ConfirmEmailChange::Taken
+        ));
         assert_eq!(get_guest(&c, 1).unwrap().unwrap().email, None);
 
-        c.execute("UPDATE guests SET email_change_requested_at = NULL", []).unwrap();
-        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "maya@example.test").unwrap() else {
+        c.execute("UPDATE guests SET email_change_requested_at = NULL", [])
+            .unwrap();
+        let RequestEmailChange::Pending { token } =
+            request_email_change(&mut c, 1, "maya@example.test").unwrap()
+        else {
             panic!()
         };
-        c.execute("UPDATE email_changes SET created_at = created_at - INTERVAL 25 HOUR", []).unwrap();
+        c.execute(
+            "UPDATE email_changes SET created_at = created_at - INTERVAL 25 HOUR",
+            [],
+        )
+        .unwrap();
         assert!(pending_email_change(&c, &token).unwrap().is_none());
-        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Invalid));
+        assert!(matches!(
+            confirm_email_change(&mut c, &token).unwrap(),
+            ConfirmEmailChange::Invalid
+        ));
     }
 
     #[test]
     fn setting_an_email_directly_cancels_a_pending_change() {
         let mut c = db();
         add_guest(&c, 1, "Maya", None);
-        let RequestEmailChange::Pending { token } = request_email_change(&mut c, 1, "a@example.test").unwrap() else {
+        let RequestEmailChange::Pending { token } =
+            request_email_change(&mut c, 1, "a@example.test").unwrap()
+        else {
             panic!()
         };
         update_guest(&mut c, 1, None, Some(Some("b@example.test"))).unwrap();
-        assert!(matches!(confirm_email_change(&mut c, &token).unwrap(), ConfirmEmailChange::Invalid));
-        assert_eq!(get_guest(&c, 1).unwrap().unwrap().email.as_deref(), Some("b@example.test"));
+        assert!(matches!(
+            confirm_email_change(&mut c, &token).unwrap(),
+            ConfirmEmailChange::Invalid
+        ));
+        assert_eq!(
+            get_guest(&c, 1).unwrap().unwrap().email.as_deref(),
+            Some("b@example.test")
+        );
     }
 
     #[test]
     fn merge_refuses_nonsense() {
         let mut c = merge_fixture();
-        assert!(matches!(merge_guests(&mut c, 1, 1, false).unwrap(), MergeGuests::SameGuest));
-        assert!(matches!(merge_guests(&mut c, 1, 99, false).unwrap(), MergeGuests::NotFound(99)));
-        assert!(matches!(merge_guests(&mut c, 99, 1, false).unwrap(), MergeGuests::NotFound(99)));
+        assert!(matches!(
+            merge_guests(&mut c, 1, 1, false).unwrap(),
+            MergeGuests::SameGuest
+        ));
+        assert!(matches!(
+            merge_guests(&mut c, 1, 99, false).unwrap(),
+            MergeGuests::NotFound(99)
+        ));
+        assert!(matches!(
+            merge_guests(&mut c, 99, 1, false).unwrap(),
+            MergeGuests::NotFound(99)
+        ));
     }
 }
 
@@ -3844,7 +4463,10 @@ mod host_request_tests {
     #[test]
     fn one_request_until_the_admin_answers() {
         let mut c = db();
-        assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::Asked(_))));
+        assert!(matches!(
+            ask_to_host(&mut c, 1).unwrap(),
+            Some(AskToHost::Asked(_))
+        ));
         let first = host_request(&c, 1).unwrap().expect("waiting");
         assert!(
             matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::AlreadyAsked(w)) if w == first),
@@ -3856,12 +4478,18 @@ mod host_request_tests {
         deny_host(&mut c, 1).unwrap();
         assert!(host_request(&c, 1).unwrap().is_none());
         assert!(host_requests(&c).unwrap().is_empty());
-        assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::Asked(_))));
+        assert!(matches!(
+            ask_to_host(&mut c, 1).unwrap(),
+            Some(AskToHost::Asked(_))
+        ));
 
         // Yes: the request is answered, and they host from now on.
         set_can_create_events(&mut c, 1, true).unwrap();
         assert!(host_request(&c, 1).unwrap().is_none());
-        assert!(matches!(ask_to_host(&mut c, 1).unwrap(), Some(AskToHost::AlreadyHost)));
+        assert!(matches!(
+            ask_to_host(&mut c, 1).unwrap(),
+            Some(AskToHost::AlreadyHost)
+        ));
         assert!(ask_to_host(&mut c, 99).unwrap().is_none(), "no such guest");
     }
 }
@@ -3882,23 +4510,37 @@ mod rotate_tests {
     }
 
     fn tokens(c: &Connection) -> (String, String) {
-        c.query_row("SELECT token, feed_token FROM guests WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        c.query_row(
+            "SELECT token, feed_token FROM guests WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
     }
 
     #[test]
     fn a_new_link_keeps_the_feed() {
         let mut c = db();
-        assert!(matches!(self_rotate(&mut c, 1, Rotate::Link).unwrap(), Some(SelfRotate::Done(_))));
+        assert!(matches!(
+            self_rotate(&mut c, 1, Rotate::Link).unwrap(),
+            Some(SelfRotate::Done(_))
+        ));
         let (link, feed) = tokens(&c);
         assert_ne!(link, "link");
         assert_eq!(feed, "feed");
 
         // Each has its own rate limit: a new feed right after a new link is fine.
-        assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::Done(_))));
+        assert!(matches!(
+            self_rotate(&mut c, 1, Rotate::Feed).unwrap(),
+            Some(SelfRotate::Done(_))
+        ));
         let (link2, feed2) = tokens(&c);
         assert_eq!(link2, link, "a new feed keeps the link");
         assert_ne!(feed2, "feed");
-        assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::TooSoon(_))));
+        assert!(matches!(
+            self_rotate(&mut c, 1, Rotate::Feed).unwrap(),
+            Some(SelfRotate::TooSoon(_))
+        ));
     }
 
     #[test]
@@ -3906,17 +4548,43 @@ mod rotate_tests {
         let mut c = db();
         // Before rc4 the calendar used the feed's address; upgrading keeps it.
         init(&mut c).unwrap();
-        assert_eq!(guest_by_calendar_token(&mut c, "feed").unwrap().unwrap().id, 1);
-        assert!(matches!(self_rotate(&mut c, 1, Rotate::Calendar).unwrap(), Some(SelfRotate::Done(_))));
-        let g = guest_by_feed_token(&mut c, "feed").unwrap().expect("a new calendar keeps the feed");
+        assert_eq!(
+            guest_by_calendar_token(&mut c, "feed").unwrap().unwrap().id,
+            1
+        );
+        assert!(matches!(
+            self_rotate(&mut c, 1, Rotate::Calendar).unwrap(),
+            Some(SelfRotate::Done(_))
+        ));
+        let g = guest_by_feed_token(&mut c, "feed")
+            .unwrap()
+            .expect("a new calendar keeps the feed");
         assert_ne!(g.calendar_token, "feed");
-        assert!(guest_by_calendar_token(&mut c, "feed").unwrap().is_none(), "the old calendar address is gone");
-        assert!(matches!(self_rotate(&mut c, 1, Rotate::Feed).unwrap(), Some(SelfRotate::Done(_))), "own rate limit");
-        assert_eq!(guest_by_calendar_token(&mut c, &g.calendar_token).unwrap().unwrap().id, 1, "a new feed keeps the calendar");
+        assert!(
+            guest_by_calendar_token(&mut c, "feed").unwrap().is_none(),
+            "the old calendar address is gone"
+        );
+        assert!(
+            matches!(
+                self_rotate(&mut c, 1, Rotate::Feed).unwrap(),
+                Some(SelfRotate::Done(_))
+            ),
+            "own rate limit"
+        );
+        assert_eq!(
+            guest_by_calendar_token(&mut c, &g.calendar_token)
+                .unwrap()
+                .unwrap()
+                .id,
+            1,
+            "a new feed keeps the calendar"
+        );
         // New guests get two different addresses.
         let mut fresh = Connection::open_in_memory().unwrap();
         init(&mut fresh).unwrap();
-        let CreateGuest::Created(new) = create_guest(&mut fresh, "Theo", None).unwrap() else { panic!() };
+        let CreateGuest::Created(new) = create_guest(&mut fresh, "Theo", None).unwrap() else {
+            panic!()
+        };
         assert_ne!(new.feed_token, new.calendar_token);
     }
 
@@ -3959,19 +4627,35 @@ mod sign_in_tests {
     #[test]
     fn only_a_guests_address_gets_a_link() {
         let mut c = db();
-        assert!(request_sign_in(&mut c, "nobody@example.test").unwrap().is_none());
+        assert!(
+            request_sign_in(&mut c, "nobody@example.test")
+                .unwrap()
+                .is_none()
+        );
         assert!(request_sign_in(&mut c, "  ").unwrap().is_none());
-        let (g, _) = request_sign_in(&mut c, " Rosa@Example.TEST ").unwrap().expect("case and spaces don't matter");
+        let (g, _) = request_sign_in(&mut c, " Rosa@Example.TEST ")
+            .unwrap()
+            .expect("case and spaces don't matter");
         assert_eq!(g.id, 1);
     }
 
     #[test]
     fn a_link_works_once() {
         let mut c = db();
-        let (_, token) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
-        assert_eq!(sign_in_link(&c, &token).unwrap().unwrap().id, 1, "looking doesn't use it up");
+        let (_, token) = request_sign_in(&mut c, "rosa@example.test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sign_in_link(&c, &token).unwrap().unwrap().id,
+            1,
+            "looking doesn't use it up"
+        );
         let (g, claimed) = use_sign_in_link(&mut c, &token).unwrap().unwrap();
-        assert_eq!((g.token.as_str(), claimed), ("link", false), "signs in with their private link");
+        assert_eq!(
+            (g.token.as_str(), claimed),
+            ("link", false),
+            "signs in with their private link"
+        );
         assert!(use_sign_in_link(&mut c, &token).unwrap().is_none());
         assert!(use_sign_in_link(&mut c, "nope").unwrap().is_none());
     }
@@ -3979,20 +4663,38 @@ mod sign_in_tests {
     #[test]
     fn links_expire_and_are_rate_limited() {
         let mut c = db();
-        let (_, first) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
-        assert!(request_sign_in(&mut c, "rosa@example.test").unwrap().is_none(), "too soon for another");
+        let (_, first) = request_sign_in(&mut c, "rosa@example.test")
+            .unwrap()
+            .unwrap();
+        assert!(
+            request_sign_in(&mut c, "rosa@example.test")
+                .unwrap()
+                .is_none(),
+            "too soon for another"
+        );
         backdate(&c, 3);
-        let (_, second) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
-        assert!(sign_in_link(&c, &first).unwrap().is_some(), "the earlier email still works");
+        let (_, second) = request_sign_in(&mut c, "rosa@example.test")
+            .unwrap()
+            .unwrap();
+        assert!(
+            sign_in_link(&c, &first).unwrap().is_some(),
+            "the earlier email still works"
+        );
         backdate(&c, 3 * 24 * 60 + 1);
-        assert!(use_sign_in_link(&mut c, &second).unwrap().is_none(), "expired after 3 days");
+        assert!(
+            use_sign_in_link(&mut c, &second).unwrap().is_none(),
+            "expired after 3 days"
+        );
     }
 
     #[test]
     fn signing_in_claims_a_first_link() {
         let mut c = db();
-        c.execute("UPDATE guests SET added_by = 1 WHERE id = 1", []).unwrap();
-        let (_, token) = request_sign_in(&mut c, "rosa@example.test").unwrap().unwrap();
+        c.execute("UPDATE guests SET added_by = 1 WHERE id = 1", [])
+            .unwrap();
+        let (_, token) = request_sign_in(&mut c, "rosa@example.test")
+            .unwrap()
+            .unwrap();
         let (g, claimed) = use_sign_in_link(&mut c, &token).unwrap().unwrap();
         assert!(claimed);
         assert_ne!(g.token, "link", "the link the host saw stops working");
@@ -4006,7 +4708,10 @@ mod plus_one_tests {
     fn db() -> (Connection, i64) {
         let mut c = Connection::open_in_memory().unwrap();
         init(&mut c).unwrap();
-        for (id, name, email) in [(1, "Ines", "ines@example.test"), (2, "Ben", "ben@example.test")] {
+        for (id, name, email) in [
+            (1, "Ines", "ines@example.test"),
+            (2, "Ben", "ben@example.test"),
+        ] {
             c.execute(
                 "INSERT INTO guests (id, name, email, token, feed_token) VALUES (?, ?, ?, ?, ?)",
                 params![id, name, email, new_token(), new_token()],
@@ -4024,51 +4729,91 @@ mod plus_one_tests {
             host_ids: &[1],
             created_by: None,
         };
-        let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else { panic!() };
+        let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else {
+            panic!()
+        };
         invite_in(&c, e.id, 2).unwrap();
         (c, e.id)
     }
 
     fn rsvp(c: &mut Connection, event: i64, response: &str, n: i64, names: &str) -> RsvpOutcome {
         let now: DateTime = "2099-01-01T00:00".parse().unwrap();
-        let answer = RsvpAnswer { response, plus_ones: n, plus_one_names: names, host_note: None, private: false };
+        let answer = RsvpAnswer {
+            response,
+            plus_ones: n,
+            plus_one_names: names,
+            host_note: None,
+            private: false,
+        };
         set_rsvp(c, event, 2, &answer, now, jiff::SignedDuration::ZERO).unwrap()
     }
 
     #[test]
     fn plus_ones_count_up_to_the_limit() {
         let (mut c, ev) = db();
-        assert!(matches!(rsvp(&mut c, ev, "yes", 3, ""), RsvpOutcome::TooManyPlusOnes(2)));
-        assert!(matches!(rsvp(&mut c, ev, "yes", 2, " Carmen, Luis "), RsvpOutcome::Saved));
+        assert!(matches!(
+            rsvp(&mut c, ev, "yes", 3, ""),
+            RsvpOutcome::TooManyPlusOnes(2)
+        ));
+        assert!(matches!(
+            rsvp(&mut c, ev, "yes", 2, " Carmen, Luis "),
+            RsvpOutcome::Saved
+        ));
         let i = guest_invitation(&mut c, 2, ev).unwrap().unwrap();
-        assert_eq!((i.plus_ones, i.plus_one_names.as_str()), (2, "Carmen, Luis"));
-        assert_eq!((i.counts.yes, i.counts.plus_ones), (2, 2), "host + Ben going, Ben bringing 2");
+        assert_eq!(
+            (i.plus_ones, i.plus_one_names.as_str()),
+            (2, "Carmen, Luis")
+        );
+        assert_eq!(
+            (i.counts.yes, i.counts.plus_ones),
+            (2, 2),
+            "host + Ben going, Ben bringing 2"
+        );
         let rows = rsvps_for_event(&mut c, ev).unwrap();
         assert_eq!(rows.iter().map(|r| r.plus_ones).sum::<i64>(), 2);
 
         // Only a yes brings anyone.
-        assert!(matches!(rsvp(&mut c, ev, "maybe", 2, "Carmen"), RsvpOutcome::Saved));
+        assert!(matches!(
+            rsvp(&mut c, ev, "maybe", 2, "Carmen"),
+            RsvpOutcome::Saved
+        ));
         let i = guest_invitation(&mut c, 2, ev).unwrap().unwrap();
-        assert_eq!((i.plus_ones, i.plus_one_names.as_str(), i.counts.plus_ones), (0, "", 0));
+        assert_eq!(
+            (i.plus_ones, i.plus_one_names.as_str(), i.counts.plus_ones),
+            (0, "", 0)
+        );
     }
 
     #[test]
     fn lowering_the_limit_keeps_rsvps() {
         let (mut c, ev) = db();
         rsvp(&mut c, ev, "yes", 2, "");
-        let edit = EventEdit { plus_one_limit: Some(0), ..Default::default() };
-        let EditOutcome::Edited(e, change) = edit_event(&mut c, ev, &edit).unwrap() else { panic!() };
+        let edit = EventEdit {
+            plus_one_limit: Some(0),
+            ..Default::default()
+        };
+        let EditOutcome::Edited(e, change) = edit_event(&mut c, ev, &edit).unwrap() else {
+            panic!()
+        };
         assert_eq!(e.plus_one_limit, 0);
         assert!(change.is_none(), "no banner for guests");
-        assert_eq!(guest_invitation(&mut c, 2, ev).unwrap().unwrap().plus_ones, 2);
-        assert!(matches!(rsvp(&mut c, ev, "yes", 1, ""), RsvpOutcome::TooManyPlusOnes(0)));
+        assert_eq!(
+            guest_invitation(&mut c, 2, ev).unwrap().unwrap().plus_ones,
+            2
+        );
+        assert!(matches!(
+            rsvp(&mut c, ev, "yes", 1, ""),
+            RsvpOutcome::TooManyPlusOnes(0)
+        ));
     }
 
     #[test]
     fn asking_the_host_to_invite_someone() {
         let (mut c, ev) = db();
         let now: DateTime = "2099-01-01T00:00".parse().unwrap();
-        let RequestInvite::Requested(r, hosts) = request_invite(&mut c, ev, 2, "Carmen", None, now).unwrap() else {
+        let RequestInvite::Requested(r, hosts) =
+            request_invite(&mut c, ev, 2, "Carmen", None, now).unwrap()
+        else {
             panic!()
         };
         assert_eq!(hosts.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
@@ -4077,20 +4822,59 @@ mod plus_one_tests {
             request_invite(&mut c, ev, 2, "Ines again", Some("INES@example.test"), now).unwrap(),
             RequestInvite::AlreadyInvited(n) if n == "Ines"
         ));
-        assert!(matches!(request_invite(&mut c, ev, 99, "X", None, now).unwrap(), RequestInvite::NotInvited));
+        assert!(matches!(
+            request_invite(&mut c, ev, 99, "X", None, now).unwrap(),
+            RequestInvite::NotInvited
+        ));
         let later: DateTime = "2099-06-01T00:00".parse().unwrap();
-        assert!(matches!(request_invite(&mut c, ev, 2, "X", None, later).unwrap(), RequestInvite::Closed));
+        assert!(matches!(
+            request_invite(&mut c, ev, 2, "X", None, later).unwrap(),
+            RequestInvite::Closed
+        ));
         for i in 1..MAX_PENDING_INVITE_REQUESTS {
-            assert!(matches!(request_invite(&mut c, ev, 2, &format!("P{i}"), None, now).unwrap(), RequestInvite::Requested(..)));
+            assert!(matches!(
+                request_invite(&mut c, ev, 2, &format!("P{i}"), None, now).unwrap(),
+                RequestInvite::Requested(..)
+            ));
         }
-        assert!(matches!(request_invite(&mut c, ev, 2, "One more", None, now).unwrap(), RequestInvite::TooMany));
+        assert!(matches!(
+            request_invite(&mut c, ev, 2, "One more", None, now).unwrap(),
+            RequestInvite::TooMany
+        ));
 
-        assert_eq!(pending_invite_requests(&c, ev).unwrap().len() as i64, MAX_PENDING_INVITE_REQUESTS);
-        assert!(resolve_invite_request(&mut c, ev, r.id, "declined").unwrap().is_some());
-        assert!(resolve_invite_request(&mut c, ev, r.id, "invited").unwrap().is_none(), "answered once");
-        assert_eq!(my_invite_requests(&c, ev, 2).unwrap().iter().find(|m| m.id == r.id).unwrap().outcome.as_deref(), Some("declined"));
-        assert_eq!(feed_invite_requests(&c, 1, 50).unwrap().len() as i64, MAX_PENDING_INVITE_REQUESTS);
-        assert!(feed_invite_requests(&c, 2, 50).unwrap().is_empty(), "only hosts get them in their feed");
+        assert_eq!(
+            pending_invite_requests(&c, ev).unwrap().len() as i64,
+            MAX_PENDING_INVITE_REQUESTS
+        );
+        assert!(
+            resolve_invite_request(&mut c, ev, r.id, "declined")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve_invite_request(&mut c, ev, r.id, "invited")
+                .unwrap()
+                .is_none(),
+            "answered once"
+        );
+        assert_eq!(
+            my_invite_requests(&c, ev, 2)
+                .unwrap()
+                .iter()
+                .find(|m| m.id == r.id)
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some("declined")
+        );
+        assert_eq!(
+            feed_invite_requests(&c, 1, 50).unwrap().len() as i64,
+            MAX_PENDING_INVITE_REQUESTS
+        );
+        assert!(
+            feed_invite_requests(&c, 2, 50).unwrap().is_empty(),
+            "only hosts get them in their feed"
+        );
     }
 }
 
@@ -4105,7 +4889,13 @@ mod notification_tests {
         for (id, name) in [(1, "Ines"), (2, "Ben")] {
             c.execute(
                 "INSERT INTO guests (id, name, email, token, feed_token) VALUES (?, ?, ?, ?, ?)",
-                params![id, name, format!("{name}@example.test"), new_token(), new_token()],
+                params![
+                    id,
+                    name,
+                    format!("{name}@example.test"),
+                    new_token(),
+                    new_token()
+                ],
             )
             .unwrap();
         }
@@ -4120,10 +4910,13 @@ mod notification_tests {
             host_ids: &[1],
             created_by: None,
         };
-        let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else { panic!() };
+        let CreateEvent::Created(e) = create_event(&mut c, new).unwrap() else {
+            panic!()
+        };
         invite_in(&c, e.id, 2).unwrap();
         // Reminders are opt-in; these two opted in.
-        c.execute("UPDATE guests SET email_reminders = true", []).unwrap();
+        c.execute("UPDATE guests SET email_reminders = true", [])
+            .unwrap();
         c.execute(
             &format!(
                 "UPDATE invitations SET response = 'yes', invited_at = invited_at - INTERVAL {invited_hours_ago} HOUR \
@@ -4146,8 +4939,15 @@ mod notification_tests {
     #[test]
     fn reminds_once_the_day_before() {
         let (mut c, _) = db("2099-05-15T18:00", 48);
-        c.execute("UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1", []).unwrap();
-        assert!(due(&mut c, "2099-05-14T17:00").is_empty(), "more than a day ahead");
+        c.execute(
+            "UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            due(&mut c, "2099-05-14T17:00").is_empty(),
+            "more than a day ahead"
+        );
         // Not the host, Ines: it's her party.
         assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ben"]);
         assert!(due(&mut c, "2099-05-14T20:00").is_empty(), "only once");
@@ -4156,11 +4956,22 @@ mod notification_tests {
     #[test]
     fn no_reminder_for_a_fresh_invite_no_or_cancelled() {
         let (mut c, ev) = db("2099-05-15T18:00", 1);
-        c.execute("UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1", []).unwrap();
-        assert!(due(&mut c, "2099-05-14T19:00").is_empty(), "Ben was only just invited (and Ines hosts)");
+        c.execute(
+            "UPDATE invitations SET invited_at = invited_at - INTERVAL 48 HOUR WHERE guest_id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            due(&mut c, "2099-05-14T19:00").is_empty(),
+            "Ben was only just invited (and Ines hosts)"
+        );
 
         let (mut c, ev2) = db("2099-05-15T18:00", 48);
-        c.execute("UPDATE invitations SET response = 'no' WHERE guest_id = 2", []).unwrap();
+        c.execute(
+            "UPDATE invitations SET response = 'no' WHERE guest_id = 2",
+            [],
+        )
+        .unwrap();
         set_cancelled(&mut c, ev2, true, "").unwrap();
         assert!(due(&mut c, "2099-05-14T19:00").is_empty());
         let _ = ev;
@@ -4174,25 +4985,59 @@ mod notification_tests {
         set_email_prefs(&c, 1, &prefs).unwrap();
         assert!(!email_prefs(&c, 1).unwrap().changes);
         assert_eq!(due(&mut c, "2099-05-14T19:00"), vec!["Ben"]);
-        let edit = EventEdit { starts_at: Some("2099-05-22T18:00".parse().unwrap()), ..Default::default() };
+        let edit = EventEdit {
+            starts_at: Some("2099-05-22T18:00".parse().unwrap()),
+            ..Default::default()
+        };
         edit_event(&mut c, ev, &edit).unwrap();
         assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
-        assert_eq!(recipients(&c, ev, None, EmailKind::Changes).unwrap().len(), 1, "Ines turned changes off");
-        assert_eq!(recipients(&c, ev, None, EmailKind::Invites).unwrap().len(), 2, "but not invitations");
+        assert_eq!(
+            recipients(&c, ev, None, EmailKind::Changes).unwrap().len(),
+            1,
+            "Ines turned changes off"
+        );
+        assert_eq!(
+            recipients(&c, ev, None, EmailKind::Invites).unwrap().len(),
+            2,
+            "but not invitations"
+        );
     }
 
     #[test]
     fn reminders_and_request_emails_are_opt_in() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
-        c.execute("UPDATE guests SET email_reminders = NULL", []).unwrap(); // as a new guest
+        c.execute("UPDATE guests SET email_reminders = NULL", [])
+            .unwrap(); // as a new guest
         let fresh = email_prefs(&c, 2).unwrap();
         assert!(fresh.invites && fresh.changes && !fresh.reminders && !fresh.requests);
         assert_eq!(fresh.digest, "off");
-        assert!(due(&mut c, "2099-05-14T19:00").is_empty(), "Ben never asked for reminders");
-        assert!(recipients(&c, ev, None, EmailKind::Requests).unwrap().is_empty());
-        set_email_prefs(&c, 2, &EmailPrefs { reminders: true, requests: true, ..fresh }).unwrap();
-        assert_eq!(recipients(&c, ev, None, EmailKind::Requests).unwrap().len(), 1);
-        let edit = EventEdit { starts_at: Some("2099-05-22T18:00".parse().unwrap()), ..Default::default() };
+        assert!(
+            due(&mut c, "2099-05-14T19:00").is_empty(),
+            "Ben never asked for reminders"
+        );
+        assert!(
+            recipients(&c, ev, None, EmailKind::Requests)
+                .unwrap()
+                .is_empty()
+        );
+        set_email_prefs(
+            &c,
+            2,
+            &EmailPrefs {
+                reminders: true,
+                requests: true,
+                ..fresh
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recipients(&c, ev, None, EmailKind::Requests).unwrap().len(),
+            1
+        );
+        let edit = EventEdit {
+            starts_at: Some("2099-05-22T18:00".parse().unwrap()),
+            ..Default::default()
+        };
         edit_event(&mut c, ev, &edit).unwrap();
         assert_eq!(due(&mut c, "2099-05-21T19:00"), vec!["Ben"]);
     }
@@ -4200,11 +5045,18 @@ mod notification_tests {
     #[test]
     fn turning_everything_off_before_carries_over() {
         let (mut c, _) = db("2099-05-15T18:00", 48);
-        c.execute("UPDATE guests SET email_notifications = false WHERE id = 2", []).unwrap();
+        c.execute(
+            "UPDATE guests SET email_notifications = false WHERE id = 2",
+            [],
+        )
+        .unwrap();
         init(&mut c).unwrap();
         let p = email_prefs(&c, 2).unwrap();
         assert!(!p.invites && !p.changes && !p.reminders && !p.requests);
-        assert!(email_prefs(&c, 1).unwrap().invites, "Ines never turned it off");
+        assert!(
+            email_prefs(&c, 1).unwrap().invites,
+            "Ines never turned it off"
+        );
         // Only once: turning invitations back on sticks after the next start.
         set_email_prefs(&c, 2, &EmailPrefs { invites: true, ..p }).unwrap();
         init(&mut c).unwrap();
@@ -4218,15 +5070,93 @@ mod notification_tests {
     #[test]
     fn only_hosts_announce() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
-        let ben = add_comment(&mut c, ev, 2, NewComment { content: "Hear ye", private: false, announce: true, parent: None }, now()).unwrap();
-        assert!(matches!(ben, CommentAdded::Added { announcement: false, .. }), "Ben isn't a host");
-        let ines = add_comment(&mut c, ev, 1, NewComment { content: "Bring a coat", private: false, announce: true, parent: None }, now()).unwrap();
-        assert!(matches!(ines, CommentAdded::Added { announcement: true, .. }));
-        let private = add_comment(&mut c, ev, 1, NewComment { content: "Secret", private: true, announce: true, parent: None }, now()).unwrap();
-        assert!(matches!(private, CommentAdded::Added { announcement: false, .. }), "private isn't announced");
+        let ben = add_comment(
+            &mut c,
+            ev,
+            2,
+            NewComment {
+                content: "Hear ye",
+                private: false,
+                announce: true,
+                parent: None,
+            },
+            now(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                ben,
+                CommentAdded::Added {
+                    announcement: false,
+                    ..
+                }
+            ),
+            "Ben isn't a host"
+        );
+        let ines = add_comment(
+            &mut c,
+            ev,
+            1,
+            NewComment {
+                content: "Bring a coat",
+                private: false,
+                announce: true,
+                parent: None,
+            },
+            now(),
+        )
+        .unwrap();
+        assert!(matches!(
+            ines,
+            CommentAdded::Added {
+                announcement: true,
+                ..
+            }
+        ));
+        let private = add_comment(
+            &mut c,
+            ev,
+            1,
+            NewComment {
+                content: "Secret",
+                private: true,
+                announce: true,
+                parent: None,
+            },
+            now(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                private,
+                CommentAdded::Added {
+                    announcement: false,
+                    ..
+                }
+            ),
+            "private isn't announced"
+        );
         let a = announcements(&c, &[ev]).unwrap();
-        assert_eq!(a.iter().map(|x| x.content.as_str()).collect::<Vec<_>>(), vec!["Bring a coat"]);
-        assert_eq!(add_comment(&mut c, ev, 99, NewComment { content: "Hi", private: false, announce: false, parent: None }, now()).unwrap(), CommentAdded::NotInvited);
+        assert_eq!(
+            a.iter().map(|x| x.content.as_str()).collect::<Vec<_>>(),
+            vec!["Bring a coat"]
+        );
+        assert_eq!(
+            add_comment(
+                &mut c,
+                ev,
+                99,
+                NewComment {
+                    content: "Hi",
+                    private: false,
+                    announce: false,
+                    parent: None
+                },
+                now()
+            )
+            .unwrap(),
+            CommentAdded::NotInvited
+        );
     }
 
     #[test]
@@ -4234,14 +5164,32 @@ mod notification_tests {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
         let at: DateTime = "2099-05-01T12:00".parse().unwrap();
         let grace = jiff::SignedDuration::from_hours(1);
-        let answer = RsvpAnswer { response: "yes", plus_ones: 0, plus_one_names: "", host_note: Some(" No nuts "), private: false };
+        let answer = RsvpAnswer {
+            response: "yes",
+            plus_ones: 0,
+            plus_one_names: "",
+            host_note: Some(" No nuts "),
+            private: false,
+        };
         set_rsvp(&mut c, ev, 2, &answer, at, grace).unwrap();
         // The list's form doesn't carry the note, and leaves it alone.
-        let answer = RsvpAnswer { response: "maybe", plus_ones: 0, plus_one_names: "", host_note: None, private: false };
+        let answer = RsvpAnswer {
+            response: "maybe",
+            plus_ones: 0,
+            plus_one_names: "",
+            host_note: None,
+            private: false,
+        };
         set_rsvp(&mut c, ev, 2, &answer, at, grace).unwrap();
-        assert_eq!(guest_invitation(&mut c, 2, ev).unwrap().unwrap().host_note, "No nuts");
+        assert_eq!(
+            guest_invitation(&mut c, 2, ev).unwrap().unwrap().host_note,
+            "No nuts"
+        );
         let rows = rsvps_for_event(&mut c, ev).unwrap();
-        assert_eq!(rows.iter().find(|r| r.guest.id == 2).unwrap().host_note, "No nuts");
+        assert_eq!(
+            rows.iter().find(|r| r.guest.id == 2).unwrap().host_note,
+            "No nuts"
+        );
     }
 
     #[test]
@@ -4257,17 +5205,46 @@ mod notification_tests {
         }
         let at: DateTime = "2099-05-01T12:00".parse().unwrap();
         let grace = jiff::SignedDuration::from_hours(1);
-        let yes = |plus_ones, private| RsvpAnswer { response: "yes", plus_ones, plus_one_names: "", host_note: None, private };
+        let yes = |plus_ones, private| RsvpAnswer {
+            response: "yes",
+            plus_ones,
+            plus_one_names: "",
+            host_note: None,
+            private,
+        };
         set_rsvp(&mut c, ev, 2, &yes(1, false), at, grace).unwrap();
         set_rsvp(&mut c, ev, 3, &yes(0, true), at, grace).unwrap();
-        let no = RsvpAnswer { response: "no", plus_ones: 0, plus_one_names: "", host_note: None, private: false };
+        let no = RsvpAnswer {
+            response: "no",
+            plus_ones: 0,
+            plus_one_names: "",
+            host_note: None,
+            private: false,
+        };
         set_rsvp(&mut c, ev, 4, &no, at, grace).unwrap();
         let rows = rsvps_for_event(&mut c, ev).unwrap();
         // Dev sees Ines (the host) and Ben by name, and Ben's plus-one and Ana as "more".
-        assert_eq!(Going::from_rsvps(&rows, 4), Going { names: vec!["Ines".into(), "Ben".into()], more: 2 });
+        assert_eq!(
+            Going::from_rsvps(&rows, 4),
+            Going {
+                names: vec!["Ines".into(), "Ben".into()],
+                more: 2
+            }
+        );
         // Ana sees herself, though she kept it private from everyone else.
-        assert_eq!(Going::from_rsvps(&rows, 3), Going { names: vec!["you".into(), "Ines".into(), "Ben".into()], more: 1 });
-        assert!(guest_invitation(&mut c, 3, ev).unwrap().unwrap().rsvp_private);
+        assert_eq!(
+            Going::from_rsvps(&rows, 3),
+            Going {
+                names: vec!["you".into(), "Ines".into(), "Ben".into()],
+                more: 1
+            }
+        );
+        assert!(
+            guest_invitation(&mut c, 3, ev)
+                .unwrap()
+                .unwrap()
+                .rsvp_private
+        );
         // Hosts still see it all.
         assert!(rows.iter().find(|r| r.guest.id == 3).unwrap().private);
     }
@@ -4286,11 +5263,23 @@ mod notification_tests {
         let (ice, chips) = (items[0].id, items[1].id);
         assert_eq!(items[1].bringer_name.as_deref(), Some("Ben"));
         assert!(bring(&mut c, ev, 1, BringAction::Claim(ice), now()).unwrap());
-        assert!(!bring(&mut c, ev, 2, BringAction::Claim(ice), now()).unwrap(), "Ines has it");
-        assert!(!bring(&mut c, ev, 2, BringAction::Unclaim(ice), now()).unwrap(), "not Ben's to drop");
+        assert!(
+            !bring(&mut c, ev, 2, BringAction::Claim(ice), now()).unwrap(),
+            "Ines has it"
+        );
+        assert!(
+            !bring(&mut c, ev, 2, BringAction::Unclaim(ice), now()).unwrap(),
+            "not Ben's to drop"
+        );
         assert!(bring(&mut c, ev, 1, BringAction::Unclaim(ice), now()).unwrap());
-        assert!(bring(&mut c, ev, 1, BringAction::Remove(chips), now()).unwrap(), "hosts can remove anything");
-        assert!(!bring(&mut c, ev, 2, BringAction::Remove(chips), now()).unwrap(), "already gone");
+        assert!(
+            bring(&mut c, ev, 1, BringAction::Remove(chips), now()).unwrap(),
+            "hosts can remove anything"
+        );
+        assert!(
+            !bring(&mut c, ev, 2, BringAction::Remove(chips), now()).unwrap(),
+            "already gone"
+        );
         set_cancelled(&mut c, ev, true, "").unwrap();
         assert!(!add(&mut c, 2, "Cups", true), "cancelled");
     }
@@ -4301,17 +5290,34 @@ mod notification_tests {
         comment_at(&mut c, ev, 1, "First", false, "2099-05-01T10:00");
         comment_at(&mut c, ev, 1, "Hosts only", true, "2099-05-01T10:30");
         comment_at(&mut c, ev, 2, "Mine", false, "2099-05-01T10:45");
-        assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev], (1, false), "never opened: Ines's public one");
+        assert_eq!(
+            unseen(&c, 2, &[ev]).unwrap()[&ev],
+            (1, false),
+            "never opened: Ines's public one"
+        );
         let t = |s: &str| format!("{s}Z").parse::<Timestamp>().unwrap();
-        assert_eq!(mark_seen(&mut c, 2, ev, t("2099-05-01T11:00")).unwrap(), None);
+        assert_eq!(
+            mark_seen(&mut c, 2, ev, t("2099-05-01T11:00")).unwrap(),
+            None
+        );
         assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev], (0, false));
         comment_at(&mut c, ev, 1, "Second", false, "2099-05-01T12:00");
-        let edit = EventEdit { location: Some("The park".into()), ..Default::default() };
+        let edit = EventEdit {
+            location: Some("The park".into()),
+            ..Default::default()
+        };
         edit_event(&mut c, ev, &edit).unwrap();
         // Changes are stamped with the real clock; put this one in the test's time.
-        c.execute("UPDATE event_changes SET changed_at = TIMESTAMP '2099-05-01 12:30:00'", []).unwrap();
+        c.execute(
+            "UPDATE event_changes SET changed_at = TIMESTAMP '2099-05-01 12:30:00'",
+            [],
+        )
+        .unwrap();
         assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev], (1, true));
-        assert_eq!(mark_seen(&mut c, 2, ev, t("2099-05-01T13:00")).unwrap(), Some(t("2099-05-01T11:00")));
+        assert_eq!(
+            mark_seen(&mut c, 2, ev, t("2099-05-01T13:00")).unwrap(),
+            Some(t("2099-05-01T11:00"))
+        );
     }
 
     #[test]
@@ -4323,7 +5329,11 @@ mod notification_tests {
         )
         .unwrap();
         invite_in(&c, ev, 3).unwrap();
-        c.execute("UPDATE invitations SET response = 'no' WHERE guest_id = 3", []).unwrap();
+        c.execute(
+            "UPDATE invitations SET response = 'no' WHERE guest_id = 3",
+            [],
+        )
+        .unwrap();
         let new = NewEventRow {
             title: "Picnic",
             starts_at: "2099-06-01T12:00".parse().unwrap(),
@@ -4335,16 +5345,36 @@ mod notification_tests {
             host_ids: &[1],
             created_by: None,
         };
-        let CreateEvent::Created(picnic) = create_event(&mut c, new).unwrap() else { panic!() };
-        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
-        let hosted = hosted_parties(&c, 1, picnic.id).unwrap();
-        assert_eq!((hosted.len(), hosted[0].id, hosted[0].to_invite), (1, ev, 2));
-        assert!(matches!(host_invite_from(&mut c, picnic.id, 2, ev, false, at).unwrap(), HostInviteOutcome::NotHost));
-        let HostInviteOutcome::Done(done) = host_invite_from(&mut c, picnic.id, 1, ev, true, at).unwrap() else {
+        let CreateEvent::Created(picnic) = create_event(&mut c, new).unwrap() else {
             panic!()
         };
-        assert_eq!(done.iter().map(|d| d.guest.name.as_str()).collect::<Vec<_>>(), vec!["Ben"], "only the yes");
-        assert_eq!(hosted_parties(&c, 1, picnic.id).unwrap()[0].to_invite, 1, "Sam's left");
+        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
+        let hosted = hosted_parties(&c, 1, picnic.id).unwrap();
+        assert_eq!(
+            (hosted.len(), hosted[0].id, hosted[0].to_invite),
+            (1, ev, 2)
+        );
+        assert!(matches!(
+            host_invite_from(&mut c, picnic.id, 2, ev, false, at).unwrap(),
+            HostInviteOutcome::NotHost
+        ));
+        let HostInviteOutcome::Done(done) =
+            host_invite_from(&mut c, picnic.id, 1, ev, true, at).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            done.iter()
+                .map(|d| d.guest.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Ben"],
+            "only the yes"
+        );
+        assert_eq!(
+            hosted_parties(&c, 1, picnic.id).unwrap()[0].to_invite,
+            1,
+            "Sam's left"
+        );
     }
 
     #[test]
@@ -4352,64 +5382,222 @@ mod notification_tests {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
         comment_at(&mut c, ev, 1, "From Ines", false, "2099-05-01T10:00");
         comment_at(&mut c, ev, 2, "From Ben", false, "2099-05-01T11:00");
-        let feed: Vec<String> = feed_comments(&mut c, 2, 10).unwrap().into_iter().map(|f| f.comment.content).collect();
+        let feed: Vec<String> = feed_comments(&mut c, 2, 10)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.comment.content)
+            .collect();
         assert_eq!(feed, vec!["From Ines"]);
     }
 
     #[test]
     fn a_private_question_gets_a_private_answer() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
-        c.execute("INSERT INTO guests (id, name, token, feed_token) VALUES (3, 'Ana', ?, ?)", params![new_token(), new_token()])
-            .unwrap();
+        c.execute(
+            "INSERT INTO guests (id, name, token, feed_token) VALUES (3, 'Ana', ?, ?)",
+            params![new_token(), new_token()],
+        )
+        .unwrap();
         invite_in(&c, ev, 3).unwrap();
         let at = now();
-        let CommentAdded::Added { id: q, .. } = add_comment(&mut c, ev, 2, NewComment { content: "Is there parking?", private: true, announce: false, parent: None }, at).unwrap()
-        else { panic!() };
-        // Ines (host) answers in the thread: private, like the question; not an announcement.
-        let answer = add_comment(&mut c, ev, 1, NewComment { content: "Out back", private: false, announce: true, parent: Some(q) }, at).unwrap();
-        assert!(matches!(answer, CommentAdded::Added { announcement: false, .. }));
-        let CommentAdded::Added { id: a, .. } = answer else { panic!() };
-        // A reply to the reply joins the same thread.
-        let CommentAdded::Added { id: thanks, .. } = add_comment(&mut c, ev, 2, NewComment { content: "Thanks", private: false, announce: false, parent: Some(a) }, at).unwrap()
-        else { panic!() };
-        let seen = |c: &mut Connection, who| -> Vec<(String, Option<i64>, bool)> {
-            comments_visible_to(c, who, &[ev]).unwrap().into_iter().map(|x| (x.content, x.parent_id, x.private)).collect()
+        let CommentAdded::Added { id: q, .. } = add_comment(
+            &mut c,
+            ev,
+            2,
+            NewComment {
+                content: "Is there parking?",
+                private: true,
+                announce: false,
+                parent: None,
+            },
+            at,
+        )
+        .unwrap() else {
+            panic!()
         };
-        let thread = vec![("Is there parking?".to_string(), None, true), ("Out back".into(), Some(q), true), ("Thanks".into(), Some(q), true)];
+        // Ines (host) answers in the thread: private, like the question; not an announcement.
+        let answer = add_comment(
+            &mut c,
+            ev,
+            1,
+            NewComment {
+                content: "Out back",
+                private: false,
+                announce: true,
+                parent: Some(q),
+            },
+            at,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer,
+            CommentAdded::Added {
+                announcement: false,
+                ..
+            }
+        ));
+        let CommentAdded::Added { id: a, .. } = answer else {
+            panic!()
+        };
+        // A reply to the reply joins the same thread.
+        let CommentAdded::Added { id: thanks, .. } = add_comment(
+            &mut c,
+            ev,
+            2,
+            NewComment {
+                content: "Thanks",
+                private: false,
+                announce: false,
+                parent: Some(a),
+            },
+            at,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let seen = |c: &mut Connection, who| -> Vec<(String, Option<i64>, bool)> {
+            comments_visible_to(c, who, &[ev])
+                .unwrap()
+                .into_iter()
+                .map(|x| (x.content, x.parent_id, x.private))
+                .collect()
+        };
+        let thread = vec![
+            ("Is there parking?".to_string(), None, true),
+            ("Out back".into(), Some(q), true),
+            ("Thanks".into(), Some(q), true),
+        ];
         assert_eq!(seen(&mut c, 2), thread, "Ben sees the host's answer");
         let emailed = |c: &Connection, reply| -> Vec<String> {
-            reply_recipients(c, reply).unwrap().unwrap().1.into_iter().map(|g| g.name).collect()
+            reply_recipients(c, reply)
+                .unwrap()
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|g| g.name)
+                .collect()
         };
-        assert_eq!(emailed(&c, a), vec!["Ben"], "the answer goes to whoever asked");
-        assert_eq!(emailed(&c, thanks), vec!["Ines"], "and his thanks to the host who answered");
+        assert_eq!(
+            emailed(&c, a),
+            vec!["Ben"],
+            "the answer goes to whoever asked"
+        );
+        assert_eq!(
+            emailed(&c, thanks),
+            vec!["Ines"],
+            "and his thanks to the host who answered"
+        );
         assert!(reply_recipients(&c, q).unwrap().is_none(), "not a reply");
-        c.execute("UPDATE guests SET email_replies = false WHERE id = 2", []).unwrap();
+        c.execute("UPDATE guests SET email_replies = false WHERE id = 2", [])
+            .unwrap();
         assert!(emailed(&c, a).is_empty(), "Ben turned reply emails off");
-        c.execute("UPDATE guests SET email_replies = true WHERE id = 2", []).unwrap();
-        c.execute("UPDATE guests SET email_replies = true WHERE id = 2", []).unwrap();
+        c.execute("UPDATE guests SET email_replies = true WHERE id = 2", [])
+            .unwrap();
+        c.execute("UPDATE guests SET email_replies = true WHERE id = 2", [])
+            .unwrap();
         assert_eq!(seen(&mut c, 1), thread);
         assert!(seen(&mut c, 3).is_empty(), "Ana sees none of it");
-        assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Me too", private: false, announce: false, parent: Some(q) }, at).unwrap(), CommentAdded::NoSuchComment);
-        assert_eq!(unseen(&c, 2, &[ev]).unwrap()[&ev].0, 1, "the answer counts as new for Ben");
+        assert_eq!(
+            add_comment(
+                &mut c,
+                ev,
+                3,
+                NewComment {
+                    content: "Me too",
+                    private: false,
+                    announce: false,
+                    parent: Some(q)
+                },
+                at
+            )
+            .unwrap(),
+            CommentAdded::NoSuchComment
+        );
+        assert_eq!(
+            unseen(&c, 2, &[ev]).unwrap()[&ev].0,
+            1,
+            "the answer counts as new for Ben"
+        );
         assert_eq!(feed_comments(&mut c, 2, 10).unwrap().len(), 1);
         // Public threads take anyone's replies; a comment on another party can't be replied to here.
-        let CommentAdded::Added { id: open, .. } = add_comment(&mut c, ev, 1, NewComment { content: "Bring chairs?", private: false, announce: false, parent: None }, at).unwrap()
-        else { panic!() };
-        assert!(matches!(add_comment(&mut c, ev, 3, NewComment { content: "I've got two", private: false, announce: false, parent: Some(open) }, at).unwrap(), CommentAdded::Added { .. }));
-        assert_eq!(add_comment(&mut c, ev, 3, NewComment { content: "Hm", private: false, announce: false, parent: Some(thanks + 1000) }, at).unwrap(), CommentAdded::NoSuchComment);
+        let CommentAdded::Added { id: open, .. } = add_comment(
+            &mut c,
+            ev,
+            1,
+            NewComment {
+                content: "Bring chairs?",
+                private: false,
+                announce: false,
+                parent: None,
+            },
+            at,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            add_comment(
+                &mut c,
+                ev,
+                3,
+                NewComment {
+                    content: "I've got two",
+                    private: false,
+                    announce: false,
+                    parent: Some(open)
+                },
+                at
+            )
+            .unwrap(),
+            CommentAdded::Added { .. }
+        ));
+        assert_eq!(
+            add_comment(
+                &mut c,
+                ev,
+                3,
+                NewComment {
+                    content: "Hm",
+                    private: false,
+                    announce: false,
+                    parent: Some(thanks + 1000)
+                },
+                at
+            )
+            .unwrap(),
+            CommentAdded::NoSuchComment
+        );
         // One email per thread until he looks at the party again.
         note_reply_mails(&c, q, &[2], at).unwrap();
         assert!(emailed(&c, a).is_empty(), "already told about this thread");
-        mark_seen(&mut c, 2, ev, at.checked_add(jiff::SignedDuration::from_secs(60)).unwrap()).unwrap();
-        assert_eq!(emailed(&c, a), vec!["Ben"], "he looked, so the next reply emails again");
+        mark_seen(
+            &mut c,
+            2,
+            ev,
+            at.checked_add(jiff::SignedDuration::from_secs(60)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            emailed(&c, a),
+            vec!["Ben"],
+            "he looked, so the next reply emails again"
+        );
     }
 
     #[test]
     fn wrong_passwords_lock_for_a_while() {
         let (c, _) = db("2099-05-15T18:00", 48);
-        c.execute("UPDATE guests SET email = 'ben@example.test' WHERE id = 2", []).unwrap();
+        c.execute(
+            "UPDATE guests SET email = 'ben@example.test' WHERE id = 2",
+            [],
+        )
+        .unwrap();
         let at = now();
-        let login = |when| password_login(&c, " BEN@example.test ", when).unwrap().unwrap();
+        let login = |when| {
+            password_login(&c, " BEN@example.test ", when)
+                .unwrap()
+                .unwrap()
+        };
         assert_eq!(login(at).hash, None, "no password yet");
         assert!(!has_password(&c, 2).unwrap());
         set_password(&c, 2, Some("$argon2id$x")).unwrap();
@@ -4427,7 +5615,11 @@ mod notification_tests {
         password_worked(&c, 2).unwrap();
         set_password(&c, 2, None).unwrap();
         assert_eq!(login(at).hash, None);
-        assert!(password_login(&c, "nobody@example.test", at).unwrap().is_none());
+        assert!(
+            password_login(&c, "nobody@example.test", at)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -4435,11 +5627,28 @@ mod notification_tests {
         let (c, ev) = db("2099-05-15T18:00", 48);
         assert_eq!(event_secret(&c, ev).unwrap(), DoorCode::default());
         set_event_secret(&c, ev, "  Buzz 4B  ", true).unwrap();
-        assert_eq!(event_secret(&c, ev).unwrap(), DoorCode { code: "Buzz 4B".into(), none_needed: false }, "a code wins");
+        assert_eq!(
+            event_secret(&c, ev).unwrap(),
+            DoorCode {
+                code: "Buzz 4B".into(),
+                none_needed: false
+            },
+            "a code wins"
+        );
         set_event_secret(&c, ev, " ", true).unwrap();
-        assert_eq!(event_secret(&c, ev).unwrap(), DoorCode { code: String::new(), none_needed: true });
+        assert_eq!(
+            event_secret(&c, ev).unwrap(),
+            DoorCode {
+                code: String::new(),
+                none_needed: true
+            }
+        );
         let mut e = get_event(&c, ev).unwrap().unwrap();
-        assert_eq!(e.secret_until(), "2099-05-16T06:00".parse().unwrap(), "no end time: 12 hours after the start");
+        assert_eq!(
+            e.secret_until(),
+            "2099-05-16T06:00".parse().unwrap(),
+            "no end time: 12 hours after the start"
+        );
         e.ends_at = Some("2099-05-15T23:00".parse().unwrap());
         assert_eq!(e.secret_until(), "2099-05-15T23:00".parse().unwrap());
     }
@@ -4447,10 +5656,24 @@ mod notification_tests {
     #[test]
     fn only_the_author_edits_a_comment() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
-        let CommentAdded::Added { id, .. } =
-            add_comment(&mut c, ev, 2, NewComment { content: "Bringing chips", private: true, ..Default::default() }, now()).unwrap()
-        else { panic!() };
-        assert!(!edit_comment(&c, id, 1, "Hacked", now()).unwrap(), "not even a host edits someone else's");
+        let CommentAdded::Added { id, .. } = add_comment(
+            &mut c,
+            ev,
+            2,
+            NewComment {
+                content: "Bringing chips",
+                private: true,
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(
+            !edit_comment(&c, id, 1, "Hacked", now()).unwrap(),
+            "not even a host edits someone else's"
+        );
         assert!(edit_comment(&c, id, 2, "Bringing chips and salsa", now()).unwrap());
         let mine = own_comment(&c, id, 2).unwrap().unwrap();
         assert_eq!(mine.content, "Bringing chips and salsa");
@@ -4461,7 +5684,22 @@ mod notification_tests {
 
     fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {
         let at: Timestamp = format!("{at}Z").parse().unwrap();
-        assert!(matches!(add_comment(c, ev, guest, NewComment { content: text, private, announce: false, parent: None }, at).unwrap(), CommentAdded::Added { .. }));
+        assert!(matches!(
+            add_comment(
+                c,
+                ev,
+                guest,
+                NewComment {
+                    content: text,
+                    private,
+                    announce: false,
+                    parent: None
+                },
+                at
+            )
+            .unwrap(),
+            CommentAdded::Added { .. }
+        ));
     }
 
     fn digests(c: &mut Connection, at: &str) -> Vec<(String, &'static str, Vec<String>)> {
@@ -4469,7 +5707,15 @@ mod notification_tests {
         take_due_digests(c, at, &TimeZone::UTC)
             .unwrap()
             .into_iter()
-            .map(|(g, p, cs)| (g.name, p, cs.into_iter().map(|c| format!("{}: {}", c.author, c.content)).collect()))
+            .map(|(g, p, cs)| {
+                (
+                    g.name,
+                    p,
+                    cs.into_iter()
+                        .map(|c| format!("{}: {}", c.author, c.content))
+                        .collect(),
+                )
+            })
             .collect()
     }
 
@@ -4482,15 +5728,37 @@ mod notification_tests {
         comment_at(&mut c, ev, 1, "Bring chairs?", false, "2099-05-01T10:00");
         comment_at(&mut c, ev, 2, "Will do", false, "2099-05-01T11:00");
         comment_at(&mut c, ev, 1, "Note to self", true, "2099-05-01T12:00");
-        assert!(digests(&mut c, "2099-05-02T07:00").is_empty(), "not before 8am");
+        assert!(
+            digests(&mut c, "2099-05-02T07:00").is_empty(),
+            "not before 8am"
+        );
         let d = digests(&mut c, "2099-05-02T08:00");
-        assert_eq!(d, vec![("Ben".into(), "daily", vec!["Ines: Bring chairs?".into()])],
-                   "not his own comment, nor Ines's private one");
+        assert_eq!(
+            d,
+            vec![("Ben".into(), "daily", vec!["Ines: Bring chairs?".into()])],
+            "not his own comment, nor Ines's private one"
+        );
         assert!(digests(&mut c, "2099-05-02T20:00").is_empty(), "once a day");
-        assert!(digests(&mut c, "2099-05-03T09:00").is_empty(), "nothing new, no email");
-        comment_at(&mut c, ev, 1, "Parking's out back", false, "2099-05-03T12:00");
-        assert!(digests(&mut c, "2099-05-03T13:00").is_empty(), "already done today");
-        assert_eq!(digests(&mut c, "2099-05-04T08:30")[0].2, vec!["Ines: Parking's out back".to_string()]);
+        assert!(
+            digests(&mut c, "2099-05-03T09:00").is_empty(),
+            "nothing new, no email"
+        );
+        comment_at(
+            &mut c,
+            ev,
+            1,
+            "Parking's out back",
+            false,
+            "2099-05-03T12:00",
+        );
+        assert!(
+            digests(&mut c, "2099-05-03T13:00").is_empty(),
+            "already done today"
+        );
+        assert_eq!(
+            digests(&mut c, "2099-05-04T08:30")[0].2,
+            vec!["Ines: Parking's out back".to_string()]
+        );
     }
 
     #[test]
@@ -4499,26 +5767,65 @@ mod notification_tests {
         let mut p = email_prefs(&c, 1).unwrap();
         p.digest = "weekly".into();
         set_email_prefs(&c, 1, &p).unwrap();
-        comment_at(&mut c, ev, 2, "I'm allergic to nuts", true, "2099-05-01T10:00");
+        comment_at(
+            &mut c,
+            ev,
+            2,
+            "I'm allergic to nuts",
+            true,
+            "2099-05-01T10:00",
+        );
         // 2099-05-04 is a Monday.
         assert!(digests(&mut c, "2099-05-03T09:00").is_empty(), "Sunday");
-        assert_eq!(digests(&mut c, "2099-05-04T09:00")[0].2, vec!["Ben: I'm allergic to nuts".to_string()]);
+        assert_eq!(
+            digests(&mut c, "2099-05-04T09:00")[0].2,
+            vec!["Ben: I'm allergic to nuts".to_string()]
+        );
         comment_at(&mut c, ev, 2, "Running late", false, "2099-05-05T10:00");
-        assert!(digests(&mut c, "2099-05-08T09:00").is_empty(), "a week apart");
+        assert!(
+            digests(&mut c, "2099-05-08T09:00").is_empty(),
+            "a week apart"
+        );
         assert_eq!(digests(&mut c, "2099-05-11T09:00")[0].1, "weekly");
         // Switching off and on again doesn't send a backlog.
         comment_at(&mut c, ev, 2, "Old news", false, "2099-05-12T10:00");
-        set_email_prefs(&c, 1, &EmailPrefs { digest: "off".into(), ..p.clone() }).unwrap();
-        set_email_prefs(&c, 1, &EmailPrefs { digest: "daily".into(), ..p }).unwrap();
+        set_email_prefs(
+            &c,
+            1,
+            &EmailPrefs {
+                digest: "off".into(),
+                ..p.clone()
+            },
+        )
+        .unwrap();
+        set_email_prefs(
+            &c,
+            1,
+            &EmailPrefs {
+                digest: "daily".into(),
+                ..p
+            },
+        )
+        .unwrap();
         comment_at(&mut c, ev, 2, "Fresh", false, "2099-05-30T10:00");
-        assert_eq!(digests(&mut c, "2099-05-30T12:00")[0].2, vec!["Ben: Fresh".to_string()]);
+        assert_eq!(
+            digests(&mut c, "2099-05-30T12:00")[0].2,
+            vec!["Ben: Fresh".to_string()]
+        );
     }
 
     #[test]
     fn no_reminder_right_after_answering() {
         let (mut c, _) = db("2099-05-15T18:00", 48);
-        c.execute("UPDATE invitations SET responded_at = CAST(now() AS TIMESTAMPTZ) WHERE guest_id = 2", []).unwrap();
-        assert!(due(&mut c, "2099-05-14T19:00").is_empty(), "Ben just said yes");
+        c.execute(
+            "UPDATE invitations SET responded_at = CAST(now() AS TIMESTAMPTZ) WHERE guest_id = 2",
+            [],
+        )
+        .unwrap();
+        assert!(
+            due(&mut c, "2099-05-14T19:00").is_empty(),
+            "Ben just said yes"
+        );
         c.execute(
             "UPDATE invitations SET responded_at = CAST(CAST(now() AS TIMESTAMP) - INTERVAL 13 HOUR AS TIMESTAMPTZ) \
              WHERE guest_id = 2",
@@ -4529,13 +5836,22 @@ mod notification_tests {
     }
 
     fn take_due_now(c: &mut Connection) -> Vec<(EventChange, Event, Option<i64>)> {
-        c.execute("UPDATE change_mail SET due_at = due_at - INTERVAL 1 HOUR", []).unwrap();
+        c.execute(
+            "UPDATE change_mail SET due_at = due_at - INTERVAL 1 HOUR",
+            [],
+        )
+        .unwrap();
         take_due_change_mail(c).unwrap()
     }
 
     fn move_to(c: &mut Connection, ev: i64, place: &str) {
-        let edit = EventEdit { location: Some(place.into()), ..Default::default() };
-        let EditOutcome::Edited(_, Some(change)) = edit_event(c, ev, &edit).unwrap() else { panic!("no change") };
+        let edit = EventEdit {
+            location: Some(place.into()),
+            ..Default::default()
+        };
+        let EditOutcome::Edited(_, Some(change)) = edit_event(c, ev, &edit).unwrap() else {
+            panic!("no change")
+        };
         queue_change_mail(c, &change, Some(1)).unwrap();
     }
 
@@ -4544,10 +5860,17 @@ mod notification_tests {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
         move_to(&mut c, ev, "The park");
         move_to(&mut c, ev, "Ines's backyard");
-        assert!(take_due_change_mail(&mut c).unwrap().is_empty(), "still waiting");
+        assert!(
+            take_due_change_mail(&mut c).unwrap().is_empty(),
+            "still waiting"
+        );
         let due = take_due_now(&mut c);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].0.before.location.as_deref(), Some("Ines's"), "from before the first edit");
+        assert_eq!(
+            due[0].0.before.location.as_deref(),
+            Some("Ines's"),
+            "from before the first edit"
+        );
         assert_eq!(due[0].1.location, "Ines's backyard");
         assert!(take_due_now(&mut c).is_empty(), "sent once");
 
@@ -4570,12 +5893,19 @@ mod session_tests {
     fn db() -> Connection {
         let mut c = Connection::open_in_memory().unwrap();
         init(&mut c).unwrap();
-        let CreateGuest::Created(_) = create_guest(&mut c, "Kenji", Some("kenji@example.test")).unwrap() else { panic!() };
+        let CreateGuest::Created(_) =
+            create_guest(&mut c, "Kenji", Some("kenji@example.test")).unwrap()
+        else {
+            panic!()
+        };
         c
     }
 
     fn link(c: &Connection) -> (i64, String) {
-        c.query_row("SELECT id, token FROM guests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        c.query_row("SELECT id, token FROM guests", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
     }
 
     fn age_link(c: &Connection, days: i64) {
@@ -4596,10 +5926,16 @@ mod session_tests {
         let a = create_session(&c, id).unwrap();
         let b = create_session(&c, id).unwrap();
         assert_eq!(guest_by_session(&mut c, &a).unwrap().unwrap().id, id);
-        assert!(guest_by_session(&mut c, &token).unwrap().is_none(), "the link isn't a session");
+        assert!(
+            guest_by_session(&mut c, &token).unwrap().is_none(),
+            "the link isn't a session"
+        );
         end_session(&c, &a).unwrap();
         assert!(guest_by_session(&mut c, &a).unwrap().is_none());
-        assert!(guest_by_session(&mut c, &b).unwrap().is_some(), "other browsers stay signed in");
+        assert!(
+            guest_by_session(&mut c, &b).unwrap().is_some(),
+            "other browsers stay signed in"
+        );
 
         // A new link signs out everywhere; the admin can choose not to.
         rotate_token(&mut c, id, false, true).unwrap();
@@ -4607,7 +5943,10 @@ mod session_tests {
         rotate_token(&mut c, id, false, false).unwrap();
         assert!(guest_by_session(&mut c, &b).unwrap().is_none());
         let d = create_session(&c, id).unwrap();
-        assert!(matches!(self_rotate(&mut c, id, Rotate::Link).unwrap(), Some(SelfRotate::Done(_))));
+        assert!(matches!(
+            self_rotate(&mut c, id, Rotate::Link).unwrap(),
+            Some(SelfRotate::Done(_))
+        ));
         assert!(guest_by_session(&mut c, &d).unwrap().is_none());
     }
 
@@ -4616,13 +5955,31 @@ mod session_tests {
         let mut c = db();
         let (id, _) = link(&c);
         let s = create_session(&c, id).unwrap();
-        c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 181 DAY", []).unwrap();
+        c.execute(
+            "UPDATE sessions SET last_used_at = last_used_at - INTERVAL 181 DAY",
+            [],
+        )
+        .unwrap();
         assert!(guest_by_session(&mut c, &s).unwrap().is_none());
         let s = create_session(&c, id).unwrap();
-        c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 179 DAY", []).unwrap();
-        assert!(guest_by_session(&mut c, &s).unwrap().is_some(), "used in time");
-        c.execute("UPDATE sessions SET last_used_at = last_used_at - INTERVAL 2 DAY WHERE token = ?", [&s]).unwrap();
-        assert!(guest_by_session(&mut c, &s).unwrap().is_some(), "and using it renewed it");
+        c.execute(
+            "UPDATE sessions SET last_used_at = last_used_at - INTERVAL 179 DAY",
+            [],
+        )
+        .unwrap();
+        assert!(
+            guest_by_session(&mut c, &s).unwrap().is_some(),
+            "used in time"
+        );
+        c.execute(
+            "UPDATE sessions SET last_used_at = last_used_at - INTERVAL 2 DAY WHERE token = ?",
+            [&s],
+        )
+        .unwrap();
+        assert!(
+            guest_by_session(&mut c, &s).unwrap().is_some(),
+            "and using it renewed it"
+        );
     }
 
     #[test]
@@ -4630,10 +5987,17 @@ mod session_tests {
         let c = db();
         let (id, _) = link(&c);
         age_link(&c, 100);
-        assert!(!link_works(&c, id, Some(90)).unwrap(), "issued 100 days ago, never used");
+        assert!(
+            !link_works(&c, id, Some(90)).unwrap(),
+            "issued 100 days ago, never used"
+        );
         link_used(&c, id).unwrap();
         assert!(link_works(&c, id, Some(90)).unwrap(), "used just now");
-        c.execute("UPDATE guests SET token_used_at = token_used_at - INTERVAL 91 DAY", []).unwrap();
+        c.execute(
+            "UPDATE guests SET token_used_at = token_used_at - INTERVAL 91 DAY",
+            [],
+        )
+        .unwrap();
         assert!(!link_works(&c, id, Some(90)).unwrap(), "unused for 91 days");
     }
 
@@ -4641,16 +6005,31 @@ mod session_tests {
     fn several_sign_in_emails_all_work_until_one_is_used() {
         let mut c = db();
         let (a, b) = {
-            let (_, a) = request_sign_in(&mut c, "kenji@example.test").unwrap().unwrap();
-            c.execute("UPDATE guests SET sign_in_requested_at = NULL", []).unwrap();
-            let (_, b) = request_sign_in(&mut c, "kenji@example.test").unwrap().unwrap();
+            let (_, a) = request_sign_in(&mut c, "kenji@example.test")
+                .unwrap()
+                .unwrap();
+            c.execute("UPDATE guests SET sign_in_requested_at = NULL", [])
+                .unwrap();
+            let (_, b) = request_sign_in(&mut c, "kenji@example.test")
+                .unwrap()
+                .unwrap();
             (a, b)
         };
-        assert!(sign_in_link(&c, &a).unwrap().is_some(), "the first email still works");
-        c.execute("UPDATE sign_in_links SET created_at = created_at - INTERVAL 71 HOUR", []).unwrap();
+        assert!(
+            sign_in_link(&c, &a).unwrap().is_some(),
+            "the first email still works"
+        );
+        c.execute(
+            "UPDATE sign_in_links SET created_at = created_at - INTERVAL 71 HOUR",
+            [],
+        )
+        .unwrap();
         assert!(sign_in_link(&c, &b).unwrap().is_some(), "within 3 days");
         assert!(use_sign_in_link(&mut c, &b).unwrap().is_some());
-        assert!(sign_in_link(&c, &a).unwrap().is_none(), "using one spends the rest");
+        assert!(
+            sign_in_link(&c, &a).unwrap().is_none(),
+            "using one spends the rest"
+        );
     }
 
     #[test]
@@ -4660,22 +6039,48 @@ mod session_tests {
         assert!(link_works(&c, id, Some(7)).unwrap());
         age_link(&c, 8);
         assert!(!link_works(&c, id, Some(7)).unwrap());
-        assert!(link_works(&c, id, None).unwrap(), "permanent without the setting");
+        assert!(
+            link_works(&c, id, None).unwrap(),
+            "permanent without the setting"
+        );
         rotate_token(&mut c, id, false, true).unwrap();
-        assert!(link_works(&c, id, Some(7)).unwrap(), "a new link starts afresh");
+        assert!(
+            link_works(&c, id, Some(7)).unwrap(),
+            "a new link starts afresh"
+        );
     }
 
     #[test]
     fn old_cookies_become_sessions_while_the_link_works() {
         let mut c = db();
         let (id, token) = link(&c);
-        let session = upgrade_legacy_cookie(&mut c, &token, Some(7)).unwrap().expect("upgraded");
+        let session = upgrade_legacy_cookie(&mut c, &token, Some(7))
+            .unwrap()
+            .expect("upgraded");
         assert_eq!(guest_by_session(&mut c, &session).unwrap().unwrap().id, id);
-        assert!(upgrade_legacy_cookie(&mut c, &session, Some(7)).unwrap().is_none(), "already a session");
-        assert!(upgrade_legacy_cookie(&mut c, "nope", Some(7)).unwrap().is_none());
+        assert!(
+            upgrade_legacy_cookie(&mut c, &session, Some(7))
+                .unwrap()
+                .is_none(),
+            "already a session"
+        );
+        assert!(
+            upgrade_legacy_cookie(&mut c, "nope", Some(7))
+                .unwrap()
+                .is_none()
+        );
         age_link(&c, 8);
-        assert!(upgrade_legacy_cookie(&mut c, &token, Some(7)).unwrap().is_none(), "an expired link can't sign in");
-        assert!(upgrade_legacy_cookie(&mut c, &token, None).unwrap().is_some());
+        assert!(
+            upgrade_legacy_cookie(&mut c, &token, Some(7))
+                .unwrap()
+                .is_none(),
+            "an expired link can't sign in"
+        );
+        assert!(
+            upgrade_legacy_cookie(&mut c, &token, None)
+                .unwrap()
+                .is_some()
+        );
     }
 }
 
@@ -4691,24 +6096,39 @@ pub const PASSKEYS_MAX: i64 = 20;
 
 /// The random ID a guest's passkeys are filed under on their devices.
 pub fn passkey_handle(c: &Connection, guest_id: i64) -> anyhow::Result<String> {
-    let existing: Option<String> =
-        c.query_row("SELECT passkey_handle FROM guests WHERE id = ?", [guest_id], |r| r.get(0)).optional()?.flatten();
+    let existing: Option<String> = c
+        .query_row(
+            "SELECT passkey_handle FROM guests WHERE id = ?",
+            [guest_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     if let Some(h) = existing {
         return Ok(h);
     }
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).expect("OS random number generator unavailable");
     let handle = crate::passkey::b64url(&raw);
-    c.execute("UPDATE guests SET passkey_handle = ? WHERE id = ?", params![handle, guest_id])?;
+    c.execute(
+        "UPDATE guests SET passkey_handle = ? WHERE id = ?",
+        params![handle, guest_id],
+    )?;
     Ok(handle)
 }
 
 /// Starts a ceremony: a fresh challenge, returned with its ID. `None` when
 /// too many are already waiting.
-pub fn new_passkey_challenge(c: &Connection, guest_id: Option<i64>) -> anyhow::Result<Option<(String, Vec<u8>)>> {
+pub fn new_passkey_challenge(
+    c: &Connection,
+    guest_id: Option<i64>,
+) -> anyhow::Result<Option<(String, Vec<u8>)>> {
     let now = crate::clock::now();
     let cutoff = utc_civil(now.checked_sub(PASSKEY_CHALLENGE_LIFE)?).to_string();
-    c.execute("DELETE FROM passkey_challenges WHERE created_at < CAST(? AS TIMESTAMP)", [&cutoff])?;
+    c.execute(
+        "DELETE FROM passkey_challenges WHERE created_at < CAST(? AS TIMESTAMP)",
+        [&cutoff],
+    )?;
     let waiting: i64 = c.query_row("SELECT count(*) FROM passkey_challenges", [], |r| r.get(0))?;
     if waiting >= PASSKEY_CHALLENGES_MAX {
         return Ok(None);
@@ -4725,7 +6145,10 @@ pub fn new_passkey_challenge(c: &Connection, guest_id: Option<i64>) -> anyhow::R
 
 /// Uses up a ceremony's challenge: (who started it, the challenge), if it
 /// exists and is still fresh.
-pub fn take_passkey_challenge(c: &Connection, id: &str) -> anyhow::Result<Option<(Option<i64>, Vec<u8>)>> {
+pub fn take_passkey_challenge(
+    c: &Connection,
+    id: &str,
+) -> anyhow::Result<Option<(Option<i64>, Vec<u8>)>> {
     let cutoff = utc_civil(crate::clock::now().checked_sub(PASSKEY_CHALLENGE_LIFE)?).to_string();
     let row: Option<(Option<i64>, String, bool)> = c
         .query_row(
@@ -4738,7 +6161,9 @@ pub fn take_passkey_challenge(c: &Connection, id: &str) -> anyhow::Result<Option
     if c.execute("DELETE FROM passkey_challenges WHERE id = ?", [id])? == 0 {
         return Ok(None);
     }
-    Ok(row.filter(|r| r.2).and_then(|(g, ch, _)| crate::passkey::from_b64url(&ch).map(|ch| (g, ch))))
+    Ok(row
+        .filter(|r| r.2)
+        .and_then(|(g, ch, _)| crate::passkey::from_b64url(&ch).map(|ch| (g, ch))))
 }
 
 /// A guest's passkey, as /me lists it.
@@ -4757,14 +6182,27 @@ pub enum AddPasskey {
     TooMany,
 }
 
-pub fn add_passkey(c: &mut Connection, guest_id: i64, key: &crate::passkey::NewPasskey, name: &str) -> anyhow::Result<AddPasskey> {
+pub fn add_passkey(
+    c: &mut Connection,
+    guest_id: i64,
+    key: &crate::passkey::NewPasskey,
+    name: &str,
+) -> anyhow::Result<AddPasskey> {
     let t = c.transaction()?;
     let id = crate::passkey::b64url(&key.credential_id);
-    let exists: bool = t.query_row("SELECT count(*) > 0 FROM passkeys WHERE credential_id = ?", [&id], |r| r.get(0))?;
+    let exists: bool = t.query_row(
+        "SELECT count(*) > 0 FROM passkeys WHERE credential_id = ?",
+        [&id],
+        |r| r.get(0),
+    )?;
     if exists {
         return Ok(AddPasskey::Duplicate);
     }
-    let count: i64 = t.query_row("SELECT count(*) FROM passkeys WHERE guest_id = ?", [guest_id], |r| r.get(0))?;
+    let count: i64 = t.query_row(
+        "SELECT count(*) FROM passkeys WHERE guest_id = ?",
+        [guest_id],
+        |r| r.get(0),
+    )?;
     if count >= PASSKEYS_MAX {
         return Ok(AddPasskey::TooMany);
     }
@@ -4792,7 +6230,10 @@ pub struct StoredPasskey {
     pub sign_count: u32,
 }
 
-pub fn passkey_by_credential(c: &Connection, credential_id: &[u8]) -> anyhow::Result<Option<StoredPasskey>> {
+pub fn passkey_by_credential(
+    c: &Connection,
+    credential_id: &[u8],
+) -> anyhow::Result<Option<StoredPasskey>> {
     let row: Option<(i64, i64, String, i64)> = c
         .query_row(
             "SELECT id, guest_id, public_key, sign_count FROM passkeys WHERE credential_id = ?",
@@ -4814,7 +6255,11 @@ pub fn passkey_by_credential(c: &Connection, credential_id: &[u8]) -> anyhow::Re
 pub fn passkey_used(c: &Connection, id: i64, sign_count: u32) -> anyhow::Result<()> {
     c.execute(
         "UPDATE passkeys SET sign_count = ?, last_used_at = CAST(? AS TIMESTAMP) WHERE id = ?",
-        params![sign_count as i64, utc_civil(crate::clock::now()).to_string(), id],
+        params![
+            sign_count as i64,
+            utc_civil(crate::clock::now()).to_string(),
+            id
+        ],
     )?;
     Ok(())
 }
@@ -4824,7 +6269,10 @@ pub fn passkeys_for(c: &Connection, guest_id: i64) -> anyhow::Result<Vec<Passkey
         "SELECT id, name, strftime(created_at, {SQL_ISO}), strftime(last_used_at, {SQL_ISO}) \
          FROM passkeys WHERE guest_id = ? ORDER BY id"
     ))?;
-    let ts = |d: Option<DateTime>| d.and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok()).map(|z| z.timestamp());
+    let ts = |d: Option<DateTime>| {
+        d.and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
+            .map(|z| z.timestamp())
+    };
     let rows = stmt.query_map([guest_id], |r| {
         Ok(PasskeyInfo {
             id: r.get(0)?,
@@ -4838,13 +6286,17 @@ pub fn passkeys_for(c: &Connection, guest_id: i64) -> anyhow::Result<Vec<Passkey
 
 /// The credential IDs a guest already has, so a device doesn't save a second.
 pub fn passkey_credentials(c: &Connection, guest_id: i64) -> anyhow::Result<Vec<String>> {
-    let mut stmt = c.prepare("SELECT credential_id FROM passkeys WHERE guest_id = ? ORDER BY id")?;
+    let mut stmt =
+        c.prepare("SELECT credential_id FROM passkeys WHERE guest_id = ? ORDER BY id")?;
     let rows = stmt.query_map([guest_id], |r| r.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
 pub fn delete_passkey(c: &Connection, guest_id: i64, id: i64) -> anyhow::Result<bool> {
-    Ok(c.execute("DELETE FROM passkeys WHERE id = ? AND guest_id = ?", [id, guest_id])? == 1)
+    Ok(c.execute(
+        "DELETE FROM passkeys WHERE id = ? AND guest_id = ?",
+        [id, guest_id],
+    )? == 1)
 }
 
 #[cfg(test)]
@@ -4856,7 +6308,11 @@ mod passkey_tests {
     fn a_passkey_from_start_to_lost_phone() {
         let mut c = Connection::open_in_memory().unwrap();
         init(&mut c).unwrap();
-        let CreateGuest::Created(g) = create_guest(&mut c, "Rosa", Some("rosa@example.test")).unwrap() else { panic!() };
+        let CreateGuest::Created(g) =
+            create_guest(&mut c, "Rosa", Some("rosa@example.test")).unwrap()
+        else {
+            panic!()
+        };
         let handle = passkey_handle(&c, g.id).unwrap();
         assert_eq!(passkey_handle(&c, g.id).unwrap(), handle, "stable");
         let rp = RelyingParty::from_public_url("https://party.example", "P").unwrap();
@@ -4865,24 +6321,51 @@ mod passkey_tests {
         let (id, challenge) = new_passkey_challenge(&c, Some(g.id)).unwrap().unwrap();
         let (client, obj) = d.register(&rp, &challenge);
         let key = verify_registration(&rp, &challenge, &client, &obj).unwrap();
-        assert_eq!(take_passkey_challenge(&c, &id).unwrap(), Some((Some(g.id), challenge.clone())));
+        assert_eq!(
+            take_passkey_challenge(&c, &id).unwrap(),
+            Some((Some(g.id), challenge.clone()))
+        );
         assert_eq!(take_passkey_challenge(&c, &id).unwrap(), None, "used once");
-        assert!(matches!(add_passkey(&mut c, g.id, &key, "phone").unwrap(), AddPasskey::Added));
-        assert!(matches!(add_passkey(&mut c, g.id, &key, "phone").unwrap(), AddPasskey::Duplicate));
-        assert_eq!(passkey_credentials(&c, g.id).unwrap(), vec![crate::passkey::b64url(&d.credential_id)]);
+        assert!(matches!(
+            add_passkey(&mut c, g.id, &key, "phone").unwrap(),
+            AddPasskey::Added
+        ));
+        assert!(matches!(
+            add_passkey(&mut c, g.id, &key, "phone").unwrap(),
+            AddPasskey::Duplicate
+        ));
+        assert_eq!(
+            passkey_credentials(&c, g.id).unwrap(),
+            vec![crate::passkey::b64url(&d.credential_id)]
+        );
 
         let (id, challenge) = new_passkey_challenge(&c, None).unwrap().unwrap();
         let (client, auth, sig) = d.sign_in(&rp, &challenge);
         let (_, ch) = take_passkey_challenge(&c, &id).unwrap().unwrap();
-        let stored = passkey_by_credential(&c, &d.credential_id).unwrap().unwrap();
+        let stored = passkey_by_credential(&c, &d.credential_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.guest_id, g.id);
-        let count = verify_assertion(&rp, &ch, &client, &auth, &sig, &stored.public_key, stored.sign_count).unwrap();
+        let count = verify_assertion(
+            &rp,
+            &ch,
+            &client,
+            &auth,
+            &sig,
+            &stored.public_key,
+            stored.sign_count,
+        )
+        .unwrap();
         passkey_used(&c, stored.id, count).unwrap();
         assert!(passkeys_for(&c, g.id).unwrap()[0].last_used_at.is_some());
 
         // Lost phone: a new link signs out everywhere and forgets passkeys.
         self_rotate(&mut c, g.id, Rotate::Link).unwrap();
-        assert!(passkey_by_credential(&c, &d.credential_id).unwrap().is_none());
+        assert!(
+            passkey_by_credential(&c, &d.credential_id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -4891,7 +6374,11 @@ mod passkey_tests {
         let mut c = c;
         init(&mut c).unwrap();
         let (id, _) = new_passkey_challenge(&c, None).unwrap().unwrap();
-        c.execute("UPDATE passkey_challenges SET created_at = created_at - INTERVAL 6 MINUTE", []).unwrap();
+        c.execute(
+            "UPDATE passkey_challenges SET created_at = created_at - INTERVAL 6 MINUTE",
+            [],
+        )
+        .unwrap();
         assert_eq!(take_passkey_challenge(&c, &id).unwrap(), None);
     }
 }

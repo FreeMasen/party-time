@@ -22,7 +22,9 @@ struct Mail {
 }
 
 fn send_later(state: &AppState, mails: Vec<Mail>) {
-    let Some(mailer) = state.mailer.clone() else { return };
+    let Some(mailer) = state.mailer.clone() else {
+        return;
+    };
     if mails.is_empty() {
         return;
     }
@@ -47,7 +49,10 @@ fn footer(state: &AppState) -> String {
 
 /// When, where and how many each guest can bring.
 fn details(event: &data::Event) -> String {
-    let mut s = format!("When:  {}\n", web::describe_when(event.starts_at, event.ends_at));
+    let mut s = format!(
+        "When:  {}\n",
+        web::describe_when(event.starts_at, event.ends_at)
+    );
     if !event.location.is_empty() {
         s += &format!("Where: {}\n", event.location);
     }
@@ -79,23 +84,40 @@ fn link(state: &AppState, guest: &data::Guest, event_id: i64) -> String {
 /// Emails the guests just invited to an event. `by` is the host who did it,
 /// or None for the admin (then the event's hosts are named); `note` is the
 /// host's optional message, quoted whole.
-pub fn invited(state: &AppState, event_id: i64, guest_ids: Vec<i64>, by: Option<String>, note: Option<String>) {
+pub fn invited(
+    state: &AppState,
+    event_id: i64,
+    guest_ids: Vec<i64>,
+    by: Option<String>,
+    note: Option<String>,
+) {
     if state.mailer.is_none() || guest_ids.is_empty() {
         return;
     }
     let state = state.clone();
     tokio::spawn(async move {
         let found = state
-            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&guest_ids), data::EmailKind::Invites)?)))
+            .db(move |c| {
+                Ok((
+                    data::get_event(c, event_id)?,
+                    data::recipients(c, event_id, Some(&guest_ids), data::EmailKind::Invites)?,
+                ))
+            })
             .await;
         let (Some(event), recipients) = (match found {
             Ok(f) => f,
-            Err(e) => return tracing::error!("couldn't look up invitation emails for event {event_id}: {e:#}"),
+            Err(e) => {
+                return tracing::error!(
+                    "couldn't look up invitation emails for event {event_id}: {e:#}"
+                );
+            }
         }) else {
             return;
         };
         let who = by.unwrap_or_else(|| web::describe_hosts(&event.hosts, "", false));
-        let note = note.map(|n| format!("A note from {who}:\n\n{n}\n\n")).unwrap_or_default();
+        let note = note
+            .map(|n| format!("A note from {who}:\n\n{n}\n\n"))
+            .unwrap_or_default();
         let mails = recipients
             .into_iter()
             .filter(|r| !r.is_host)
@@ -125,11 +147,20 @@ pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String
     let state = state.clone();
     tokio::spawn(async move {
         let found = state
-            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, None, data::EmailKind::Changes)?)))
+            .db(move |c| {
+                Ok((
+                    data::get_event(c, event_id)?,
+                    data::recipients(c, event_id, None, data::EmailKind::Changes)?,
+                ))
+            })
             .await;
         let (Some(event), recipients) = (match found {
             Ok(f) => f,
-            Err(e) => return tracing::error!("couldn't look up announcement emails for event {event_id}: {e:#}"),
+            Err(e) => {
+                return tracing::error!(
+                    "couldn't look up announcement emails for event {event_id}: {e:#}"
+                );
+            }
         }) else {
             return;
         };
@@ -166,7 +197,9 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
     tokio::spawn(async move {
         let found = state
             .db(move |c| {
-                let Some((root, to)) = data::reply_recipients(c, reply_id)? else { return Ok(None) };
+                let Some((root, to)) = data::reply_recipients(c, reply_id)? else {
+                    return Ok(None);
+                };
                 let ids: Vec<i64> = to.iter().map(|g| g.id).collect();
                 data::note_reply_mails(c, root.id, &ids, crate::clock::now())?;
                 Ok(data::get_event(c, root.event_id)?.map(|e| (root, to, e)))
@@ -175,9 +208,17 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
         let (root, recipients, event) = match found {
             Ok(Some(f)) => f,
             Ok(None) => return,
-            Err(e) => return tracing::error!("couldn't look up reply emails for comment {reply_id}: {e:#}"),
+            Err(e) => {
+                return tracing::error!(
+                    "couldn't look up reply emails for comment {reply_id}: {e:#}"
+                );
+            }
         };
-        let private = if root.private { "\n(Private: only you and the hosts see this thread.)\n" } else { "" };
+        let private = if root.private {
+            "\n(Private: only you and the hosts see this thread.)\n"
+        } else {
+            ""
+        };
         let mails = recipients
             .into_iter()
             .map(|g| {
@@ -209,7 +250,12 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
 /// A new time or place waits `data::CHANGE_MAIL_WAIT` for further edits and
 /// goes out as one email (see `send_due_changes`); a cancellation or
 /// restore goes now.
-pub fn changed(state: &AppState, event: data::Event, change: data::EventChange, actor: Option<i64>) {
+pub fn changed(
+    state: &AppState,
+    event: data::Event,
+    change: data::EventChange,
+    actor: Option<i64>,
+) {
     if state.mailer.is_none() {
         return;
     }
@@ -220,10 +266,14 @@ pub fn changed(state: &AppState, event: data::Event, change: data::EventChange, 
     tokio::spawn(async move {
         let event_id = event.id;
         let queued = match change.kind {
-            data::ChangeKind::Edited => state.db(move |c| data::queue_change_mail(c, &change, actor)).await.map(|_| None),
-            data::ChangeKind::Cancelled => {
-                state.db(move |c| data::drop_change_mail(c, event_id)).await.map(|_| Some(change))
-            }
+            data::ChangeKind::Edited => state
+                .db(move |c| data::queue_change_mail(c, &change, actor))
+                .await
+                .map(|_| None),
+            data::ChangeKind::Cancelled => state
+                .db(move |c| data::drop_change_mail(c, event_id))
+                .await
+                .map(|_| Some(change)),
             data::ChangeKind::Restored => Ok(Some(change)),
         };
         match queued {
@@ -244,18 +294,30 @@ pub async fn send_due_changes(state: &AppState) -> anyhow::Result<usize> {
     Ok(count)
 }
 
-async fn send_change(state: AppState, event: data::Event, change: data::EventChange, actor: Option<i64>) {
+async fn send_change(
+    state: AppState,
+    event: data::Event,
+    change: data::EventChange,
+    actor: Option<i64>,
+) {
     {
         let event_id = event.id;
         let found = state
             .db(move |c| {
                 let admin = data::default_host(c)?.map(|h| h.id);
-                Ok((data::recipients(c, event_id, None, data::EmailKind::Changes)?, admin))
+                Ok((
+                    data::recipients(c, event_id, None, data::EmailKind::Changes)?,
+                    admin,
+                ))
             })
             .await;
         let (recipients, actor) = match found {
             Ok((r, admin)) => (r, actor.or(admin)),
-            Err(e) => return tracing::error!("couldn't look up change emails for event {event_id}: {e:#}"),
+            Err(e) => {
+                return tracing::error!(
+                    "couldn't look up change emails for event {event_id}: {e:#}"
+                );
+            }
         };
         let (headline, summary) = web::describe_change(&change, &event);
         let ask_again = match change.kind {
@@ -266,7 +328,9 @@ async fn send_change(state: AppState, event: data::Event, change: data::EventCha
             .into_iter()
             .filter(|r| Some(r.guest.id) != actor)
             // Someone who said no doesn't need to hear it's off.
-            .filter(|r| !(change.kind == data::ChangeKind::Cancelled && r.response.as_deref() == Some("no")))
+            .filter(|r| {
+                !(change.kind == data::ChangeKind::Cancelled && r.response.as_deref() == Some("no"))
+            })
             .map(|r| Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
                 subject: headline.clone(),
@@ -292,9 +356,16 @@ pub fn request_invited(state: &AppState, request: data::InviteRequest, host_name
     tokio::spawn(async move {
         let (event_id, guest_id) = (request.event_id, request.requested_by);
         let found = state
-            .db(move |c| Ok((data::get_event(c, event_id)?, data::recipients(c, event_id, Some(&[guest_id]), data::EmailKind::Requests)?)))
+            .db(move |c| {
+                Ok((
+                    data::get_event(c, event_id)?,
+                    data::recipients(c, event_id, Some(&[guest_id]), data::EmailKind::Requests)?,
+                ))
+            })
             .await;
-        let Ok((Some(event), recipients)) = found else { return };
+        let Ok((Some(event), recipients)) = found else {
+            return;
+        };
         let mails = recipients
             .into_iter()
             .map(|r| Mail {
@@ -342,7 +413,9 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
     }
     let now = state.now().datetime();
     let now_utc = crate::clock::now();
-    let due = state.db(move |c| data::take_due_reminders(c, now, now_utc)).await?;
+    let due = state
+        .db(move |c| data::take_due_reminders(c, now, now_utc))
+        .await?;
     let count = due.len();
     let mails = due
         .into_iter()
@@ -383,7 +456,9 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
 /// guest with the new comments on their parties, grouped by party.
 pub async fn send_digests(state: &AppState) -> anyhow::Result<usize> {
     let (now_utc, tz) = (crate::clock::now(), state.tz.clone());
-    let due = state.db(move |c| data::take_due_digests(c, now_utc, &tz)).await?;
+    let due = state
+        .db(move |c| data::take_due_digests(c, now_utc, &tz))
+        .await?;
     let count = due.len();
     let mails = due
         .into_iter()
@@ -391,8 +466,16 @@ pub async fn send_digests(state: &AppState) -> anyhow::Result<usize> {
             let mut body = format!(
                 "Hi {},\n\n{} on your parties {}:\n",
                 guest.name,
-                if comments.len() == 1 { "One new comment".to_string() } else { format!("{} new comments", comments.len()) },
-                if period == "daily" { "since yesterday" } else { "this week" },
+                if comments.len() == 1 {
+                    "One new comment".to_string()
+                } else {
+                    format!("{} new comments", comments.len())
+                },
+                if period == "daily" {
+                    "since yesterday"
+                } else {
+                    "this week"
+                },
             );
             let mut parties = 0;
             let mut last = None;
@@ -400,12 +483,23 @@ pub async fn send_digests(state: &AppState) -> anyhow::Result<usize> {
                 if last != Some(c.event_id) {
                     parties += 1;
                     last = Some(c.event_id);
-                    body += &format!("\n{}\n{}/events/{}\n", c.event_title, state.public_url, c.event_id);
+                    body += &format!(
+                        "\n{}\n{}/events/{}\n",
+                        c.event_title, state.public_url, c.event_id
+                    );
                 }
                 // The whole comment, however long: never cut (the footer's
                 // opt-out comes after it).
-                let private = if c.private { " (to the hosts only)" } else { "" };
-                body += &format!("  {}{private}: {}\n", c.author, c.content.replace('\n', "\n    "));
+                let private = if c.private {
+                    " (to the hosts only)"
+                } else {
+                    ""
+                };
+                body += &format!(
+                    "  {}{private}: {}\n",
+                    c.author,
+                    c.content.replace('\n', "\n    ")
+                );
             }
             body += &footer(state);
             Mail {

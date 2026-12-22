@@ -8,7 +8,12 @@ use axum::http::HeaderValue;
 use clap::{Parser, Subcommand};
 use jiff::{SignedDuration, civil::DateTime, tz::TimeZone};
 use party::{
-    admin::{CommentRow, CssInfo, HostRequests, EmailTest, EmailTestResult, GuestEdit, GuestLink, MergeRequest, MergeResult, GuestSummary, HostChangeBody, EventCreation, ChangeNote, EventChangeResult, ImportGuests, ImportedRow, SetCss, InviteResult, NewEvent, NewGuest, NewInvite, RsvpRow},
+    admin::{
+        ChangeNote, CommentRow, CssInfo, EmailTest, EmailTestResult, EventChangeResult,
+        EventCreation, GuestEdit, GuestLink, GuestSummary, HostChangeBody, HostRequests,
+        ImportGuests, ImportedRow, InviteResult, MergeRequest, MergeResult, NewEvent, NewGuest,
+        NewInvite, RsvpRow, SetCss,
+    },
     client::AdminClient,
     data::{self, Event},
     state::AppState,
@@ -23,11 +28,21 @@ mod install;
 #[command(name = "party-time", version, propagate_version = true)]
 struct Cli {
     /// Address of the server's admin API.
-    #[arg(long, env = "PARTY_ADMIN_URL", default_value = "http://127.0.0.1:6566", global = true)]
+    #[arg(
+        long,
+        env = "PARTY_ADMIN_URL",
+        default_value = "http://127.0.0.1:6566",
+        global = true
+    )]
     admin_url: String,
 
     /// File the server writes its admin token to, and the CLI reads it from.
-    #[arg(long, env = "PARTY_ADMIN_TOKEN_FILE", default_value = "admin.token", global = true)]
+    #[arg(
+        long,
+        env = "PARTY_ADMIN_TOKEN_FILE",
+        default_value = "admin.token",
+        global = true
+    )]
     admin_token_file: PathBuf,
 
     /// Database file. Used by `serve` and `init`.
@@ -36,7 +51,12 @@ struct Cli {
 
     /// Base URL used in invite links, e.g. https://mashton.party. Used by
     /// `serve` and `init`.
-    #[arg(long, env = "PARTY_PUBLIC_URL", default_value = "http://localhost:6565", global = true)]
+    #[arg(
+        long,
+        env = "PARTY_PUBLIC_URL",
+        default_value = "http://localhost:6565",
+        global = true
+    )]
     public_url: String,
 
     #[command(subcommand)]
@@ -340,9 +360,7 @@ enum GuestCommand {
         id: i64,
     },
     /// Stop a guest creating parties. Ones they already made stay.
-    DisallowEvents {
-        id: i64,
-    },
+    DisallowEvents { id: i64 },
     /// List guests waiting on an answer to host. Say yes with
     /// `guest allow-events ID`, no with `guest deny-host ID`. Guests can
     /// only ask when `party-time init` turned it on (PARTY_HOST_REQUESTS).
@@ -425,14 +443,26 @@ fn parse_datetime(s: &str) -> Result<DateTime, String> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init { name, email, guest, defaults, answers, root, apply } => {
+        Command::Init {
+            name,
+            email,
+            guest,
+            defaults,
+            answers,
+            root,
+            apply,
+        } => {
             let spec = match (guest, name) {
                 (Some(id), _) => data::HostSpec::Existing(id),
                 (None, Some(name)) => data::HostSpec::New { name, email },
                 (None, None) => {
                     return match apply {
                         Some(plan) => install::apply_file(&plan),
-                        None => install::run(install::Options { defaults, answers, root }),
+                        None => install::run(install::Options {
+                            defaults,
+                            answers,
+                            root,
+                        }),
                     };
                 }
             };
@@ -440,11 +470,21 @@ fn main() -> anyhow::Result<()> {
             println!("Start the server with `party-time serve`.");
             Ok(())
         }
-        Command::Serve { listen, admin_listen, timezone, rsvp_grace, link_days, host_requests, passkeys, email } => {
+        Command::Serve {
+            listen,
+            admin_listen,
+            timezone,
+            rsvp_grace,
+            link_days,
+            host_requests,
+            passkeys,
+            email,
+        } => {
             let (db, public_url) = (cli.db, cli.public_url);
             let tz = match timezone {
-                Some(name) => TimeZone::get(&name)
-                    .with_context(|| format!("unknown time zone {name:?}"))?,
+                Some(name) => {
+                    TimeZone::get(&name).with_context(|| format!("unknown time zone {name:?}"))?
+                }
                 None => TimeZone::system(),
             };
             tokio::runtime::Runtime::new()?.block_on(serve(
@@ -470,7 +510,10 @@ fn main() -> anyhow::Result<()> {
 
 /// A non-negative duration like "24h" or "PT24H".
 fn parse_grace(s: &str) -> Result<SignedDuration, String> {
-    let d: SignedDuration = s.trim().parse().map_err(|e| format!("{e} (try something like 24h or 90m)"))?;
+    let d: SignedDuration = s
+        .trim()
+        .parse()
+        .map_err(|e| format!("{e} (try something like 24h or 90m)"))?;
     if d.is_negative() {
         return Err("can't be negative".into());
     }
@@ -486,25 +529,43 @@ fn init(db: &Path, public_url: &str, spec: data::HostSpec) -> anyhow::Result<()>
             if name.is_empty() {
                 bail!("--name can't be empty");
             }
-            let email = email.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+            let email = email
+                .map(|e| e.trim().to_lowercase())
+                .filter(|e| !e.is_empty());
             data::HostSpec::New { name, email }
         }
         existing => existing,
     };
     let mut conn = duckdb::Connection::open(db).with_context(|| {
-        format!("opening {} (stop `party-time serve` first; only one process can use it)", db.display())
+        format!(
+            "opening {} (stop `party-time serve` first; only one process can use it)",
+            db.display()
+        )
     })?;
     let link = |g: &data::Guest| format!("{}/i/{}", public_url.trim_end_matches('/'), g.token);
     match data::initialize(&mut conn, spec)? {
-        data::InitOutcome::Initialized { host, events_assigned } => {
-            println!("Initialized {}. Default host: {} (guest {}).", db.display(), host.name, host.id);
+        data::InitOutcome::Initialized {
+            host,
+            events_assigned,
+        } => {
+            println!(
+                "Initialized {}. Default host: {} (guest {}).",
+                db.display(),
+                host.name,
+                host.id
+            );
             if events_assigned > 0 {
                 println!("They now host the {events_assigned} existing events, RSVP'd yes.");
             }
             println!("Their link: {}", link(&host));
         }
         data::InitOutcome::AlreadyInitialized(host) => {
-            bail!("{} is already initialized; the default host is {} (guest {})", db.display(), host.name, host.id)
+            bail!(
+                "{} is already initialized; the default host is {} (guest {})",
+                db.display(),
+                host.name,
+                host.id
+            )
         }
         data::InitOutcome::NoSuchGuest(id) => bail!("no guest with id {id}"),
         data::InitOutcome::EmailTaken(g) => bail!(
@@ -535,7 +596,11 @@ async fn serve(
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                format!("{}=debug,party=debug,tower_http=debug", env!("CARGO_CRATE_NAME")).into()
+                format!(
+                    "{}=debug,party=debug,tower_http=debug",
+                    env!("CARGO_CRATE_NAME")
+                )
+                .into()
             }),
         )
         .with(tracing_subscriber::fmt::layer())
@@ -570,18 +635,26 @@ async fn serve(
         .with_link_days(link_days);
     match &state.passkeys {
         Some(rp) if !rp.origin.starts_with("https://") && rp.id != "localhost" => {
-            tracing::warn!("passkeys are on, but browsers only offer them over HTTPS; {} isn't", rp.origin)
+            tracing::warn!(
+                "passkeys are on, but browsers only offer them over HTTPS; {} isn't",
+                rp.origin
+            )
         }
         Some(rp) => tracing::info!("guests can sign in with passkeys for {}", rp.id),
         None => tracing::info!("passkeys are off"),
     }
     match state.link_days {
         Some(days) => tracing::info!("guests' links stop working after {days} days unused"),
-        None if link_days > 0 => tracing::warn!("PARTY_LINK_DAYS is set but outgoing email is off, so links stay permanent"),
+        None if link_days > 0 => tracing::warn!(
+            "PARTY_LINK_DAYS is set but outgoing email is off, so links stay permanent"
+        ),
         None => tracing::info!("guests' links don't expire"),
     }
     party::notify::spawn_reminders(state.clone());
-    tracing::info!("guests {} ask to host parties", if host_requests { "can" } else { "can't" });
+    tracing::info!(
+        "guests {} ask to host parties",
+        if host_requests { "can" } else { "can't" }
+    );
     tracing::info!("CSS framework: {} ({})", state.css().spec, state.css().url);
 
     let public = party::web::router(state.clone())
@@ -597,7 +670,13 @@ async fn serve(
     let admin_listener = tokio::net::TcpListener::bind(admin_listen).await?;
     tracing::info!("guests: http://{listen}, admin API: http://{admin_listen}");
     tokio::try_join!(
-        async { axum::serve(public_listener, public.into_make_service_with_connect_info::<SocketAddr>()).await },
+        async {
+            axum::serve(
+                public_listener,
+                public.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        },
         async { axum::serve(admin_listener, admin).await },
     )?;
     Ok(())
@@ -607,8 +686,8 @@ async fn serve(
 fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -639,8 +718,14 @@ fn print_to_tell(event_id: i64, names: &[String]) {
     if names.is_empty() {
         return;
     }
-    println!("{} said yes or maybe and may not check the site: {}", names.len(), names.join(", "));
-    println!("For a mail merge with their links: party-time guest export --event {event_id} -o guests.csv");
+    println!(
+        "{} said yes or maybe and may not check the site: {}",
+        names.len(),
+        names.join(", ")
+    );
+    println!(
+        "For a mail merge with their links: party-time guest export --event {event_id} -o guests.csv"
+    );
 }
 
 fn print_css(info: &CssInfo) {
@@ -660,8 +745,16 @@ fn describe_plus_ones(limit: i64) -> String {
     }
 }
 
-fn set_door(client: &AdminClient, event: i64, code: Option<String>, no_code: bool) -> anyhow::Result<data::DoorCode> {
-    let body = data::DoorCode { code: code.unwrap_or_default(), none_needed: no_code };
+fn set_door(
+    client: &AdminClient,
+    event: i64,
+    code: Option<String>,
+    no_code: bool,
+) -> anyhow::Result<data::DoorCode> {
+    let body = data::DoorCode {
+        code: code.unwrap_or_default(),
+        none_needed: no_code,
+    };
     client.post(&format!("/events/{event}/door"), &body)
 }
 
@@ -707,7 +800,12 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                     host_ids: hosts,
                 },
             )?;
-            println!("Created event {}: {} ({})", event.id, event.title, describe_span(&event));
+            println!(
+                "Created event {}: {} ({})",
+                event.id,
+                event.title,
+                describe_span(&event)
+            );
             println!("{}", describe_plus_ones(event.plus_one_limit));
             println!("Hosted by {}", event.hosts.join(", "));
             if door_code.is_some() || no_code {
@@ -752,7 +850,8 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             }
             let description = match description_file {
                 Some(path) => Some(
-                    std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?,
                 ),
                 None => description,
             };
@@ -774,7 +873,9 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             }
             if rsvp_by.is_some() || no_rsvp_by {
                 match r.event.rsvp_by {
-                    Some(by) => println!("Answers wanted by {}", by.strftime("%a %b %-d, %-I:%M %p")),
+                    Some(by) => {
+                        println!("Answers wanted by {}", by.strftime("%a %b %-d, %-I:%M %p"))
+                    }
                     None => println!("No RSVP-by time."),
                 }
             }
@@ -782,7 +883,11 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 None if plus_ones.is_some() || rsvp_by.is_some() || no_rsvp_by => {}
                 None => println!("Nothing changed: event {id} already looks like that."),
                 Some(change) => {
-                    println!("Updated event {id}: {} ({})", r.event.title, describe_span(&r.event));
+                    println!(
+                        "Updated event {id}: {} ({})",
+                        r.event.title,
+                        describe_span(&r.event)
+                    );
                     let b = &change.before;
                     if let Some(old) = &b.title {
                         println!("  title was: {old}");
@@ -790,13 +895,20 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                     if b.starts_at.is_some() || b.ends_changed {
                         let old = Event {
                             starts_at: b.starts_at.unwrap_or(r.event.starts_at),
-                            ends_at: if b.ends_changed { b.ends_at } else { r.event.ends_at },
+                            ends_at: if b.ends_changed {
+                                b.ends_at
+                            } else {
+                                r.event.ends_at
+                            },
                             ..r.event.clone()
                         };
                         println!("  time was:  {}", describe_span(&old));
                     }
                     if let Some(old) = &b.location {
-                        println!("  place was: {}", if old.is_empty() { "(none)" } else { old });
+                        println!(
+                            "  place was: {}",
+                            if old.is_empty() { "(none)" } else { old }
+                        );
                     }
                     if b.description_changed {
                         println!("  description updated");
@@ -809,14 +921,26 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             print_to_tell(id, &r.to_tell);
         }
         Command::Event(EventCommand::Cancel { id, note }) => {
-            let r: EventChangeResult = client.post(&format!("/events/{id}/cancel"), &ChangeNote { note })?;
-            println!("Cancelled event {id}: {} ({}).", r.event.title, describe_span(&r.event));
-            println!("Guests see a \"Cancelled\" banner and a feed entry, and can't RSVP. `event restore {id}` undoes it.");
+            let r: EventChangeResult =
+                client.post(&format!("/events/{id}/cancel"), &ChangeNote { note })?;
+            println!(
+                "Cancelled event {id}: {} ({}).",
+                r.event.title,
+                describe_span(&r.event)
+            );
+            println!(
+                "Guests see a \"Cancelled\" banner and a feed entry, and can't RSVP. `event restore {id}` undoes it."
+            );
             print_to_tell(id, &r.to_tell);
         }
         Command::Event(EventCommand::Restore { id, note }) => {
-            let r: EventChangeResult = client.post(&format!("/events/{id}/restore"), &ChangeNote { note })?;
-            println!("Event {id} is back on: {} ({}).", r.event.title, describe_span(&r.event));
+            let r: EventChangeResult =
+                client.post(&format!("/events/{id}/restore"), &ChangeNote { note })?;
+            println!(
+                "Event {id} is back on: {} ({}).",
+                r.event.title,
+                describe_span(&r.event)
+            );
             print_to_tell(id, &r.to_tell);
         }
         Command::Css(CssCommand::Show) => {
@@ -829,14 +953,25 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             print_css(&info);
         }
         Command::Host(HostCommand::Add { event, guest }) => {
-            let g: GuestLink = client.post(&format!("/events/{event}/hosts"), &HostChangeBody { guest_id: guest })?;
-            println!("{} (guest {}) now hosts event {event}, RSVP'd yes.", g.name, g.guest_id);
+            let g: GuestLink = client.post(
+                &format!("/events/{event}/hosts"),
+                &HostChangeBody { guest_id: guest },
+            )?;
+            println!(
+                "{} (guest {}) now hosts event {event}, RSVP'd yes.",
+                g.name, g.guest_id
+            );
             println!("Their link: {}", g.link);
         }
         Command::Host(HostCommand::Remove { event, guest }) => {
-            let g: GuestLink =
-                client.post(&format!("/events/{event}/hosts/remove"), &HostChangeBody { guest_id: guest })?;
-            println!("{} (guest {}) no longer hosts event {event}; they're still invited.", g.name, g.guest_id);
+            let g: GuestLink = client.post(
+                &format!("/events/{event}/hosts/remove"),
+                &HostChangeBody { guest_id: guest },
+            )?;
+            println!(
+                "{} (guest {}) no longer hosts event {event}; they're still invited.",
+                g.name, g.guest_id
+            );
         }
         Command::Event(EventCommand::List) => {
             let events: Vec<Event> = client.get("/events")?;
@@ -845,14 +980,23 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             }
             for e in events {
                 let cancelled = if e.cancelled { "  [cancelled]" } else { "" };
-                println!("{:>4}  {:<33}  {}  {}{cancelled}", e.id, describe_span(&e), e.title, e.location);
+                println!(
+                    "{:>4}  {:<33}  {}  {}{cancelled}",
+                    e.id,
+                    describe_span(&e),
+                    e.title,
+                    e.location
+                );
                 println!("      hosted by {}", e.hosts.join(", "));
             }
         }
         Command::Guest(GuestCommand::Add { name, email }) => {
             let g: GuestLink = client.post("/guests", &NewGuest { name, email })?;
             println!("Created guest {}: {}", g.guest_id, g.name);
-            println!("Invite them with `party-time invite --event <ID> --guest {}`", g.guest_id);
+            println!(
+                "Invite them with `party-time invite --event <ID> --guest {}`",
+                g.guest_id
+            );
             println!("Their link: {}", g.link);
         }
         Command::Guest(GuestCommand::List) => {
@@ -860,30 +1004,65 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             if guests.is_empty() {
                 println!("No guests yet. Create one with `party-time guest add`.");
             }
-            for GuestSummary { guest: g, invitations } in guests {
+            for GuestSummary {
+                guest: g,
+                invitations,
+            } in guests
+            {
                 let email = g.email.as_deref().unwrap_or("-");
                 let events = if invitations == 1 { "event" } else { "events" };
-                let creates = if g.can_create_events { "  [can create events]" } else { "" };
+                let creates = if g.can_create_events {
+                    "  [can create events]"
+                } else {
+                    ""
+                };
                 let added = match (g.added_by, g.link_unclaimed) {
-                    (Some(host), true) => format!("  [added by guest {host}; hasn't opened their link yet]"),
+                    (Some(host), true) => {
+                        format!("  [added by guest {host}; hasn't opened their link yet]")
+                    }
                     (Some(host), false) => format!("  [added by guest {host}]"),
                     (None, _) => String::new(),
                 };
-                println!("{:>4}  {}  <{email}>  ({invitations} {events}){creates}{added}", g.guest_id, g.name);
+                println!(
+                    "{:>4}  {}  <{email}>  ({invitations} {events}){creates}{added}",
+                    g.guest_id, g.name
+                );
                 println!("      link: {}", g.link);
                 println!("      feed: {}", g.feed);
                 println!("      calendar: {}", g.calendar);
             }
         }
         Command::Guest(GuestCommand::AllowEvents { id }) => {
-            let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: true })?;
-            let site = g.link.rsplit_once("/i/").map_or(g.link.as_str(), |(base, _)| base);
-            println!("{} (guest {}) can now create parties at {site}/events/new.", g.name, g.guest_id);
-            println!("They host whatever they create, and can invite people by email from its page.");
+            let g: GuestLink = client.post(
+                &format!("/guests/{id}/event-creation"),
+                &EventCreation { allowed: true },
+            )?;
+            let site = g
+                .link
+                .rsplit_once("/i/")
+                .map_or(g.link.as_str(), |(base, _)| base);
+            println!(
+                "{} (guest {}) can now create parties at {site}/events/new.",
+                g.name, g.guest_id
+            );
+            println!(
+                "They host whatever they create, and can invite people by email from its page."
+            );
         }
-        Command::Guest(GuestCommand::Edit { id, name, email, no_email }) => {
-            let g: GuestLink =
-                client.post(&format!("/guests/{id}/edit"), &GuestEdit { name, email, clear_email: no_email })?;
+        Command::Guest(GuestCommand::Edit {
+            id,
+            name,
+            email,
+            no_email,
+        }) => {
+            let g: GuestLink = client.post(
+                &format!("/guests/{id}/edit"),
+                &GuestEdit {
+                    name,
+                    email,
+                    clear_email: no_email,
+                },
+            )?;
             println!(
                 "Guest {}: {} <{}>",
                 g.guest_id,
@@ -892,7 +1071,14 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             );
         }
         Command::Guest(GuestCommand::Merge { keep, other, yes }) => {
-            let m: MergeResult = client.post("/guests/merge", &MergeRequest { keep, other, dry_run: !yes })?;
+            let m: MergeResult = client.post(
+                "/guests/merge",
+                &MergeRequest {
+                    keep,
+                    other,
+                    dry_run: !yes,
+                },
+            )?;
             let removed = match &m.removed_email {
                 Some(e) => format!("{} <{e}> (guest {})", m.removed_name, m.removed_id),
                 None => format!("{} (guest {})", m.removed_name, m.removed_id),
@@ -910,7 +1096,10 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 }
             };
             count(m.invitations_moved, "invitation(s) moved over");
-            count(m.invitations_combined, "invitation(s) to events both were invited to combined");
+            count(
+                m.invitations_combined,
+                "invitation(s) to events both were invited to combined",
+            );
             count(m.comments_moved, "comment(s) moved over");
             count(m.events_moved, "event(s) they created moved over");
             count(m.guests_added_moved, "guest(s) they added moved over");
@@ -919,9 +1108,16 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 lines.push(format!("{} becomes the default host", m.kept.name));
             }
             if m.email_moved {
-                lines.push(format!("{} gets the email {}", m.kept.name, m.kept.email.as_deref().unwrap_or_default()));
+                lines.push(format!(
+                    "{} gets the email {}",
+                    m.kept.name,
+                    m.kept.email.as_deref().unwrap_or_default()
+                ));
             }
-            lines.push(format!("guest {} deleted, so their link stops working", m.removed_id));
+            lines.push(format!(
+                "guest {} deleted, so their link stops working",
+                m.removed_id
+            ));
             for l in lines {
                 println!("  - {l}");
             }
@@ -936,25 +1132,45 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             println!("Sent a test email to {to} via {}.", r.via);
         }
         Command::Guest(GuestCommand::Requests) => {
-            let HostRequests { enabled, requests: rows } = client.get("/guests/host-requests")?;
+            let HostRequests {
+                enabled,
+                requests: rows,
+            } = client.get("/guests/host-requests")?;
             if !enabled {
-                println!("Guests can't ask to host from the site (turn it on with `sudo party-time init`).");
+                println!(
+                    "Guests can't ask to host from the site (turn it on with `sudo party-time init`)."
+                );
             }
             if rows.is_empty() {
                 println!("Nobody is waiting to host.");
             }
             for r in rows {
                 let email = r.email.as_deref().unwrap_or("no email");
-                println!("{:>4}  {}  <{email}>  asked {} UTC", r.guest_id, r.name, r.asked_at.replace('T', " "));
+                println!(
+                    "{:>4}  {}  <{email}>  asked {} UTC",
+                    r.guest_id,
+                    r.name,
+                    r.asked_at.replace('T', " ")
+                );
             }
         }
         Command::Guest(GuestCommand::DenyHost { id }) => {
-            let g: GuestLink = client.post(&format!("/guests/{id}/deny-host"), &serde_json::json!({}))?;
-            println!("Said no to {} (guest {}) hosting. They can ask again later.", g.name, g.guest_id);
+            let g: GuestLink =
+                client.post(&format!("/guests/{id}/deny-host"), &serde_json::json!({}))?;
+            println!(
+                "Said no to {} (guest {}) hosting. They can ask again later.",
+                g.name, g.guest_id
+            );
         }
         Command::Guest(GuestCommand::DisallowEvents { id }) => {
-            let g: GuestLink = client.post(&format!("/guests/{id}/event-creation"), &EventCreation { allowed: false })?;
-            println!("{} (guest {}) can no longer create parties. Parties they already made are unchanged.", g.name, g.guest_id);
+            let g: GuestLink = client.post(
+                &format!("/guests/{id}/event-creation"),
+                &EventCreation { allowed: false },
+            )?;
+            println!(
+                "{} (guest {}) can no longer create parties. Parties they already made are unchanged.",
+                g.name, g.guest_id
+            );
         }
         Command::Guest(GuestCommand::Export { event, output }) => {
             let path = match event {
@@ -965,18 +1181,24 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let csv = String::from_utf8(csv).context("the server sent CSV that isn't UTF-8")?;
             match output {
                 Some(path) => {
-                    write_private_file(&path, &csv).with_context(|| format!("writing {}", path.display()))?;
+                    write_private_file(&path, &csv)
+                        .with_context(|| format!("writing {}", path.display()))?;
                     let rows = csv.lines().count().saturating_sub(1);
                     eprintln!("Wrote {rows} guests to {}.", path.display());
                 }
                 None => print!("{csv}"),
             }
         }
-        Command::Guest(GuestCommand::Import { file, event, keep_hosts }) => {
+        Command::Guest(GuestCommand::Import {
+            file,
+            event,
+            keep_hosts,
+        }) => {
             let text = if file.as_os_str() == "-" {
                 std::io::read_to_string(std::io::stdin()).context("reading standard input")?
             } else {
-                std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
+                std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading {}", file.display()))?
             };
             let mut rows = party::guest_csv::parse_import(&text)?;
             let mut demoted = 0;
@@ -986,8 +1208,13 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                     demoted += 1;
                 }
             }
-            let imported: Vec<ImportedRow> =
-                client.post("/guests/import", &ImportGuests { event_id: event, rows })?;
+            let imported: Vec<ImportedRow> = client.post(
+                "/guests/import",
+                &ImportGuests {
+                    event_id: event,
+                    rows,
+                },
+            )?;
             let mut created = 0;
             let mut invited = 0;
             for r in &imported {
@@ -1005,10 +1232,18 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                     data::Invited::AlreadyHost => ", already a host",
                 };
                 created += usize::from(r.matched == data::Matched::Created);
-                invited += usize::from(matches!(r.invited, data::Invited::Invited | data::Invited::MadeHost));
-                println!("line {:>3}  {:>4}  {}  ({matched}{action})", r.line, r.guest.guest_id, r.guest.name);
+                invited += usize::from(matches!(
+                    r.invited,
+                    data::Invited::Invited | data::Invited::MadeHost
+                ));
+                println!(
+                    "line {:>3}  {:>4}  {}  ({matched}{action})",
+                    r.line, r.guest.guest_id, r.guest.name
+                );
             }
-            let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+            let plural = |n: usize, one: &str, many: &str| {
+                format!("{n} {}", if n == 1 { one } else { many })
+            };
             print!(
                 "Imported {}: {}",
                 plural(imported.len(), "row", "rows"),
@@ -1026,19 +1261,33 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             }
             if created > 0 {
                 println!("New guests need their link before they can see anything:");
-                for r in imported.iter().filter(|r| r.matched == data::Matched::Created) {
+                for r in imported
+                    .iter()
+                    .filter(|r| r.matched == data::Matched::Created)
+                {
                     println!("  {}: {}", r.guest.name, r.guest.link);
                 }
             }
         }
         Command::Invite { event, guest } => {
-            let r: InviteResult =
-                client.post("/invites", &NewInvite { event_id: event, guest_id: guest })?;
+            let r: InviteResult = client.post(
+                "/invites",
+                &NewInvite {
+                    event_id: event,
+                    guest_id: guest,
+                },
+            )?;
             let g = r.guest;
             if r.already_invited {
-                println!("{} (guest {}) was already invited to event {event}.", g.name, g.guest_id);
+                println!(
+                    "{} (guest {}) was already invited to event {event}.",
+                    g.name, g.guest_id
+                );
             } else {
-                println!("Invited {} (guest {}) to event {event}.", g.name, g.guest_id);
+                println!(
+                    "Invited {} (guest {}) to event {event}.",
+                    g.name, g.guest_id
+                );
             }
             println!("Their link (same for all their events): {}", g.link);
         }
@@ -1051,7 +1300,10 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 let email = r.guest.email.as_deref().unwrap_or("-");
                 let response = r.response.as_deref().unwrap_or("(no reply)");
                 let host = if r.is_host { "  [host]" } else { "" };
-                println!("{:>4}  {:<10}  {}  <{email}>{host}", r.guest.guest_id, response, r.guest.name);
+                println!(
+                    "{:>4}  {:<10}  {}  <{email}>{host}",
+                    r.guest.guest_id, response, r.guest.name
+                );
                 println!("      link: {}", r.guest.link);
             }
         }
@@ -1060,7 +1312,11 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             if comments.is_empty() {
                 println!("No comments on event {event} yet.");
             }
-            for CommentRow { comment: c, submitted } in comments {
+            for CommentRow {
+                comment: c,
+                submitted,
+            } in comments
+            {
                 let private = if c.private { "  [private]" } else { "" };
                 println!("{submitted}  {} (guest {}){private}", c.author, c.guest_id);
                 for line in c.content.lines() {
@@ -1081,23 +1337,34 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 .with_context(|| format!("creating {}", path.display()))?;
             std::io::Write::write_all(&mut file, &archive)
                 .with_context(|| format!("writing {}", path.display()))?;
-            println!("Saved {} ({} KB).", path.display(), archive.len().div_ceil(1024));
+            println!(
+                "Saved {} ({} KB).",
+                path.display(),
+                archive.len().div_ceil(1024)
+            );
             println!(
                 "To restore: stop the server, delete the database's .wal file if there is one \
                  (it belongs to the old database), then `tar -xJf {}` where the database lives.",
                 path.display()
             );
         }
-        Command::RotateLink { guest, feed, keep_signed_in } => {
-            let g: GuestLink =
-                client.post_empty(&format!("/guests/{guest}/rotate-link?feed={feed}&keep_sessions={keep_signed_in}"))?;
+        Command::RotateLink {
+            guest,
+            feed,
+            keep_signed_in,
+        } => {
+            let g: GuestLink = client.post_empty(&format!(
+                "/guests/{guest}/rotate-link?feed={feed}&keep_sessions={keep_signed_in}"
+            ))?;
             println!("New link for {} (the old one no longer works):", g.name);
             if !keep_signed_in {
                 println!("They're signed out everywhere until they open it (or sign in by email).");
             }
             println!("{}", g.link);
             if feed {
-                println!("Their feed and calendar URLs changed too, so they'll need to subscribe again:");
+                println!(
+                    "Their feed and calendar URLs changed too, so they'll need to subscribe again:"
+                );
             } else {
                 println!("Their feed and calendar URLs didn't change (--feed replaces them too):");
             }

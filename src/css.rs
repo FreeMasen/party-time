@@ -193,7 +193,10 @@ pub const PRESETS: &[Preset] = &[
         classes: CLASSLESS,
         // Dark when <html color-scheme="dark">; it doesn't follow the system
         // by itself, so the theme script always sets it.
-        html_attrs: &[("data-fw", "classless"), ("data-effective-attr", "color-scheme")],
+        html_attrs: &[
+            ("data-fw", "classless"),
+            ("data-effective-attr", "color-scheme"),
+        ],
         variants: None,
     },
     Preset {
@@ -286,7 +289,10 @@ pub struct CssChoice {
 }
 
 fn owned_pairs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 impl CssChoice {
@@ -301,7 +307,10 @@ impl CssChoice {
                     ("data-auto", p.url),
                     ("data-light", v.light),
                     ("data-dark", v.dark),
-                    ("data-auto-native", if v.auto_native { "true" } else { "false" }),
+                    (
+                        "data-auto-native",
+                        if v.auto_native { "true" } else { "false" },
+                    ),
                 ]),
                 None => BTreeMap::new(),
             };
@@ -348,17 +357,34 @@ mod tests {
         for p in PRESETS {
             assert!(names.insert(p.name), "{} is listed twice", p.name);
             let choice = CssChoice::new(p.name).unwrap();
-            assert_eq!(choice.html_attrs.get("data-fw").map(String::as_str), Some(p.name));
+            assert_eq!(
+                choice.html_attrs.get("data-fw").map(String::as_str),
+                Some(p.name)
+            );
             let variants = p.variants.iter().flat_map(|v| [v.light, v.dark]);
-            for url in p.first.iter().copied().chain([p.url]).chain(p.extra.iter().copied()).chain(variants) {
+            for url in p
+                .first
+                .iter()
+                .copied()
+                .chain([p.url])
+                .chain(p.extra.iter().copied())
+                .chain(variants)
+            {
                 // A package CDN without a version serves whatever is newest,
                 // which can change the site's look on its own.
                 if url.contains("cdn.jsdelivr.net/") || url.contains("unpkg.com/") {
-                    assert!(url.contains('@'), "{}: {url} isn't pinned to a version", p.name);
+                    assert!(
+                        url.contains('@'),
+                        "{}: {url} isn't pinned to a version",
+                        p.name
+                    );
                 }
             }
         }
         assert!(CssChoice::new(DEFAULT).is_ok());
-        assert!(CssChoice::new("MAGICK").is_ok(), "names match case-insensitively");
+        assert!(
+            CssChoice::new("MAGICK").is_ok(),
+            "names match case-insensitively"
+        );
     }
 }

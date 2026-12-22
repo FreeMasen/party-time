@@ -69,6 +69,9 @@ impl AppState {
         let mgr = DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default())?;
         let mgr = DuckManager::new(mgr, deadpool_r2d2::Runtime::Tokio1);
         let db = Pool::builder(mgr).build()?;
+        let mut templates = templates;
+        // Shown in every page's footer.
+        templates.add_global("version", env!("CARGO_PKG_VERSION"));
         let state = Self {
             db,
             db_path: db_path.as_ref().to_path_buf(),
@@ -102,7 +105,10 @@ impl AppState {
 
     /// The site's host name, e.g. "mashton.party", for emails.
     pub fn site_name(&self) -> String {
-        let rest = self.public_url.split_once("://").map_or(&*self.public_url, |(_, r)| r);
+        let rest = self
+            .public_url
+            .split_once("://")
+            .map_or(&*self.public_url, |(_, r)| r);
         rest.split(['/', ':']).next().unwrap_or(rest).to_string()
     }
 
@@ -117,7 +123,11 @@ impl AppState {
         Self::under_limit(&self.password_ips, ip, PASSWORD_IP_LIMIT)
     }
 
-    fn under_limit(map: &Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>, ip: IpAddr, limit: usize) -> bool {
+    fn under_limit(
+        map: &Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>,
+        ip: IpAddr,
+        limit: usize,
+    ) -> bool {
         let now = crate::clock::now();
         let mut recent = map.lock().unwrap();
         recent.retain(|_, times| {
@@ -142,7 +152,9 @@ impl AppState {
     /// Lets guests add passkeys and sign in with them.
     pub fn with_passkeys(mut self, on: bool) -> Self {
         self.passkeys = on
-            .then(|| crate::passkey::RelyingParty::from_public_url(&self.public_url, "Party Party Party"))
+            .then(|| {
+                crate::passkey::RelyingParty::from_public_url(&self.public_url, "Party Party Party")
+            })
             .flatten()
             .map(Arc::new);
         self
@@ -167,7 +179,8 @@ impl AppState {
     /// Switches the CSS framework, saving it so it survives restarts.
     pub async fn set_css(&self, choice: CssChoice) -> anyhow::Result<()> {
         let spec = choice.spec.clone();
-        self.db(move |c| data::set_setting(c, data::CSS_KEY, &spec)).await?;
+        self.db(move |c| data::set_setting(c, data::CSS_KEY, &spec))
+            .await?;
         *self.css.write().unwrap() = choice;
         Ok(())
     }
@@ -204,7 +217,8 @@ impl AppState {
     /// continue while it's compressed.
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         let exclusive = self.gate.write().await;
-        self.run(|c| Ok(c.execute_batch("FORCE CHECKPOINT")?)).await?;
+        self.run(|c| Ok(c.execute_batch("FORCE CHECKPOINT")?))
+            .await?;
         let path = self.db_path.clone();
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
         drop(exclusive);

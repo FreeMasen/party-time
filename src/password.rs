@@ -1,8 +1,8 @@
 //! Optional passwords: a guest can set one on `/me` and sign in with their
 //! email and it. Stored as Argon2id hashes (PHC strings); never the password.
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 
 /// Shortest and longest passwords taken, in characters. The cap keeps a
 /// huge paste from tying up a thread hashing it.
@@ -17,8 +17,10 @@ pub const LOCK_FOR: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 /// Slow on purpose: call from a blocking thread.
 pub fn hash(password: &str) -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random numbers for a salt: {e}"))?;
-    let salt = SaltString::encode_b64(&bytes).map_err(|e| anyhow::anyhow!("encoding a salt: {e}"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("no random numbers for a salt: {e}"))?;
+    let salt =
+        SaltString::encode_b64(&bytes).map_err(|e| anyhow::anyhow!("encoding a salt: {e}"))?;
     Ok(Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map_err(|e| anyhow::anyhow!("hashing a password: {e}"))?
@@ -31,8 +33,13 @@ pub fn hash(password: &str) -> anyhow::Result<String> {
 pub fn verify(password: &str, stored: Option<&str>) -> bool {
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let dummy = DUMMY.get_or_init(|| hash("not anyone's password").unwrap_or_default());
-    let Ok(parsed) = PasswordHash::new(stored.unwrap_or(dummy)) else { return false };
-    Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok() && stored.is_some()
+    let Ok(parsed) = PasswordHash::new(stored.unwrap_or(dummy)) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+        && stored.is_some()
 }
 
 /// Why a new password can't be used, if it can't.
@@ -61,7 +68,10 @@ mod tests {
         assert!(!verify("wrong horse", Some(&h)));
         assert!(!verify("correct horse", None));
         assert!(!verify("anything", Some("not a hash")));
-        assert_eq!(problem("short", "short").as_deref(), Some("Use at least 8 characters."));
+        assert_eq!(
+            problem("short", "short").as_deref(),
+            Some("Use at least 8 characters.")
+        );
         assert!(problem("long enough", "long enougj").is_some());
         assert!(problem("long enough", "long enough").is_none());
     }

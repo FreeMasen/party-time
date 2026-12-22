@@ -35,7 +35,10 @@ pub fn router(state: AppState) -> Router {
         .route("/events/new", get(new_event_form).post(create_event))
         .route("/events/{id}/edit", get(edit_event_form).post(edit_event))
         .route("/events/{id}/cancel", post(cancel_event))
-        .route("/events/{id}/restore", get(restore_page).post(restore_event))
+        .route(
+            "/events/{id}/restore",
+            get(restore_page).post(restore_event),
+        )
         .route("/me", get(me_page))
         .route("/me/rotate", post(me_rotate))
         .route("/me/signout", post(me_signout))
@@ -45,15 +48,24 @@ pub fn router(state: AppState) -> Router {
         .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
-        .route("/email/confirm/{token}", get(email_confirm_page).post(email_confirm))
+        .route(
+            "/email/confirm/{token}",
+            get(email_confirm_page).post(email_confirm),
+        )
         .route("/sign-in", post(sign_in_request))
         .route("/sign-in/password", post(password_sign_in))
         .route("/me/password", post(me_password))
         .route("/sign-in/{token}", get(sign_in_page).post(sign_in))
         .route("/events/{id}", get(event_page))
         .route("/events/{id}/rsvp", get(rsvp_page).post(rsvp))
-        .route("/events/{id}/comments", get(comments_page).post(add_comment))
-        .route("/events/{id}/comments/{comment}/edit", get(edit_comment_page).post(edit_comment))
+        .route(
+            "/events/{id}/comments",
+            get(comments_page).post(add_comment),
+        )
+        .route(
+            "/events/{id}/comments/{comment}/edit",
+            get(edit_comment_page).post(edit_comment),
+        )
         .route("/events/{id}/bring", get(bring_page).post(bring_add))
         .route("/events/{id}/bring/{item}", post(bring_change))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
@@ -61,8 +73,14 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/invite-from", post(host_invite_from))
         .route("/events/{id}/ask", get(ask_page))
         .route("/events/{id}/ask-invite", post(ask_invite))
-        .route("/events/{id}/requests/{request}/invite", post(invite_requested))
-        .route("/events/{id}/requests/{request}/decline", post(decline_requested))
+        .route(
+            "/events/{id}/requests/{request}/invite",
+            post(invite_requested),
+        )
+        .route(
+            "/events/{id}/requests/{request}/decline",
+            post(decline_requested),
+        )
         .route("/passkeys/register/start", post(passkey_register_start))
         .route("/passkeys/register/finish", post(passkey_register_finish))
         .route("/passkeys/login/start", post(passkey_login_start))
@@ -79,8 +97,14 @@ pub fn router(state: AppState) -> Router {
         // encoding can triple non-ASCII text).
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .method_not_allowed_fallback(|| async { ErrorPage::not_found() })
-        .layer(middleware::map_response_with_state(state.clone(), render_error_pages))
-        .layer(middleware::from_fn_with_state(state.clone(), upgrade_legacy_cookie))
+        .layer(middleware::map_response_with_state(
+            state.clone(),
+            render_error_pages,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            upgrade_legacy_cookie,
+        ))
         .with_state(state)
 }
 
@@ -106,7 +130,10 @@ async fn upgrade_legacy_cookie(
         return next.run(req).await;
     };
     let link_days = state.link_days;
-    match state.db(move |c| data::upgrade_legacy_cookie(c, &value, link_days)).await {
+    match state
+        .db(move |c| data::upgrade_legacy_cookie(c, &value, link_days))
+        .await
+    {
         Ok(Some(session)) => {
             if let Ok(v) = HeaderValue::from_str(&format!("{GUEST_COOKIE}={session}")) {
                 req.headers_mut().insert(header::COOKIE, v);
@@ -129,7 +156,10 @@ const NEXT_COOKIE: &str = "party_next";
 
 /// `next` if it's a path on this site: no other hosts, no schemes.
 fn safe_next(next: &str) -> Option<&str> {
-    (next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') && next.len() <= 200
+    (next.starts_with('/')
+        && !next.starts_with("//")
+        && !next.contains('\\')
+        && next.len() <= 200
         && !next.chars().any(|c| c.is_control()))
     .then_some(next)
 }
@@ -145,13 +175,16 @@ fn sign_in_first(state: &AppState, jar: CookieJar, here: &str) -> Result<Respons
             .same_site(SameSite::Lax)
             .secure(state.secure_cookies())
             .build(), // until the browser closes
-
     );
     signed_out(state, jar, Some("sign-in-first"), None)
 }
 
 fn unknown_guest(jar: CookieJar) -> Response {
-    (jar.remove(Cookie::build(GUEST_COOKIE).path("/")), ErrorPage::not_found()).into_response()
+    (
+        jar.remove(Cookie::build(GUEST_COOKIE).path("/")),
+        ErrorPage::not_found(),
+    )
+        .into_response()
 }
 
 /// The page everyone sees at `/`, `/events` and `/me` when this browser isn't
@@ -161,7 +194,12 @@ fn unknown_guest(jar: CookieJar) -> Response {
 ///
 /// `notice` is "signed-out" (just signed out) or "sent" (asked for a sign-in
 /// email).
-fn signed_out(state: &AppState, jar: CookieJar, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+fn signed_out(
+    state: &AppState,
+    jar: CookieJar,
+    notice: Option<&str>,
+    error: Option<String>,
+) -> Result<Response, WebError> {
     signed_out_page(state, jar, notice, error, None)
 }
 
@@ -173,7 +211,10 @@ fn signed_out_page(
     error: Option<String>,
     password_error: Option<String>,
 ) -> Result<Response, WebError> {
-    let next = jar.get(NEXT_COOKIE).and_then(|c| safe_next(c.value())).map(str::to_string);
+    let next = jar
+        .get(NEXT_COOKIE)
+        .and_then(|c| safe_next(c.value()))
+        .map(str::to_string);
     let mut resp = render(
         state,
         "signed_out.html",
@@ -187,7 +228,10 @@ fn signed_out_page(
             valid_for => data::SIGN_IN_VALID_TEXT,
         },
     )?;
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     Ok((jar.remove(Cookie::build(GUEST_COOKIE).path("/")), resp).into_response())
 }
 
@@ -198,7 +242,11 @@ struct HomeQuery {
     sent: Option<String>,
 }
 
-async fn home(State(state): State<AppState>, jar: CookieJar, Query(q): Query<HomeQuery>) -> Result<Response, WebError> {
+async fn home(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<HomeQuery>,
+) -> Result<Response, WebError> {
     match current_guest(&state, &jar).await? {
         Some(_) => Ok(Redirect::to("/events").into_response()),
         None => {
@@ -256,7 +304,11 @@ async fn switch_to_link(
 
 /// Signs a browser in with a guest's private link: claiming it if it's the
 /// first link a host saw, refusing it if it's gone unused too long.
-async fn open_link(state: AppState, jar: CookieJar, guest: data::Guest) -> Result<Response, WebError> {
+async fn open_link(
+    state: AppState,
+    jar: CookieJar,
+    guest: data::Guest,
+) -> Result<Response, WebError> {
     // A host saw this guest's first link, so it works once: the guest gets
     // a token the host never saw, and is shown it to save.
     if guest.needs_claim() {
@@ -270,7 +322,10 @@ async fn open_link(state: AppState, jar: CookieJar, guest: data::Guest) -> Resul
         return signed_in(&state, jar, claimed.id, "/me?welcome=1").await;
     }
     let (guest_id, link_days) = (guest.id, state.link_days);
-    if !state.db(move |c| data::link_works(c, guest_id, link_days)).await? {
+    if !state
+        .db(move |c| data::link_works(c, guest_id, link_days))
+        .await?
+    {
         // A real link, just old: say so, and offer email sign-in.
         return signed_out(&state, jar, Some("expired"), None);
     }
@@ -287,10 +342,25 @@ struct ClientIp(Option<IpAddr>);
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let peer = parts.extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
         let forwarded = || -> Option<IpAddr> {
-            parts.headers.get("x-forwarded-for")?.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+            parts
+                .headers
+                .get("x-forwarded-for")?
+                .to_str()
+                .ok()?
+                .rsplit(',')
+                .next()?
+                .trim()
+                .parse()
+                .ok()
         };
         Ok(ClientIp(match peer {
             Some(ip) if !ip.is_loopback() => Some(ip),
@@ -331,7 +401,10 @@ async fn sign_in_request(
             &state,
             jar,
             None,
-            Some("Lots of sign-in emails have been asked for from here. Try again in a few minutes.".into()),
+            Some(
+                "Lots of sign-in emails have been asked for from here. Try again in a few minutes."
+                    .into(),
+            ),
         )?;
         *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
         return Ok(resp);
@@ -367,7 +440,10 @@ async fn sign_in_request(
 
 /// The page behind an emailed sign-in link. Like email confirmations, opening
 /// it only shows a button, so mail scanners following links don't use it up.
-async fn sign_in_page(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+async fn sign_in_page(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, WebError> {
     // The button posts back to this address, `?next=` and all.
     let ctx = match state.db(move |c| data::sign_in_link(c, &token)).await? {
         Some(guest) => minijinja::context! { state => "confirm", name => guest.name },
@@ -385,11 +461,16 @@ async fn sign_in(
     match state.db(move |c| data::use_sign_in_link(c, &token)).await? {
         Some((guest, claimed)) => {
             tracing::info!("guest {} signed in by email", guest.id);
-            let to = if claimed { "/me?welcome=1".to_string() } else { next_page(&jar, Some(&q.next)) };
+            let to = if claimed {
+                "/me?welcome=1".to_string()
+            } else {
+                next_page(&jar, Some(&q.next))
+            };
             signed_in(&state, jar, guest.id, &to).await
         }
         None => {
-            let ctx = minijinja::context! { state => "invalid", valid_for => data::SIGN_IN_VALID_TEXT };
+            let ctx =
+                minijinja::context! { state => "invalid", valid_for => data::SIGN_IN_VALID_TEXT };
             Ok(private_page(render(&state, "sign_in.html", ctx)?))
         }
     }
@@ -422,19 +503,30 @@ fn next_page(jar: &CookieJar, from_link: Option<&str>) -> String {
 fn urlencoding_path(p: &str) -> String {
     p.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
 }
 
 /// Signs this browser in as the guest (a new session) and redirects to `to`.
-async fn signed_in(state: &AppState, jar: CookieJar, guest_id: i64, to: &str) -> Result<Response, WebError> {
+async fn signed_in(
+    state: &AppState,
+    jar: CookieJar,
+    guest_id: i64,
+    to: &str,
+) -> Result<Response, WebError> {
     let session = state.db(move |c| data::create_session(c, guest_id)).await?;
     let jar = jar.remove(Cookie::build(NEXT_COOKIE).path("/"));
     // Redirecting drops the link from the address bar; no-referrer keeps it
     // out of Referer headers sent to the CSS CDN.
-    Ok((jar.add(session_cookie(state, session)), [(header::REFERRER_POLICY, "no-referrer")], Redirect::to(to))
+    Ok((
+        jar.add(session_cookie(state, session)),
+        [(header::REFERRER_POLICY, "no-referrer")],
+        Redirect::to(to),
+    )
         .into_response())
 }
 
@@ -452,31 +544,57 @@ fn passkey_error(status: StatusCode, message: &str) -> Response {
 }
 
 fn passkeys_off() -> Response {
-    passkey_error(StatusCode::NOT_FOUND, "Passkeys aren't turned on for this site.")
+    passkey_error(
+        StatusCode::NOT_FOUND,
+        "Passkeys aren't turned on for this site.",
+    )
 }
 
 fn too_busy() -> Response {
-    passkey_error(StatusCode::SERVICE_UNAVAILABLE, "Too many people are doing this at once. Try again in a few minutes.")
+    passkey_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many people are doing this at once. Try again in a few minutes.",
+    )
 }
 
 /// How long the browser gives the guest to answer their device.
 const PASSKEY_TIMEOUT_MS: u64 = 300_000;
 
 /// Starts adding a passkey for the signed-in guest.
-async fn passkey_register_start(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
-    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
+async fn passkey_register_start(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Response, WebError> {
+    let Some(rp) = state.passkeys.clone() else {
+        return Ok(passkeys_off());
+    };
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(passkey_error(StatusCode::UNAUTHORIZED, "You're not signed in here anymore. Reload the page."));
+        return Ok(passkey_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
     };
     let guest_id = guest.id;
     let found = state
         .db(move |c| {
-            Ok((data::new_passkey_challenge(c, Some(guest_id))?, data::passkey_handle(c, guest_id)?, data::passkey_credentials(c, guest_id)?))
+            Ok((
+                data::new_passkey_challenge(c, Some(guest_id))?,
+                data::passkey_handle(c, guest_id)?,
+                data::passkey_credentials(c, guest_id)?,
+            ))
         })
         .await?;
-    let (Some((id, challenge)), handle, existing) = found else { return Ok(too_busy()) };
-    let algorithms: Vec<_> = crate::passkey::ALGORITHMS.iter().map(|alg| serde_json::json!({ "type": "public-key", "alg": alg })).collect();
-    let exclude: Vec<_> = existing.iter().map(|id| serde_json::json!({ "type": "public-key", "id": id })).collect();
+    let (Some((id, challenge)), handle, existing) = found else {
+        return Ok(too_busy());
+    };
+    let algorithms: Vec<_> = crate::passkey::ALGORITHMS
+        .iter()
+        .map(|alg| serde_json::json!({ "type": "public-key", "alg": alg }))
+        .collect();
+    let exclude: Vec<_> = existing
+        .iter()
+        .map(|id| serde_json::json!({ "type": "public-key", "id": id }))
+        .collect();
     Ok(Json(serde_json::json!({
         "challengeId": id,
         "publicKey": {
@@ -517,46 +635,90 @@ async fn passkey_register_finish(
     jar: CookieJar,
     Json(body): Json<PasskeyRegistration>,
 ) -> Result<Response, WebError> {
-    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
+    let Some(rp) = state.passkeys.clone() else {
+        return Ok(passkeys_off());
+    };
     let Some(guest) = current_guest(&state, &jar).await? else {
-        return Ok(passkey_error(StatusCode::UNAUTHORIZED, "You're not signed in here anymore. Reload the page."));
+        return Ok(passkey_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
     };
     let guest_id = guest.id;
     let challenge_id = body.challenge_id.clone();
-    let taken = state.db(move |c| data::take_passkey_challenge(c, &challenge_id)).await?;
+    let taken = state
+        .db(move |c| data::take_passkey_challenge(c, &challenge_id))
+        .await?;
     // Only a challenge this guest started can add a passkey to their account.
     let Some((_, challenge)) = taken.filter(|(by, _)| *by == Some(guest_id)) else {
-        return Ok(passkey_error(StatusCode::BAD_REQUEST, "That took too long, or was already used. Try again."));
+        return Ok(passkey_error(
+            StatusCode::BAD_REQUEST,
+            "That took too long, or was already used. Try again.",
+        ));
     };
-    let (Some(client), Some(object)) = (crate::passkey::from_b64url(&body.client_data_json), crate::passkey::from_b64url(&body.attestation_object)) else {
-        return Ok(passkey_error(StatusCode::BAD_REQUEST, "Your browser sent something the site couldn't read."));
+    let (Some(client), Some(object)) = (
+        crate::passkey::from_b64url(&body.client_data_json),
+        crate::passkey::from_b64url(&body.attestation_object),
+    ) else {
+        return Ok(passkey_error(
+            StatusCode::BAD_REQUEST,
+            "Your browser sent something the site couldn't read.",
+        ));
     };
     let key = match crate::passkey::verify_registration(&rp, &challenge, &client, &object) {
-        Ok(key) if crate::passkey::from_b64url(&body.id).as_deref() == Some(&key.credential_id[..]) => key,
-        Ok(_) => return Ok(passkey_error(StatusCode::BAD_REQUEST, "Your browser sent something the site couldn't read.")),
+        Ok(key)
+            if crate::passkey::from_b64url(&body.id).as_deref() == Some(&key.credential_id[..]) =>
+        {
+            key
+        }
+        Ok(_) => {
+            return Ok(passkey_error(
+                StatusCode::BAD_REQUEST,
+                "Your browser sent something the site couldn't read.",
+            ));
+        }
         Err(why) => {
             tracing::info!("guest {guest_id}'s passkey refused: {why}");
-            return Ok(passkey_error(StatusCode::BAD_REQUEST, "That passkey couldn't be checked, so it wasn't saved. Try again?"));
+            return Ok(passkey_error(
+                StatusCode::BAD_REQUEST,
+                "That passkey couldn't be checked, so it wasn't saved. Try again?",
+            ));
         }
     };
-    let name: String = Some(body.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Passkey").to_string();
-    let added = state.db(move |c| data::add_passkey(c, guest_id, &key, &name)).await?;
+    let name: String = Some(body.name.trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Passkey")
+        .to_string();
+    let added = state
+        .db(move |c| data::add_passkey(c, guest_id, &key, &name))
+        .await?;
     Ok(match added {
         data::AddPasskey::Added => {
             tracing::info!("guest {guest_id} added a passkey");
             Json(serde_json::json!({ "redirect": "/me?passkey=added#passkeys" })).into_response()
         }
-        data::AddPasskey::Duplicate => passkey_error(StatusCode::CONFLICT, "This device's passkey is already saved."),
-        data::AddPasskey::TooMany => {
-            passkey_error(StatusCode::CONFLICT, &format!("You have {} passkeys already. Remove one first.", data::PASSKEYS_MAX))
-        }
+        data::AddPasskey::Duplicate => passkey_error(
+            StatusCode::CONFLICT,
+            "This device's passkey is already saved.",
+        ),
+        data::AddPasskey::TooMany => passkey_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "You have {} passkeys already. Remove one first.",
+                data::PASSKEYS_MAX
+            ),
+        ),
     })
 }
 
 /// Starts signing in with a passkey. Anyone can; the passkey says who.
 async fn passkey_login_start(State(state): State<AppState>) -> Result<Response, WebError> {
-    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
-    let Some((id, challenge)) = state.db(|c| data::new_passkey_challenge(c, None)).await? else { return Ok(too_busy()) };
+    let Some(rp) = state.passkeys.clone() else {
+        return Ok(passkeys_off());
+    };
+    let Some((id, challenge)) = state.db(|c| data::new_passkey_challenge(c, None)).await? else {
+        return Ok(too_busy());
+    };
     Ok(Json(serde_json::json!({
         "challengeId": id,
         "publicKey": {
@@ -590,8 +752,15 @@ async fn passkey_login_finish(
     jar: CookieJar,
     Json(body): Json<PasskeySignIn>,
 ) -> Result<Response, WebError> {
-    let Some(rp) = state.passkeys.clone() else { return Ok(passkeys_off()) };
-    let refused = || passkey_error(StatusCode::BAD_REQUEST, "That passkey didn't work here. Sign in with your link or by email instead.");
+    let Some(rp) = state.passkeys.clone() else {
+        return Ok(passkeys_off());
+    };
+    let refused = || {
+        passkey_error(
+            StatusCode::BAD_REQUEST,
+            "That passkey didn't work here. Sign in with your link or by email instead.",
+        )
+    };
     let (Some(credential), Some(client), Some(auth), Some(sig)) = (
         crate::passkey::from_b64url(&body.id),
         crate::passkey::from_b64url(&body.client_data_json),
@@ -603,10 +772,18 @@ async fn passkey_login_finish(
     let challenge_id = body.challenge_id.clone();
     let lookup = credential.clone();
     let (taken, stored) = state
-        .db(move |c| Ok((data::take_passkey_challenge(c, &challenge_id)?, data::passkey_by_credential(c, &lookup)?)))
+        .db(move |c| {
+            Ok((
+                data::take_passkey_challenge(c, &challenge_id)?,
+                data::passkey_by_credential(c, &lookup)?,
+            ))
+        })
         .await?;
     let Some((None, challenge)) = taken else {
-        return Ok(passkey_error(StatusCode::BAD_REQUEST, "That took too long, or was already used. Try again."));
+        return Ok(passkey_error(
+            StatusCode::BAD_REQUEST,
+            "That took too long, or was already used. Try again.",
+        ));
     };
     let Some(stored) = stored else {
         // A passkey the site doesn't have: removed, or from before a new link.
@@ -615,10 +792,21 @@ async fn passkey_login_finish(
             "This site doesn't know that passkey anymore (it may have been removed). Sign in with your link or by email, then add it again.",
         ));
     };
-    let count = match crate::passkey::verify_assertion(&rp, &challenge, &client, &auth, &sig, &stored.public_key, stored.sign_count) {
+    let count = match crate::passkey::verify_assertion(
+        &rp,
+        &challenge,
+        &client,
+        &auth,
+        &sig,
+        &stored.public_key,
+        stored.sign_count,
+    ) {
         Ok(count) => count,
         Err(why) => {
-            tracing::warn!("passkey sign-in for guest {} refused: {why}", stored.guest_id);
+            tracing::warn!(
+                "passkey sign-in for guest {} refused: {why}",
+                stored.guest_id
+            );
             return Ok(refused());
         }
     };
@@ -631,17 +819,25 @@ async fn passkey_login_finish(
         .await?;
     tracing::info!("guest {guest_id} signed in with a passkey");
     let to = next_page(&jar, Some(&body.next));
-    let jar = jar.remove(Cookie::build(NEXT_COOKIE).path("/")).add(session_cookie(&state, session));
+    let jar = jar
+        .remove(Cookie::build(NEXT_COOKIE).path("/"))
+        .add(session_cookie(&state, session));
     Ok((jar, Json(serde_json::json!({ "redirect": to }))).into_response())
 }
 
 /// Removes one of the guest's passkeys.
-async fn passkey_delete(State(state): State<AppState>, jar: CookieJar, Path(id): Path<i64>) -> Result<Response, WebError> {
+async fn passkey_delete(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    state.db(move |c| data::delete_passkey(c, guest_id, id)).await?;
+    state
+        .db(move |c| data::delete_passkey(c, guest_id, id))
+        .await?;
     Ok(Redirect::to("/me?passkey=removed#passkeys").into_response())
 }
 
@@ -676,7 +872,11 @@ struct MeQuery {
     password: Option<String>,
 }
 
-async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<MeQuery>) -> Result<Response, WebError> {
+async fn me_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<MeQuery>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return signed_out(&state, jar, None, None);
     };
@@ -712,7 +912,12 @@ async fn me_page(State(state): State<AppState>, jar: CookieJar, Query(q): Query<
     render_me(&state, &guest, notice, None).await
 }
 
-async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, error: Option<String>) -> Result<Response, WebError> {
+async fn render_me(
+    state: &AppState,
+    guest: &data::Guest,
+    notice: Option<&str>,
+    error: Option<String>,
+) -> Result<Response, WebError> {
     let failed = error.is_some();
     // "Ask to host parties": only when the admin has turned it on, for guests
     // who can't host yet. `asked` is the day they asked, if they're waiting.
@@ -730,17 +935,35 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
             ))
         })
         .await?;
-    let day = |t: Timestamp| t.to_zoned_datetime(state.tz.clone()).strftime("%b %-d, %Y").to_string();
+    let day = |t: Timestamp| {
+        t.to_zoned_datetime(state.tz.clone())
+            .strftime("%b %-d, %Y")
+            .to_string()
+    };
     let passkeys: Vec<PasskeyView> = passkeys
         .into_iter()
-        .map(|p| PasskeyView { id: p.id, name: p.name, added: day(p.created_at), used: p.last_used_at.map(day).unwrap_or_default() })
+        .map(|p| PasskeyView {
+            id: p.id,
+            name: p.name,
+            added: day(p.created_at),
+            used: p.last_used_at.map(day).unwrap_or_default(),
+        })
         .collect();
     let link_expired = link_expires.is_some_and(|at| at <= crate::clock::now());
-    let link_expires = link_expires.map(|at| at.to_zoned_datetime(state.tz.clone()).strftime("%B %-d").to_string());
+    let link_expires = link_expires.map(|at| {
+        at.to_zoned_datetime(state.tz.clone())
+            .strftime("%B %-d")
+            .to_string()
+    });
     let tz = state.tz.clone();
     let asked = asked
         .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
-        .map(|z| z.timestamp().to_zoned_datetime(tz).strftime("%B %-d").to_string());
+        .map(|z| {
+            z.timestamp()
+                .to_zoned_datetime(tz)
+                .strftime("%B %-d")
+                .to_string()
+        });
     let mut resp = render(
         state,
         "me.html",
@@ -770,7 +993,10 @@ async fn render_me(state: &AppState, guest: &data::Guest, notice: Option<&str>, 
         *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     }
     // The page shows the guest's login link.
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     Ok(resp)
 }
 
@@ -797,20 +1023,41 @@ async fn password_sign_in(
         Ok(resp)
     };
     if !state.password_try_allowed(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))) {
-        return refuse(&state, jar, "Lots of passwords have been tried from here. Wait 15 minutes, or sign in another way.", StatusCode::TOO_MANY_REQUESTS);
+        return refuse(
+            &state,
+            jar,
+            "Lots of passwords have been tried from here. Wait 15 minutes, or sign in another way.",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
     }
     if form.password.chars().count() > crate::password::MAX_CHARS {
-        return refuse(&state, jar, "That email and password don't match.", StatusCode::UNAUTHORIZED);
+        return refuse(
+            &state,
+            jar,
+            "That email and password don't match.",
+            StatusCode::UNAUTHORIZED,
+        );
     }
     let now = crate::clock::now();
     let email = form.email.clone();
-    let login = state.db(move |c| data::password_login(c, &email, now)).await?;
-    let (password, stored) = (form.password.clone(), login.as_ref().and_then(|l| l.hash.clone()));
-    let ok = tokio::task::spawn_blocking(move || crate::password::verify(&password, stored.as_deref()))
-        .await
-        .unwrap_or(false);
+    let login = state
+        .db(move |c| data::password_login(c, &email, now))
+        .await?;
+    let (password, stored) = (
+        form.password.clone(),
+        login.as_ref().and_then(|l| l.hash.clone()),
+    );
+    let ok =
+        tokio::task::spawn_blocking(move || crate::password::verify(&password, stored.as_deref()))
+            .await
+            .unwrap_or(false);
     let Some(login) = login.filter(|l| l.hash.is_some()) else {
-        return refuse(&state, jar, "That email and password don't match.", StatusCode::UNAUTHORIZED);
+        return refuse(
+            &state,
+            jar,
+            "That email and password don't match.",
+            StatusCode::UNAUTHORIZED,
+        );
     };
     let guest_id = login.guest_id;
     if login.locked {
@@ -823,9 +1070,16 @@ async fn password_sign_in(
         );
     }
     if !ok {
-        state.db(move |c| data::password_failed(c, guest_id, now)).await?;
+        state
+            .db(move |c| data::password_failed(c, guest_id, now))
+            .await?;
         tracing::info!("wrong password for guest {guest_id}");
-        return refuse(&state, jar, "That email and password don't match.", StatusCode::UNAUTHORIZED);
+        return refuse(
+            &state,
+            jar,
+            "That email and password don't match.",
+            StatusCode::UNAUTHORIZED,
+        );
     }
     let session = state
         .db(move |c| {
@@ -835,7 +1089,9 @@ async fn password_sign_in(
         .await?;
     tracing::info!("guest {guest_id} signed in with a password");
     let to = next_page(&jar, Some(&form.next));
-    let jar = jar.remove(Cookie::build(NEXT_COOKIE).path("/")).add(session_cookie(&state, session));
+    let jar = jar
+        .remove(Cookie::build(NEXT_COOKIE).path("/"))
+        .add(session_cookie(&state, session));
     Ok((jar, Redirect::to(&to)).into_response())
 }
 
@@ -852,18 +1108,30 @@ struct PasswordForm {
 /// Setting, changing or removing your password. Being signed in is enough,
 /// as for everything else on `/me`: someone who forgot theirs signs in by
 /// email or link and sets a new one.
-async fn me_password(State(state): State<AppState>, jar: CookieJar, Form(form): Form<PasswordForm>) -> Result<Response, WebError> {
+async fn me_password(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<PasswordForm>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
     if form.remove.is_some() {
-        state.db(move |c| data::set_password(c, guest_id, None)).await?;
+        state
+            .db(move |c| data::set_password(c, guest_id, None))
+            .await?;
         tracing::info!("guest {guest_id} removed their password");
         return Ok(Redirect::to("/me?password=removed#password").into_response());
     }
     if guest.email.is_none() {
-        return render_me(&state, &guest, None, Some("Add your email address first: you sign in with it and your password.".into())).await;
+        return render_me(
+            &state,
+            &guest,
+            None,
+            Some("Add your email address first: you sign in with it and your password.".into()),
+        )
+        .await;
     }
     if let Some(problem) = crate::password::problem(&form.password, &form.confirm) {
         return render_me(&state, &guest, None, Some(problem)).await;
@@ -872,7 +1140,9 @@ async fn me_password(State(state): State<AppState>, jar: CookieJar, Form(form): 
     let hash = tokio::task::spawn_blocking(move || crate::password::hash(&password))
         .await
         .map_err(|e| anyhow::anyhow!("hashing thread: {e}"))??;
-    state.db(move |c| data::set_password(c, guest_id, Some(&hash))).await?;
+    state
+        .db(move |c| data::set_password(c, guest_id, Some(&hash)))
+        .await?;
     tracing::info!("guest {guest_id} set a password");
     Ok(Redirect::to("/me?password=set#password").into_response())
 }
@@ -885,12 +1155,18 @@ async fn me_rotate(State(state): State<AppState>, jar: CookieJar) -> Result<Resp
 
 /// New feed and calendar addresses for the guest; the old ones stop working.
 /// Their link and sign-ins stay.
-async fn me_rotate_feed(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+async fn me_rotate_feed(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Response, WebError> {
     rotate(state, jar, data::Rotate::Feed).await
 }
 
 /// A new calendar address; the feed's and the sign-in link stay.
-async fn me_rotate_calendar(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+async fn me_rotate_calendar(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Response, WebError> {
     rotate(state, jar, data::Rotate::Calendar).await
 }
 
@@ -899,7 +1175,10 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    match state.db(move |c| data::self_rotate(c, guest_id, what)).await? {
+    match state
+        .db(move |c| data::self_rotate(c, guest_id, what))
+        .await?
+    {
         None => Ok(unknown_guest(jar)),
         Some(data::SelfRotate::Done(new)) => match what {
             data::Rotate::Link => {
@@ -917,13 +1196,25 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
         },
         Some(data::SelfRotate::TooSoon(wait)) => {
             let mins = (wait.as_secs() + 59) / 60;
-            let when = if mins <= 1 { "a minute".to_string() } else { format!("{mins} minutes") };
+            let when = if mins <= 1 {
+                "a minute".to_string()
+            } else {
+                format!("{mins} minutes")
+            };
             let what = match what {
                 data::Rotate::Link => "a new link",
                 data::Rotate::Feed => "a new feed address",
                 data::Rotate::Calendar => "a new calendar address",
             };
-            render_me(&state, &guest, None, Some(format!("You made {what} just now. You can do it again in {when}."))).await
+            render_me(
+                &state,
+                &guest,
+                None,
+                Some(format!(
+                    "You made {what} just now. You can do it again in {when}."
+                )),
+            )
+            .await
         }
     }
 }
@@ -964,7 +1255,9 @@ async fn me_notifications(
         replies: form.replies.is_some(),
         digest: form.digest.unwrap_or_else(|| "off".into()),
     };
-    state.db(move |c| data::set_email_prefs(c, guest_id, &prefs)).await?;
+    state
+        .db(move |c| data::set_email_prefs(c, guest_id, &prefs))
+        .await?;
     Ok(Redirect::to("/me?notifications=1#notifications").into_response())
 }
 
@@ -974,13 +1267,20 @@ async fn me_signout(State(state): State<AppState>, jar: CookieJar) -> Result<Res
     if let Some(session) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) {
         state.db(move |c| data::end_session(c, &session)).await?;
     }
-    Ok((jar.remove(Cookie::build(GUEST_COOKIE).path("/")), Redirect::to("/?signed-out=1")).into_response())
+    Ok((
+        jar.remove(Cookie::build(GUEST_COOKIE).path("/")),
+        Redirect::to("/?signed-out=1"),
+    )
+        .into_response())
 }
 
 /// A guest asking the admin to let them plan parties. Only when the admin
 /// has turned requests on, and one at a time: asking again before an answer
 /// changes nothing.
-async fn me_ask_to_host(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+async fn me_ask_to_host(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
@@ -1013,8 +1313,13 @@ async fn me_ask_to_host(State(state): State<AppState>, jar: CookieJar) -> Result
                     name = guest.name,
                     id = guest.id,
                 );
-                if let Err(e) = mailer.send(to, &format!("{} asked to host on {site}", guest.name), body).await {
-                    tracing::error!("couldn't email the admin about guest {guest_id}'s request: {e:#}");
+                if let Err(e) = mailer
+                    .send(to, &format!("{} asked to host on {site}", guest.name), body)
+                    .await
+                {
+                    tracing::error!(
+                        "couldn't email the admin about guest {guest_id}'s request: {e:#}"
+                    );
                 }
             }
             Ok(Redirect::to("/me?asked=1#host").into_response())
@@ -1029,16 +1334,29 @@ struct NameForm {
 }
 
 /// Guests choosing what hosts and other guests call them.
-async fn me_rename(State(state): State<AppState>, jar: CookieJar, Form(form): Form<NameForm>) -> Result<Response, WebError> {
+async fn me_rename(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<NameForm>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
     let name = form.name.trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return render_me(&state, &guest, None, Some(format!("Your name needs 1 to {MAX_NAME_CHARS} characters."))).await;
+        return render_me(
+            &state,
+            &guest,
+            None,
+            Some(format!("Your name needs 1 to {MAX_NAME_CHARS} characters.")),
+        )
+        .await;
     }
     let guest_id = guest.id;
-    match state.db(move |c| data::update_guest(c, guest_id, Some(&name), None)).await? {
+    match state
+        .db(move |c| data::update_guest(c, guest_id, Some(&name), None))
+        .await?
+    {
         data::UpdateGuest::Updated(_) => Ok(Redirect::to("/me?renamed=1").into_response()),
         data::UpdateGuest::NotFound => Ok(unknown_guest(jar)),
         data::UpdateGuest::EmailTaken(_) => unreachable!("the email didn't change"),
@@ -1060,7 +1378,11 @@ struct EmailForm {
 /// first, and the reply is the same whether or not the address is taken
 /// (its owner gets a heads-up instead), so the form can't be used to find
 /// out who's on the site.
-async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): Form<EmailForm>) -> Result<Response, WebError> {
+async fn me_email(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<EmailForm>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return Ok(unknown_guest(jar));
     };
@@ -1088,12 +1410,27 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
     }
     let addr = new_email.clone();
     let site = state.site_name();
-    let (subject, body) = match state.db(move |c| data::request_email_change(c, guest_id, &addr)).await? {
+    let (subject, body) = match state
+        .db(move |c| data::request_email_change(c, guest_id, &addr))
+        .await?
+    {
         data::RequestEmailChange::NotFound => return Ok(unknown_guest(jar)),
         data::RequestEmailChange::TooSoon(wait) => {
             let secs = wait.as_secs().max(1);
-            let when = if secs <= 60 { "a minute".to_string() } else { format!("{} minutes", (secs + 59) / 60) };
-            return render_me(&state, &guest, None, Some(format!("You asked for a change a moment ago. Try again in {when}."))).await;
+            let when = if secs <= 60 {
+                "a minute".to_string()
+            } else {
+                format!("{} minutes", (secs + 59) / 60)
+            };
+            return render_me(
+                &state,
+                &guest,
+                None,
+                Some(format!(
+                    "You asked for a change a moment ago. Try again in {when}."
+                )),
+            )
+            .await;
         }
         data::RequestEmailChange::Pending { token } => (
             format!("Confirm your email for {site}"),
@@ -1120,7 +1457,13 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
     };
     if let Err(e) = mailer.send(&new_email, &subject, body).await {
         tracing::error!("couldn't send email for guest {guest_id}: {e:#}");
-        return render_me(&state, &guest, None, Some("We couldn't send email just now. Try again later.".into())).await;
+        return render_me(
+            &state,
+            &guest,
+            None,
+            Some("We couldn't send email just now. Try again later.".into()),
+        )
+        .await;
     }
     Ok(Redirect::to("/me?email-sent=1").into_response())
 }
@@ -1128,17 +1471,30 @@ async fn me_email(State(state): State<AppState>, jar: CookieJar, Form(form): For
 /// The page behind a confirmation link. Opening the link only shows a
 /// button: mail scanners follow links, and mustn't confirm on someone's
 /// behalf.
-async fn email_confirm_page(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
-    let pending = state.db(move |c| data::pending_email_change(c, &token)).await?;
+async fn email_confirm_page(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, WebError> {
+    let pending = state
+        .db(move |c| data::pending_email_change(c, &token))
+        .await?;
     let ctx = match pending {
-        Some((guest, email)) => minijinja::context! { state => "confirm", name => guest.name, email => email },
+        Some((guest, email)) => {
+            minijinja::context! { state => "confirm", name => guest.name, email => email }
+        }
         None => minijinja::context! { state => "invalid" },
     };
     Ok(private_page(render(&state, "email_confirm.html", ctx)?))
 }
 
-async fn email_confirm(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
-    let ctx = match state.db(move |c| data::confirm_email_change(c, &token)).await? {
+async fn email_confirm(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, WebError> {
+    let ctx = match state
+        .db(move |c| data::confirm_email_change(c, &token))
+        .await?
+    {
         data::ConfirmEmailChange::Done(guest) => {
             tracing::info!("guest {} confirmed a new email address", guest.id);
             minijinja::context! { state => "done", name => guest.name, email => guest.email }
@@ -1151,8 +1507,14 @@ async fn email_confirm(State(state): State<AppState>, Path(token): Path<String>)
 
 /// Pages whose address is a secret: not cached, not sent on as a referrer.
 fn private_page(mut resp: Response) -> Response {
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     resp
 }
 
@@ -1243,13 +1605,25 @@ impl Banner {
     /// The banner for `event`, from its latest changes (see
     /// `data::banner_changes`). Moves and restores stop showing once the
     /// event is over; a cancellation always shows.
-    fn for_event(event: &data::Event, changes: &[data::EventChange], over: bool, tz: &TimeZone) -> Option<Banner> {
+    fn for_event(
+        event: &data::Event,
+        changes: &[data::EventChange],
+        over: bool,
+        tz: &TimeZone,
+    ) -> Option<Banner> {
         let mine = changes.iter().filter(|c| c.event_id == event.id);
         let status = mine.clone().find(|c| c.kind != data::ChangeKind::Edited);
         // Oldest first, so the first one to touch a field holds its original value.
-        let moves: Vec<&data::EventChange> = mine.filter(|c| c.kind == data::ChangeKind::Edited).collect();
+        let moves: Vec<&data::EventChange> = mine
+            .filter(|c| c.kind == data::ChangeKind::Edited)
+            .collect();
         let moved = moves.last().copied();
-        let changed = |c: &data::EventChange| c.changed_at.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string();
+        let changed = |c: &data::EventChange| {
+            c.changed_at
+                .to_zoned_datetime(tz.clone())
+                .strftime("%b %-d")
+                .to_string()
+        };
         if event.cancelled {
             return Some(Banner {
                 kind: "cancelled",
@@ -1264,7 +1638,13 @@ impl Banner {
         }
         // Whichever happened last: being restored, or being moved.
         let latest = match (status, moved) {
-            (Some(s), Some(m)) => if (s.changed_at, s.id) > (m.changed_at, m.id) { s } else { m },
+            (Some(s), Some(m)) => {
+                if (s.changed_at, s.id) > (m.changed_at, m.id) {
+                    s
+                } else {
+                    m
+                }
+            }
             (Some(s), None) => s,
             (None, Some(m)) => m,
             (None, None) => return None,
@@ -1273,14 +1653,23 @@ impl Banner {
             return Some(Banner {
                 kind: "restored",
                 headline: "Back on".into(),
-                detail: format!("It was cancelled, but it's happening: {}.", describe_when(event.starts_at, event.ends_at)),
+                detail: format!(
+                    "It was cancelled, but it's happening: {}.",
+                    describe_when(event.starts_at, event.ends_at)
+                ),
                 note: latest.note.clone(),
                 changed: changed(latest),
             });
         }
         // Compare with the original plan, across every move so far.
-        let orig_start = moves.iter().find_map(|c| c.before.starts_at).unwrap_or(event.starts_at);
-        let orig_end = moves.iter().find(|c| c.before.ends_changed).map_or(event.ends_at, |c| c.before.ends_at);
+        let orig_start = moves
+            .iter()
+            .find_map(|c| c.before.starts_at)
+            .unwrap_or(event.starts_at);
+        let orig_end = moves
+            .iter()
+            .find(|c| c.before.ends_changed)
+            .map_or(event.ends_at, |c| c.before.ends_at);
         let orig_location = moves.iter().find_map(|c| c.before.location.clone());
         let time_changed = orig_start != event.starts_at || orig_end != event.ends_at;
         let orig_location = orig_location.filter(|l| *l != event.location);
@@ -1298,8 +1687,16 @@ impl Banner {
             ));
         }
         if let Some(old) = &orig_location {
-            let now_at = if event.location.is_empty() { "no location given".to_string() } else { format!("at {}", event.location) };
-            let was = if old.is_empty() { "no location".to_string() } else { old.clone() };
+            let now_at = if event.location.is_empty() {
+                "no location given".to_string()
+            } else {
+                format!("at {}", event.location)
+            };
+            let was = if old.is_empty() {
+                "no location".to_string()
+            } else {
+                old.clone()
+            };
             detail.push(format!("Now {now_at} (was {was})."));
         }
         Some(Banner {
@@ -1312,7 +1709,12 @@ impl Banner {
             .into(),
             detail: detail.join(" "),
             // The newest explanation anyone gave for a move.
-            note: moves.iter().rev().map(|c| c.note.clone()).find(|n| !n.is_empty()).unwrap_or_default(),
+            note: moves
+                .iter()
+                .rev()
+                .map(|c| c.note.clone())
+                .find(|n| !n.is_empty())
+                .unwrap_or_default(),
             changed: changed(latest),
         })
     }
@@ -1389,11 +1791,17 @@ fn invite_views(
     changes: &[data::EventChange],
     state: &AppState,
 ) -> Vec<InviteView> {
-    invites.into_iter().map(|i| InviteView::new(i, viewer_name, now, changes, state)).collect()
+    invites
+        .into_iter()
+        .map(|i| InviteView::new(i, viewer_name, now, changes, state))
+        .collect()
 }
 
 /// The banner-worthy changes for a page of invitations.
-fn changes_for(c: &duckdb::Connection, invites: &[data::GuestInvite]) -> anyhow::Result<Vec<data::EventChange>> {
+fn changes_for(
+    c: &duckdb::Connection,
+    invites: &[data::GuestInvite],
+) -> anyhow::Result<Vec<data::EventChange>> {
     let ids: Vec<i64> = invites.iter().map(|i| i.event.id).collect();
     data::banner_changes(c, &ids)
 }
@@ -1417,20 +1825,34 @@ pub(crate) fn describe_hosts(hosts: &[String], viewer_name: &str, viewer_is_host
 }
 
 impl CommentView {
-    fn new(c: data::Comment, viewer_id: i64, tz: &TimeZone, since: Option<Timestamp>, starters: &HashMap<i64, (i64, String)>) -> Self {
+    fn new(
+        c: data::Comment,
+        viewer_id: i64,
+        tz: &TimeZone,
+        since: Option<Timestamp>,
+        starters: &HashMap<i64, (i64, String)>,
+    ) -> Self {
         let (starter, starter_name) = c
             .parent_id
             .and_then(|p| starters.get(&p).cloned())
             .unwrap_or_else(|| (c.guest_id, c.author.clone()));
         let edited = c
             .edited_at
-            .map(|t| t.to_zoned_datetime(tz.clone()).strftime("%b %-d at %-I:%M %p").to_string())
+            .map(|t| {
+                t.to_zoned_datetime(tz.clone())
+                    .strftime("%b %-d at %-I:%M %p")
+                    .to_string()
+            })
             .unwrap_or_default();
         Self {
             id: c.id,
             edited,
             reply: c.parent_id.is_some(),
-            private_with: if starter == viewer_id { "you".to_string() } else { starter_name },
+            private_with: if starter == viewer_id {
+                "you".to_string()
+            } else {
+                starter_name
+            },
             new: c.guest_id != viewer_id && since.is_some_and(|s| c.created_at > s),
             announcement: c.announcement,
             mine: c.guest_id == viewer_id,
@@ -1451,7 +1873,8 @@ impl CommentView {
 /// can't inject markup or scripts into guests' pages.
 fn render_markdown(source: &str) -> String {
     use pulldown_cmark::{Event, Options, Parser, html};
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let events = Parser::new_ext(source, options).map(|event| match event {
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
         other => other,
@@ -1505,7 +1928,11 @@ fn recent_cutoff(now: &ZonedDateTime) -> anyhow::Result<DateTime> {
     Ok(now.checked_sub(RECENT_DAYS.days())?.datetime())
 }
 
-async fn events(State(state): State<AppState>, jar: CookieJar, Query(q): Query<SavedQuery>) -> Result<Response, WebError> {
+async fn events(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<SavedQuery>,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return signed_out(&state, jar, None, None);
     };
@@ -1527,17 +1954,18 @@ async fn events(State(state): State<AppState>, jar: CookieJar, Query(q): Query<S
     // Upcoming events go first, soonest first. Events that ended this week
     // start the "past" section, newest first, so they line up with the
     // lazily loaded older ones that follow.
-    let (mut ended, upcoming): (Vec<_>, Vec<_>) = invite_views(recent, &guest.name, now.datetime(), &changes, &state)
-        .into_iter()
-        .map(|mut i| {
-            i.just_saved = q.saved == Some(i.id);
-            if let Some(&(comments, changed)) = unseen.get(&i.id) {
-                i.unseen_comments = comments;
-                i.changed_since_seen = changed;
-            }
-            i
-        })
-        .partition(|i| i.over);
+    let (mut ended, upcoming): (Vec<_>, Vec<_>) =
+        invite_views(recent, &guest.name, now.datetime(), &changes, &state)
+            .into_iter()
+            .map(|mut i| {
+                i.just_saved = q.saved == Some(i.id);
+                if let Some(&(comments, changed)) = unseen.get(&i.id) {
+                    i.unseen_comments = comments;
+                    i.changed_since_seen = changed;
+                }
+                i
+            })
+            .partition(|i| i.over);
     ended.sort_by(|a, b| b.over_at.cmp(&a.over_at).then(b.id.cmp(&a.id)));
     render(
         &state,
@@ -1576,7 +2004,10 @@ struct FeedEntry {
 /// readers can't send the guest cookie. Entry links point at event pages
 /// *without* any token, so opening one still needs the cookie or invite
 /// link.
-async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, WebError> {
+async fn feed(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, WebError> {
     let found = state
         .db(move |c| {
             let Some(guest) = data::guest_by_feed_token(c, &token)? else {
@@ -1656,10 +2087,17 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
         });
     }
     for (r, title) in requests {
-        let email = r.email.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+        let email = r
+            .email
+            .as_deref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
         entries.push(FeedEntry {
             id: format!("{tag}:invite-request:{}", r.id),
-            title: format!("{} asked you to invite {} to {title}", r.requested_by_name, r.name),
+            title: format!(
+                "{} asked you to invite {} to {title}",
+                r.requested_by_name, r.name
+            ),
             updated: r.created_at.to_string(),
             sort_key: r.created_at,
             link: format!("{base}/events/{}/invite#requests", r.event_id),
@@ -1671,18 +2109,24 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
             content: None,
         });
     }
-    entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.sort_key));
     entries.truncate(FEED_ENTRIES as usize);
-    let updated = entries.first().map(|e| e.sort_key).unwrap_or_else(crate::clock::now);
+    let updated = entries
+        .first()
+        .map(|e| e.sort_key)
+        .unwrap_or_else(crate::clock::now);
 
-    let xml = state.templates.get_template("feed.xml")?.render(minijinja::context! {
-        id => format!("{tag}:feed:{}", guest.id),
-        title => format!("Party Party Party: {}'s invitations", guest.name),
-        updated => updated.to_string(),
-        self_url => state.feed_link(&guest.feed_token),
-        site_url => format!("{base}/events"),
-        entries => Serde(entries),
-    })?;
+    let xml = state
+        .templates
+        .get_template("feed.xml")?
+        .render(minijinja::context! {
+            id => format!("{tag}:feed:{}", guest.id),
+            title => format!("Party Party Party: {}'s invitations", guest.name),
+            updated => updated.to_string(),
+            self_url => state.feed_link(&guest.feed_token),
+            site_url => format!("{base}/events"),
+            entries => Serde(entries),
+        })?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/atom+xml; charset=utf-8"),
@@ -1697,22 +2141,43 @@ async fn feed(State(state): State<AppState>, Path(token): Path<String>) -> Resul
 /// banner this describes the change itself, so it reads right even after
 /// later edits.
 pub(crate) fn describe_change(change: &data::EventChange, event: &data::Event) -> (String, String) {
-    let note = if change.note.is_empty() { String::new() } else { format!(" \u{201c}{}\u{201d}", change.note) };
+    let note = if change.note.is_empty() {
+        String::new()
+    } else {
+        format!(" \u{201c}{}\u{201d}", change.note)
+    };
     match change.kind {
-        data::ChangeKind::Cancelled => (format!("Cancelled: {}", event.title), format!("This party is off.{note}")),
+        data::ChangeKind::Cancelled => (
+            format!("Cancelled: {}", event.title),
+            format!("This party is off.{note}"),
+        ),
         data::ChangeKind::Restored => (
             format!("Back on: {}", event.title),
-            format!("It's happening after all: {}.{note}", describe_when(event.starts_at, event.ends_at)),
+            format!(
+                "It's happening after all: {}.{note}",
+                describe_when(event.starts_at, event.ends_at)
+            ),
         ),
         data::ChangeKind::Edited => {
             let b = &change.before;
             let mut what = Vec::new();
             if b.starts_at.is_some() || b.ends_changed {
-                let old_end = if b.ends_changed { b.ends_at } else { event.ends_at };
-                what.push(format!("Was {}.", describe_when(b.starts_at.unwrap_or(event.starts_at), old_end)));
+                let old_end = if b.ends_changed {
+                    b.ends_at
+                } else {
+                    event.ends_at
+                };
+                what.push(format!(
+                    "Was {}.",
+                    describe_when(b.starts_at.unwrap_or(event.starts_at), old_end)
+                ));
             }
             if let Some(old) = &b.location {
-                what.push(if old.is_empty() { "No location before.".to_string() } else { format!("Was at {old}.") });
+                what.push(if old.is_empty() {
+                    "No location before.".to_string()
+                } else {
+                    format!("Was at {old}.")
+                });
             }
             if let Some(old) = &b.title {
                 what.push(format!("Renamed from {old}."));
@@ -1720,7 +2185,10 @@ pub(crate) fn describe_change(change: &data::EventChange, event: &data::Event) -
             if b.description_changed {
                 what.push("The description changed.".to_string());
             }
-            let headline = match (b.starts_at.is_some() || b.ends_changed, b.location.is_some()) {
+            let headline = match (
+                b.starts_at.is_some() || b.ends_changed,
+                b.location.is_some(),
+            ) {
                 (true, true) => "New time and place",
                 (true, false) => "New time",
                 (false, true) => "New place",
@@ -1730,7 +2198,10 @@ pub(crate) fn describe_change(change: &data::EventChange, event: &data::Event) -
             if !event.location.is_empty() {
                 now += &format!(" at {}", event.location);
             }
-            (format!("{headline}: {}", event.title), format!("Now {now}. {}{note}", what.join(" ")))
+            (
+                format!("{headline}: {}", event.title),
+                format!("Now {now}. {}{note}", what.join(" ")),
+            )
         }
     }
 }
@@ -1739,7 +2210,10 @@ pub(crate) fn describe_change(change: &data::EventChange, event: &data::Event) -
 /// hosting, as iCalendar. Keyed by the read-only feed token (calendar apps
 /// can't send the cookie either); the URL ends in `.ics`, which some apps
 /// insist on. Event links carry no token.
-async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Result<Response, WebError> {
+async fn calendar(
+    State(state): State<AppState>,
+    Path(file): Path<String>,
+) -> Result<Response, WebError> {
     let Some(token) = file.strip_suffix(".ics") else {
         return Ok(ErrorPage::not_found().into_response());
     };
@@ -1767,7 +2241,10 @@ async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Re
             is_host: i.is_host,
             hosts: describe_hosts(&i.event.hosts, &guest.name, i.is_host),
             sequence: i.changes,
-            last_modified: i.last_change.or(i.invited_at).unwrap_or_else(crate::clock::now),
+            last_modified: i
+                .last_change
+                .or(i.invited_at)
+                .unwrap_or_else(crate::clock::now),
             url: format!("{base}/events/{}", i.event.id),
             plus_ones: i.plus_ones,
             plus_one_names: &i.plus_one_names,
@@ -1775,7 +2252,10 @@ async fn calendar(State(state): State<AppState>, Path(file): Path<String>) -> Re
                 .iter()
                 .filter(|a| a.event_id == i.event.id)
                 .map(|a| {
-                    let day = a.created_at.to_zoned_datetime(state.tz.clone()).strftime("%b %-d");
+                    let day = a
+                        .created_at
+                        .to_zoned_datetime(state.tz.clone())
+                        .strftime("%b %-d");
                     format!("{}, {day}: {}", a.author, a.content.replace('\n', " "))
                 })
                 .collect(),
@@ -1885,9 +2365,16 @@ async fn event_subpage(
                 return Ok(None);
             }
             let changes = data::banner_changes(c, &[event_id])?;
-            let bring = if page == "bring" { data::bring_items(c, event_id)? } else { Vec::new() };
+            let bring = if page == "bring" {
+                data::bring_items(c, event_id)?
+            } else {
+                Vec::new()
+            };
             let (requests, hosted) = match page {
-                "invite" => (data::pending_invite_requests(c, event_id)?, data::hosted_parties(c, guest_id, event_id)?),
+                "invite" => (
+                    data::pending_invite_requests(c, event_id)?,
+                    data::hosted_parties(c, guest_id, event_id)?,
+                ),
                 _ => (Vec::new(), Vec::new()),
             };
             Ok(Some((invite, changes, bring, requests, hosted)))
@@ -1927,7 +2414,11 @@ async fn event_subpage(
     )
 }
 
-async fn rsvp_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+async fn rsvp_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
     event_subpage(state, jar, event_id, "rsvp", None).await
 }
 #[derive(Deserialize, Default)]
@@ -1951,13 +2442,25 @@ async fn bring_page(
     };
     event_subpage(state, jar, event_id, "bring", notice).await
 }
-async fn invite_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+async fn invite_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
     event_subpage(state, jar, event_id, "invite", None).await
 }
-async fn ask_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+async fn ask_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
     event_subpage(state, jar, event_id, "ask", None).await
 }
-async fn restore_page(State(state): State<AppState>, jar: CookieJar, Path(event_id): Path<i64>) -> Result<Response, WebError> {
+async fn restore_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
     event_subpage(state, jar, event_id, "restore", None).await
 }
 
@@ -1978,7 +2481,14 @@ async fn event_page(
             };
             let comments = data::comments_visible_to(c, guest_id, &[event_id])?;
             let since = data::mark_seen(c, guest_id, event_id, crate::clock::now())?;
-            let bring = (data::bring_items(c, event_id)?, if invite.is_host { data::hosted_parties(c, guest_id, event_id)? } else { Vec::new() });
+            let bring = (
+                data::bring_items(c, event_id)?,
+                if invite.is_host {
+                    data::hosted_parties(c, guest_id, event_id)?
+                } else {
+                    Vec::new()
+                },
+            );
             // Hosts see who's invited and how they all answered; guests see
             // who's going, except those who kept their answer private.
             let rsvps = data::rsvps_for_event(c, event_id)?;
@@ -1992,10 +2502,27 @@ async fn event_page(
             } else {
                 data::my_invite_requests(c, event_id, guest_id)?
             };
-            Ok(Some((invite, comments, (guest_list, going, secret), changes, requests, since, bring)))
+            Ok(Some((
+                invite,
+                comments,
+                (guest_list, going, secret),
+                changes,
+                requests,
+                since,
+                bring,
+            )))
         })
         .await?;
-    let Some((invite, comments, (guest_list, going, secret), changes, requests, since, (bring, hosted))) = found else {
+    let Some((
+        invite,
+        comments,
+        (guest_list, going, secret),
+        changes,
+        requests,
+        since,
+        (bring, hosted),
+    )) = found
+    else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let hosted: Vec<_> = hosted
@@ -2005,28 +2532,51 @@ async fn event_page(
     let now = state.now();
     let limit = invite.event.plus_one_limit;
     // The secret code: hosts always see it; guests until the party ends.
-    let secret = (!secret.is_empty() && !invite.event.cancelled).then(|| {
-        let until = invite.event.secret_until();
+    // With none set, the page says whether that's on purpose: the host
+    // ticked "No code needed", or (to the host only) that guests can't tell.
+    let until = invite.event.secret_until();
+    let open = !invite.event.cancelled && now.datetime() < until;
+    let door_note = match (&*secret.code, secret.none_needed) {
+        ("", true) if open => Some("none_needed"),
+        ("", false) if open && invite.is_host => Some("unset"),
+        _ => None,
+    };
+    let secret = (!secret.code.is_empty() && !invite.event.cancelled).then(|| {
         minijinja::context! {
             shown => invite.is_host || now.datetime() < until,
-            code => if invite.is_host || now.datetime() < until { secret.clone() } else { String::new() },
+            code => if invite.is_host || now.datetime() < until { secret.code.clone() } else { String::new() },
             until => describe_when(until, None),
             no_end => invite.event.ends_at.is_none(),
         }
     });
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
-    let whats_new = since.map(|since| WhatsNew::new(since, guest_id, &comments, &changes, &guest_list, &bring, &state.tz));
+    let whats_new = since.map(|since| {
+        WhatsNew::new(
+            since,
+            guest_id,
+            &comments,
+            &changes,
+            &guest_list,
+            &bring,
+            &state.tz,
+        )
+    });
     // Newest thread first, each followed by its replies oldest first, so a
     // conversation reads top to bottom.
-    let starters: HashMap<i64, (i64, String)> =
-        comments.iter().filter(|c| c.parent_id.is_none()).map(|c| (c.id, (c.guest_id, c.author.clone()))).collect();
+    let starters: HashMap<i64, (i64, String)> = comments
+        .iter()
+        .filter(|c| c.parent_id.is_none())
+        .map(|c| (c.id, (c.guest_id, c.author.clone())))
+        .collect();
     let mut threaded: Vec<data::Comment> = Vec::with_capacity(comments.len());
-    let (roots, mut replies): (Vec<_>, Vec<_>) = comments.into_iter().partition(|c| c.parent_id.is_none());
+    let (roots, mut replies): (Vec<_>, Vec<_>) =
+        comments.into_iter().partition(|c| c.parent_id.is_none());
     for root in roots.into_iter().rev() {
         let id = root.id;
         threaded.push(root);
-        let (mine, rest): (Vec<_>, Vec<_>) = replies.into_iter().partition(|r| r.parent_id == Some(id));
+        let (mine, rest): (Vec<_>, Vec<_>) =
+            replies.into_iter().partition(|r| r.parent_id == Some(id));
         threaded.extend(mine);
         replies = rest;
     }
@@ -2035,18 +2585,36 @@ async fn event_page(
         .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
         .collect();
     let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
+    // "Read them" goes straight to the first new comment down the page,
+    // not to the comment form above them all.
+    let first_new = comments.iter().find(|c| c.new).map(|c| c.id);
     // A long page shows its newest threads (and everything new since they
     // last looked); older threads fold away at the bottom, whole.
-    let mut shown = comments.iter().rposition(|c| c.new).map_or(0, |last| last + 1).max(COMMENTS_SHOWN);
+    let mut shown = comments
+        .iter()
+        .rposition(|c| c.new)
+        .map_or(0, |last| last + 1)
+        .max(COMMENTS_SHOWN);
     while shown < comments.len() && comments[shown].reply {
         shown += 1;
     }
-    let folded = if comments.len() > COMMENTS_FOLD_OVER { comments.len().saturating_sub(shown) } else { 0 };
+    let folded = if comments.len() > COMMENTS_FOLD_OVER {
+        comments.len().saturating_sub(shown)
+    } else {
+        0
+    };
     let shown = comments.len() - folded;
     // "Reply" on a comment: the comment form answers its thread.
     let replying_to = q.reply.and_then(|id| {
         let c = comments.iter().find(|c| c.id == id)?;
-        let root = if c.reply { comments[..comments.iter().position(|x| x.id == id)?].iter().rev().find(|x| !x.reply)? } else { c };
+        let root = if c.reply {
+            comments[..comments.iter().position(|x| x.id == id)?]
+                .iter()
+                .rev()
+                .find(|x| !x.reply)?
+        } else {
+            c
+        };
         Some(minijinja::context! {
             id => root.id,
             author => if root.mine { "you".to_string() } else { root.author.clone() },
@@ -2055,7 +2623,10 @@ async fn event_page(
             private_with => root.private_with.clone(),
         })
     });
-    let bring: Vec<BringView> = bring.into_iter().map(|b| BringView::new(b, guest_id, is_host)).collect();
+    let bring: Vec<BringView> = bring
+        .into_iter()
+        .map(|b| BringView::new(b, guest_id, is_host))
+        .collect();
     render(
         &state,
         "event.html",
@@ -2071,11 +2642,13 @@ async fn event_page(
             posted => q.posted,
             edited => q.edited,
             whats_new => Serde(whats_new),
+            first_new => first_new,
             bring => Serde(bring),
             hosted => hosted,
             guest_list => Serde(GuestListView::new(&guest_list, guest_id, &state.tz, limit)),
             going => Serde(going),
             secret => secret,
+            door_note => door_note,
             requests => Serde(requests.iter().map(|r| RequestView::new(r, &state.tz)).collect::<Vec<_>>()),
             max_name => MAX_NAME_CHARS,
         },
@@ -2102,7 +2675,11 @@ impl RequestView {
             by: r.requested_by_name.clone(),
             name: r.name.clone(),
             email: r.email.clone().unwrap_or_default(),
-            asked: r.created_at.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string(),
+            asked: r
+                .created_at
+                .to_zoned_datetime(tz.clone())
+                .strftime("%b %-d")
+                .to_string(),
             outcome: r.outcome.clone().unwrap_or_default(),
         }
     }
@@ -2158,22 +2735,38 @@ impl WhatsNew {
         }
         let answered: Vec<String> = guest_list
             .iter()
-            .filter(|r| r.guest.id != viewer && r.response.is_some() && r.responded_at.is_some_and(|t| t > since))
+            .filter(|r| {
+                r.guest.id != viewer
+                    && r.response.is_some()
+                    && r.responded_at.is_some_and(|t| t > since)
+            })
             .map(|r| r.guest.name.clone())
             .collect();
         if !answered.is_empty() {
             what.push(format!("{} answered", describe_hosts(&answered, "", false)));
         }
-        let brought = bring.iter().filter(|b| b.added_by != viewer && b.created_at > since).count();
+        let brought = bring
+            .iter()
+            .filter(|b| b.added_by != viewer && b.created_at > since)
+            .count();
         if brought > 0 {
-            what.push(format!("{} added to the bring list", count_of(brought, "thing")));
+            what.push(format!(
+                "{} added to the bring list",
+                count_of(brought, "thing")
+            ));
         }
-        let comments = comments.iter().filter(|c| c.guest_id != viewer && c.created_at > since).count();
+        let comments = comments
+            .iter()
+            .filter(|c| c.guest_id != viewer && c.created_at > since)
+            .count();
         if comments > 0 {
             what.push(count_of(comments, "new comment"));
         }
         (!what.is_empty()).then(|| Self {
-            since: since.to_zoned_datetime(tz.clone()).strftime("%b %-d at %-I:%M %p").to_string(),
+            since: since
+                .to_zoned_datetime(tz.clone())
+                .strftime("%b %-d at %-I:%M %p")
+                .to_string(),
             parts: what,
             comments,
         })
@@ -2182,7 +2775,11 @@ impl WhatsNew {
 
 /// "1 thing", "3 things".
 fn count_of(n: usize, unit: &str) -> String {
-    if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
 }
 
 /// A bring-list item as the party page shows it.
@@ -2236,7 +2833,18 @@ async fn bring_add(
     }
     let (guest_id, bringing, now) = (guest.id, form.bringing.is_some(), crate::clock::now());
     let ok = state
-        .db(move |c| data::bring(c, event_id, guest_id, data::BringAction::Add { what: &what, bringing }, now))
+        .db(move |c| {
+            data::bring(
+                c,
+                event_id,
+                guest_id,
+                data::BringAction::Add {
+                    what: &what,
+                    bringing,
+                },
+                now,
+            )
+        })
         .await?;
     if !ok {
         let message = format!(
@@ -2274,7 +2882,9 @@ async fn bring_change(
         _ => return Ok(ErrorPage::bad_request("Pick what to do with it.", back).into_response()),
     };
     let (guest_id, now) = (guest.id, crate::clock::now());
-    let ok = state.db(move |c| data::bring(c, event_id, guest_id, action, now)).await?;
+    let ok = state
+        .db(move |c| data::bring(c, event_id, guest_id, action, now))
+        .await?;
     if !ok {
         return Ok(ErrorPage::bad_request(
             "That didn't change anything: someone may have said they'd bring it first, or it's gone.",
@@ -2308,19 +2918,32 @@ async fn ask_invite(
     let back = format!("/events/{event_id}#ask");
     let name = form.name.trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return Ok(ErrorPage::bad_request(format!("Give their name (up to {MAX_NAME_CHARS} characters)."), back).into_response());
+        return Ok(ErrorPage::bad_request(
+            format!("Give their name (up to {MAX_NAME_CHARS} characters)."),
+            back,
+        )
+        .into_response());
     }
     let email = Some(form.email.trim().to_string()).filter(|e| !e.is_empty());
-    if email.as_deref().is_some_and(|e| !e.contains('@') || e.chars().count() > 254 || e.contains(char::is_whitespace)) {
-        return Ok(ErrorPage::bad_request("That email address doesn't look right. It's optional, so you can leave it out.", back).into_response());
+    if email.as_deref().is_some_and(|e| {
+        !e.contains('@') || e.chars().count() > 254 || e.contains(char::is_whitespace)
+    }) {
+        return Ok(ErrorPage::bad_request(
+            "That email address doesn't look right. It's optional, so you can leave it out.",
+            back,
+        )
+        .into_response());
     }
     let guest_id = guest.id;
     let now = state.now().datetime();
     let (req_name, req_email) = (name.clone(), email.clone());
     let outcome = state
         .db(move |c| {
-            let outcome = data::request_invite(c, event_id, guest_id, &req_name, req_email.as_deref(), now)?;
-            let title = data::get_event(c, event_id)?.map(|e| e.title).unwrap_or_default();
+            let outcome =
+                data::request_invite(c, event_id, guest_id, &req_name, req_email.as_deref(), now)?;
+            let title = data::get_event(c, event_id)?
+                .map(|e| e.title)
+                .unwrap_or_default();
             Ok((outcome, title))
         })
         .await?;
@@ -2328,7 +2951,11 @@ async fn ask_invite(
         (data::RequestInvite::Requested(_, hosts), title) => (hosts, title),
         (data::RequestInvite::NotInvited, _) => return Ok(ErrorPage::not_found().into_response()),
         (data::RequestInvite::Closed, _) => {
-            return Ok(ErrorPage::bad_request("This party is over or cancelled, so there's nobody to invite.", back).into_response());
+            return Ok(ErrorPage::bad_request(
+                "This party is over or cancelled, so there's nobody to invite.",
+                back,
+            )
+            .into_response());
         }
         (data::RequestInvite::TooMany, _) => {
             let msg = format!(
@@ -2338,15 +2965,24 @@ async fn ask_invite(
             return Ok(ErrorPage::bad_request(msg, back).into_response());
         }
         (data::RequestInvite::AlreadyInvited(who), _) => {
-            return Ok(ErrorPage::bad_request(format!("{who} is already invited, with that email address."), back).into_response());
+            return Ok(ErrorPage::bad_request(
+                format!("{who} is already invited, with that email address."),
+                back,
+            )
+            .into_response());
         }
     };
     tracing::info!("guest {guest_id} asked the hosts of event {event_id} to invite someone");
     if let Some(mailer) = state.mailer.clone() {
         let site = state.site_name();
-        let email_note = email.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+        let email_note = email
+            .as_deref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
         for host in hosts.iter().filter(|h| h.id != guest_id) {
-            let Some(to) = host.email.clone() else { continue };
+            let Some(to) = host.email.clone() else {
+                continue;
+            };
             let subject = format!("{} asked you to invite {name} to {title}", guest.name);
             let body = format!(
                 "Hi {host},\n\n{who} would like you to invite {name}{email_note} to {title}.\n\n\
@@ -2359,7 +2995,9 @@ async fn ask_invite(
             let mailer = mailer.clone();
             tokio::spawn(async move {
                 if let Err(e) = mailer.send(&to, &subject, body).await {
-                    tracing::error!("couldn't tell a host about an invite request on event {event_id}: {e:#}");
+                    tracing::error!(
+                        "couldn't tell a host about an invite request on event {event_id}: {e:#}"
+                    );
                 }
             });
         }
@@ -2387,7 +3025,9 @@ async fn invite_requested(
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    let invite = state
+        .db(move |c| data::guest_invitation(c, guest_id, event_id))
+        .await?;
     let Some(invite) = invite.filter(|i| i.is_host) else {
         return Ok(ErrorPage::not_found().into_response());
     };
@@ -2397,7 +3037,15 @@ async fn invite_requested(
         Ok(rows) if rows.len() == 1 => rows,
         _ => {
             let msg = "To invite someone, the site needs their email address. Add it below and press Invite.";
-            return invite_result(&state, event_id, &title, &line, "", Some(msg.into()), Vec::new());
+            return invite_result(
+                &state,
+                event_id,
+                &title,
+                &line,
+                "",
+                Some(msg.into()),
+                Vec::new(),
+            );
         }
     };
     let now = state.now().datetime();
@@ -2405,7 +3053,9 @@ async fn invite_requested(
         .db(move |c| {
             let outcome = data::host_invite(c, event_id, guest_id, &rows, now)?;
             let request = match &outcome {
-                data::HostInviteOutcome::Done(_) => data::resolve_invite_request(c, event_id, request_id, "invited")?,
+                data::HostInviteOutcome::Done(_) => {
+                    data::resolve_invite_request(c, event_id, request_id, "invited")?
+                }
                 _ => None,
             };
             Ok((outcome, request))
@@ -2414,8 +3064,14 @@ async fn invite_requested(
     let (outcome, request) = outcome;
     match outcome {
         data::HostInviteOutcome::Done(done) => {
-            tracing::info!("guest {guest_id} invited someone a guest asked for, to event {event_id}");
-            let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
+            tracing::info!(
+                "guest {guest_id} invited someone a guest asked for, to event {event_id}"
+            );
+            let newly: Vec<i64> = done
+                .iter()
+                .filter(|d| !d.already_invited)
+                .map(|d| d.guest.id)
+                .collect();
             crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), None);
             if let Some(request) = request {
                 crate::notify::request_invited(&state, request, guest.name.clone());
@@ -2425,9 +3081,19 @@ async fn invite_requested(
         data::HostInviteOutcome::NotHost => Ok(ErrorPage::not_found().into_response()),
         data::HostInviteOutcome::Closed => {
             let msg = "This party is over or cancelled, so there's nothing to invite people to.";
-            invite_result(&state, event_id, &title, &line, "", Some(msg.into()), Vec::new())
+            invite_result(
+                &state,
+                event_id,
+                &title,
+                &line,
+                "",
+                Some(msg.into()),
+                Vec::new(),
+            )
         }
-        data::HostInviteOutcome::Rejected(msg) => invite_result(&state, event_id, &title, &line, "", Some(msg), Vec::new()),
+        data::HostInviteOutcome::Rejected(msg) => {
+            invite_result(&state, event_id, &title, &line, "", Some(msg), Vec::new())
+        }
     }
 }
 
@@ -2444,7 +3110,9 @@ async fn decline_requested(
     let done = state
         .db(move |c| {
             Ok(match data::guest_invitation(c, guest_id, event_id)? {
-                Some(i) if i.is_host => Some(data::resolve_invite_request(c, event_id, request_id, "declined")?.is_some()),
+                Some(i) if i.is_host => Some(
+                    data::resolve_invite_request(c, event_id, request_id, "declined")?.is_some(),
+                ),
                 _ => None,
             })
         })
@@ -2484,7 +3152,12 @@ struct GuestListRow {
 }
 
 impl GuestListView {
-    fn new(rows: &[data::Rsvp], viewer_id: i64, tz: &jiff::tz::TimeZone, plus_one_limit: i64) -> Self {
+    fn new(
+        rows: &[data::Rsvp],
+        viewer_id: i64,
+        tz: &jiff::tz::TimeZone,
+        plus_one_limit: i64,
+    ) -> Self {
         let yes = |r: &&data::Rsvp| r.response.as_deref() == Some("yes");
         let order = |r: &data::Rsvp| match r.response.as_deref() {
             Some("yes") => 0,
@@ -2508,7 +3181,11 @@ impl GuestListView {
                     responded: r
                         .responded_at
                         .filter(|_| r.response.is_some())
-                        .map(|t| t.to_zoned_datetime(tz.clone()).strftime("%b %-d").to_string())
+                        .map(|t| {
+                            t.to_zoned_datetime(tz.clone())
+                                .strftime("%b %-d")
+                                .to_string()
+                        })
                         .unwrap_or_default(),
                     plus_ones: r.plus_ones,
                     plus_one_names: r.plus_one_names.clone(),
@@ -2535,7 +3212,9 @@ async fn guest_list_csv(
     let found = state
         .db(move |c| {
             Ok(match data::guest_invitation(c, guest_id, event_id)? {
-                Some(invite) if invite.is_host => Some((invite.event, data::rsvps_for_event(c, event_id)?)),
+                Some(invite) if invite.is_host => {
+                    Some((invite.event, data::rsvps_for_event(c, event_id)?))
+                }
                 _ => None,
             })
         })
@@ -2543,7 +3222,8 @@ async fn guest_list_csv(
     let Some((event, rows)) = found else {
         return Ok(ErrorPage::not_found().into_response());
     };
-    let body = crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Host);
+    let body =
+        crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Host);
     let mut resp = crate::admin::csv_download(&crate::guest_csv::file_name(&event), body);
     resp.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -2620,31 +3300,74 @@ async fn host_invite(
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    let invite = state
+        .db(move |c| data::guest_invitation(c, guest_id, event_id))
+        .await?;
     let Some(invite) = invite.filter(|i| i.is_host) else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let title = invite.event.title.clone();
     let rows = match parse_invite_lines(&form.people) {
         Ok(rows) => rows,
-        Err(message) => return invite_result(&state, event_id, &title, &form.people, &form.message, Some(message), Vec::new()),
+        Err(message) => {
+            return invite_result(
+                &state,
+                event_id,
+                &title,
+                &form.people,
+                &form.message,
+                Some(message),
+                Vec::new(),
+            );
+        }
     };
     let now = state.now().datetime();
-    let outcome = state.db(move |c| data::host_invite(c, event_id, guest_id, &rows, now)).await?;
+    let outcome = state
+        .db(move |c| data::host_invite(c, event_id, guest_id, &rows, now))
+        .await?;
     let done = match outcome {
         data::HostInviteOutcome::Done(done) => done,
         data::HostInviteOutcome::NotHost => return Ok(ErrorPage::not_found().into_response()),
         data::HostInviteOutcome::Closed => {
             let msg = "This party is over or cancelled, so there's nothing to invite people to.";
-            return invite_result(&state, event_id, &title, &form.people, &form.message, Some(msg.into()), Vec::new());
+            return invite_result(
+                &state,
+                event_id,
+                &title,
+                &form.people,
+                &form.message,
+                Some(msg.into()),
+                Vec::new(),
+            );
         }
         data::HostInviteOutcome::Rejected(msg) => {
-            return invite_result(&state, event_id, &title, &form.people, &form.message, Some(msg), Vec::new());
+            return invite_result(
+                &state,
+                event_id,
+                &title,
+                &form.people,
+                &form.message,
+                Some(msg),
+                Vec::new(),
+            );
         }
     };
-    tracing::info!("guest {guest_id} invited {} people to event {event_id}", done.len());
-    let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
-    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), note(&form.message));
+    tracing::info!(
+        "guest {guest_id} invited {} people to event {event_id}",
+        done.len()
+    );
+    let newly: Vec<i64> = done
+        .iter()
+        .filter(|d| !d.already_invited)
+        .map(|d| d.guest.id)
+        .collect();
+    crate::notify::invited(
+        &state,
+        event_id,
+        newly,
+        Some(guest.name.clone()),
+        note(&form.message),
+    );
     invite_result(&state, event_id, &title, "", "", None, done)
 }
 
@@ -2676,28 +3399,67 @@ async fn host_invite_from(
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+    let invite = state
+        .db(move |c| data::guest_invitation(c, guest_id, event_id))
+        .await?;
     let Some(invite) = invite.filter(|i| i.is_host) else {
         return Ok(ErrorPage::not_found().into_response());
     };
     let title = invite.event.title.clone();
-    let (from, only_yes, now) = (form.from_event, form.only_yes.is_some(), state.now().datetime());
-    let outcome = state.db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now)).await?;
+    let (from, only_yes, now) = (
+        form.from_event,
+        form.only_yes.is_some(),
+        state.now().datetime(),
+    );
+    let outcome = state
+        .db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now))
+        .await?;
     let done = match outcome {
         data::HostInviteOutcome::Done(done) => done,
         data::HostInviteOutcome::NotHost => {
             let msg = "Pick one of the parties you hosted.";
-            return invite_result(&state, event_id, &title, "", "", Some(msg.into()), Vec::new());
+            return invite_result(
+                &state,
+                event_id,
+                &title,
+                "",
+                "",
+                Some(msg.into()),
+                Vec::new(),
+            );
         }
         data::HostInviteOutcome::Closed => {
             let msg = "This party is over or cancelled, so there's nothing to invite people to.";
-            return invite_result(&state, event_id, &title, "", "", Some(msg.into()), Vec::new());
+            return invite_result(
+                &state,
+                event_id,
+                &title,
+                "",
+                "",
+                Some(msg.into()),
+                Vec::new(),
+            );
         }
-        data::HostInviteOutcome::Rejected(msg) => return invite_result(&state, event_id, &title, "", "", Some(msg), Vec::new()),
+        data::HostInviteOutcome::Rejected(msg) => {
+            return invite_result(&state, event_id, &title, "", "", Some(msg), Vec::new());
+        }
     };
-    tracing::info!("guest {guest_id} invited {} people to event {event_id} from event {from}", done.len());
-    let newly: Vec<i64> = done.iter().filter(|d| !d.already_invited).map(|d| d.guest.id).collect();
-    crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), note(&form.message));
+    tracing::info!(
+        "guest {guest_id} invited {} people to event {event_id} from event {from}",
+        done.len()
+    );
+    let newly: Vec<i64> = done
+        .iter()
+        .filter(|d| !d.already_invited)
+        .map(|d| d.guest.id)
+        .collect();
+    crate::notify::invited(
+        &state,
+        event_id,
+        newly,
+        Some(guest.name.clone()),
+        note(&form.message),
+    );
     invite_result(&state, event_id, &title, "", "", None, done)
 }
 
@@ -2715,9 +3477,21 @@ fn invite_result(
         email: d.guest.email.clone().unwrap_or_default(),
         link: link.then(|| state.invite_link(&d.guest.token)),
     };
-    let created: Vec<_> = done.iter().filter(|d| d.created).map(|d| row(d, true)).collect();
-    let invited: Vec<_> = done.iter().filter(|d| !d.created && !d.already_invited).map(|d| row(d, false)).collect();
-    let already: Vec<_> = done.iter().filter(|d| d.already_invited).map(|d| row(d, false)).collect();
+    let created: Vec<_> = done
+        .iter()
+        .filter(|d| d.created)
+        .map(|d| row(d, true))
+        .collect();
+    let invited: Vec<_> = done
+        .iter()
+        .filter(|d| !d.created && !d.already_invited)
+        .map(|d| row(d, false))
+        .collect();
+    let already: Vec<_> = done
+        .iter()
+        .filter(|d| d.already_invited)
+        .map(|d| row(d, false))
+        .collect();
     let failed = error.is_some();
     let mut resp = render(
         state,
@@ -2757,28 +3531,47 @@ fn parse_invite_lines(text: &str) -> Result<Vec<data::HostInviteRow>, String> {
         {
             (Some(name), email)
         } else if let Some((a, b)) = l.split_once(',') {
-            if b.contains('@') { (Some(a), b) } else { (Some(b), a) }
+            if b.contains('@') {
+                (Some(a), b)
+            } else {
+                (Some(b), a)
+            }
         } else {
             (None, l)
         };
         let email = email.trim();
         if !looks_like_email(email) {
-            return Err(format!("Line {line}: \"{l}\" doesn't have a valid email address."));
+            return Err(format!(
+                "Line {line}: \"{l}\" doesn't have a valid email address."
+            ));
         }
-        let name = name.map(|n| n.trim().trim_matches('"').trim().to_string()).filter(|n| !n.is_empty());
-        if name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME_CHARS) {
-            return Err(format!("Line {line}: keep names under {MAX_NAME_CHARS} characters."));
+        let name = name
+            .map(|n| n.trim().trim_matches('"').trim().to_string())
+            .filter(|n| !n.is_empty());
+        if name
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > MAX_NAME_CHARS)
+        {
+            return Err(format!(
+                "Line {line}: keep names under {MAX_NAME_CHARS} characters."
+            ));
         }
         if rows.iter().any(|r| r.email.eq_ignore_ascii_case(email)) {
             continue;
         }
-        rows.push(data::HostInviteRow { line, name, email: email.to_string() });
+        rows.push(data::HostInviteRow {
+            line,
+            name,
+            email: email.to_string(),
+        });
     }
     if rows.is_empty() {
         return Err("Add at least one person: a name and email on each line.".into());
     }
     if rows.len() > MAX_INVITES_AT_ONCE {
-        return Err(format!("Invite up to {MAX_INVITES_AT_ONCE} people at a time."));
+        return Err(format!(
+            "Invite up to {MAX_INVITES_AT_ONCE} people at a time."
+        ));
     }
     Ok(rows)
 }
@@ -2789,7 +3582,9 @@ fn looks_like_email(s: &str) -> bool {
     };
     s.len() <= 254
         && !local.is_empty()
-        && !s.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | '"'))
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | '"'))
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
@@ -2829,9 +3624,15 @@ struct NewEventForm {
     /// A door or gate code, shown to guests on the party's page only.
     #[serde(default)]
     secret_code: String,
+    /// The "No code needed" checkbox: "on" when ticked.
+    #[serde(default)]
+    no_code: String,
 }
 
-async fn new_event_form(State(state): State<AppState>, jar: CookieJar) -> Result<Response, WebError> {
+async fn new_event_form(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Response, WebError> {
     let Some(guest) = current_guest(&state, &jar).await? else {
         return sign_in_first(&state, jar, "/events/new");
     };
@@ -2861,7 +3662,9 @@ fn render_event_form(
 ) -> Result<Response, WebError> {
     let now = state.now().datetime();
     let failed = error.is_some();
-    let failed_far = error.as_deref().is_some_and(|e| e.contains("Yes, that's the date"));
+    let failed_far = error
+        .as_deref()
+        .is_some_and(|e| e.contains("Yes, that's the date"));
     let mut resp = render(
         state,
         "new_event.html",
@@ -2886,8 +3689,14 @@ fn render_event_form(
 }
 
 /// The event, if this guest hosts it.
-async fn hosted_event(state: &AppState, guest_id: i64, event_id: i64) -> Result<Option<data::Event>, WebError> {
-    let invite = state.db(move |c| data::guest_invitation(c, guest_id, event_id)).await?;
+async fn hosted_event(
+    state: &AppState,
+    guest_id: i64,
+    event_id: i64,
+) -> Result<Option<data::Event>, WebError> {
+    let invite = state
+        .db(move |c| data::guest_invitation(c, guest_id, event_id))
+        .await?;
     Ok(invite.filter(|i| i.is_host).map(|i| i.event))
 }
 
@@ -2903,13 +3712,18 @@ fn form_for(event: &data::Event) -> NewEventForm {
         rsvp_by: event.rsvp_by.map(at).unwrap_or_default(),
         far_ok: String::new(),
         note: String::new(),
-        // Not on `Event`; the edit form's handler fills it in.
+        // Not on `Event`; the edit form's handler fills them in.
         secret_code: String::new(),
+        no_code: String::new(),
     }
 }
 
 fn party_over(event_id: i64) -> Response {
-    ErrorPage::bad_request("This party is over, so it can't be changed now.", format!("/events/{event_id}")).into_response()
+    ErrorPage::bad_request(
+        "This party is over, so it can't be changed now.",
+        format!("/events/{event_id}"),
+    )
+    .into_response()
 }
 
 /// A host changing their party on the site, like the admin's `event edit`.
@@ -2927,8 +3741,23 @@ async fn edit_event_form(
     if event.over_at() <= state.now().datetime() {
         return Ok(party_over(event_id));
     }
-    let secret = state.db(move |c| data::event_secret(c, event_id)).await?;
-    render_event_form(&state, &guest, &NewEventForm { secret_code: secret, ..form_for(&event) }, None, Some(&event))
+    let door = state.db(move |c| data::event_secret(c, event_id)).await?;
+    let no_code = if door.none_needed {
+        "on".to_string()
+    } else {
+        String::new()
+    };
+    render_event_form(
+        &state,
+        &guest,
+        &NewEventForm {
+            secret_code: door.code,
+            no_code,
+            ..form_for(&event)
+        },
+        None,
+        Some(&event),
+    )
 }
 
 async fn edit_event(
@@ -2949,10 +3778,12 @@ async fn edit_event(
     }
     let parsed = match validate_event(&form, now, Some(event.starts_at)) {
         Ok(parsed) => parsed,
-        Err(message) => return render_event_form(&state, &guest, &form, Some(message), Some(&event)),
+        Err(message) => {
+            return render_event_form(&state, &guest, &form, Some(message), Some(&event));
+        }
     };
     let note: String = form.note.trim().to_string();
-    let secret = form.secret_code.clone();
+    let (secret, no_code) = (form.secret_code.clone(), !form.no_code.is_empty());
     let edit = data::EventEdit {
         title: Some(parsed.title),
         starts_at: Some(parsed.starts_at),
@@ -2970,7 +3801,7 @@ async fn edit_event(
             let outcome = data::edit_event(c, event_id, &edit)?;
             if matches!(outcome, data::EditOutcome::Edited(..)) {
                 // Not a change guests are told about: it's only on the page.
-                data::set_event_secret(c, event_id, &secret)?;
+                data::set_event_secret(c, event_id, &secret, no_code)?;
             }
             Ok(outcome)
         })
@@ -2984,7 +3815,9 @@ async fn edit_event(
             Ok(back_to_event_page(event_id, ""))
         }
         data::EditOutcome::NoSuchEvent => Ok(ErrorPage::not_found().into_response()),
-        data::EditOutcome::Invalid(message) => render_event_form(&state, &guest, &form, Some(message), Some(&event)),
+        data::EditOutcome::Invalid(message) => {
+            render_event_form(&state, &guest, &form, Some(message), Some(&event))
+        }
     }
 }
 
@@ -3031,9 +3864,16 @@ async fn set_cancelled(
         return Ok(party_over(event_id));
     }
     let note: String = form.note.trim().to_string();
-    match state.db(move |c| data::set_cancelled(c, event_id, cancel, &note)).await? {
+    match state
+        .db(move |c| data::set_cancelled(c, event_id, cancel, &note))
+        .await?
+    {
         data::CancelOutcome::Done(event, change) => {
-            tracing::info!("guest {} {} event {event_id}", guest.id, if cancel { "cancelled" } else { "restored" });
+            tracing::info!(
+                "guest {} {} event {event_id}",
+                guest.id,
+                if cancel { "cancelled" } else { "restored" }
+            );
             crate::notify::changed(&state, event, change, Some(guest.id));
             Ok(back_to_event_page(event_id, ""))
         }
@@ -3060,7 +3900,7 @@ async fn create_event(
         Err(message) => return render_new_event(&state, &guest, &form, Some(message)),
     };
     let guest_id = guest.id;
-    let secret = form.secret_code.clone();
+    let (secret, no_code) = (form.secret_code.clone(), !form.no_code.is_empty());
     let outcome = state
         .db(move |c| {
             let created = data::create_event(
@@ -3078,14 +3918,18 @@ async fn create_event(
                 },
             )?;
             if let data::CreateEvent::Created(e) = &created {
-                data::set_event_secret(c, e.id, &secret)?;
+                data::set_event_secret(c, e.id, &secret, no_code)?;
             }
             Ok(created)
         })
         .await?;
     match outcome {
         data::CreateEvent::Created(event) => {
-            tracing::info!("guest {guest_id} created event {} ({})", event.id, event.title);
+            tracing::info!(
+                "guest {guest_id} created event {} ({})",
+                event.id,
+                event.title
+            );
             Ok(back_to_event_page(event.id, ""))
         }
         // The host is the guest themselves, who exists.
@@ -3115,7 +3959,11 @@ fn validate_new_event(form: &NewEventForm, now: DateTime) -> Result<ValidEvent, 
 
 /// `validate_new_event`, for an edit too: `current_start` is the party's
 /// start, which may stay as it is even once it has passed.
-fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<DateTime>) -> Result<ValidEvent, String> {
+fn validate_event(
+    form: &NewEventForm,
+    now: DateTime,
+    current_start: Option<DateTime>,
+) -> Result<ValidEvent, String> {
     let title = form.title.trim().to_string();
     if title.is_empty() {
         return Err("Give your party a name.".into());
@@ -3128,7 +3976,9 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
     if starts_at <= now && Some(starts_at) != current_start {
         return Err("The start time has already passed. Pick a time in the future.".into());
     }
-    let far = now.checked_add(SignedDuration::from_hours(FAR_AHEAD_DAYS * 24)).unwrap_or(now);
+    let far = now
+        .checked_add(SignedDuration::from_hours(FAR_AHEAD_DAYS * 24))
+        .unwrap_or(now);
     if starts_at > far && Some(starts_at) != current_start && form.far_ok.is_empty() {
         return Err(format!(
             "{} is more than six months away. If that's right, tick \"Yes, that's the date\" and save again.",
@@ -3138,7 +3988,8 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
     let ends_at = if form.ends.trim().is_empty() {
         None
     } else {
-        let end = parse(&form.ends).map_err(|_| "The end time isn't a valid date and time.".to_string())?;
+        let end = parse(&form.ends)
+            .map_err(|_| "The end time isn't a valid date and time.".to_string())?;
         if end <= starts_at {
             return Err("The party has to end after it starts.".into());
         }
@@ -3146,7 +3997,9 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
     };
     let location = form.location.trim().to_string();
     if location.is_empty() {
-        return Err("Say where it is, so guests know where to go. Not decided yet? Write \"TBD\".".into());
+        return Err(
+            "Say where it is, so guests know where to go. Not decided yet? Write \"TBD\".".into(),
+        );
     }
     let description = form.description.trim().to_string();
     let plus_one_limit = match form.plus_ones.trim() {
@@ -3155,24 +4008,46 @@ fn validate_event(form: &NewEventForm, now: DateTime, current_start: Option<Date
             .parse::<i64>()
             .ok()
             .filter(|n| (0..=data::MAX_PLUS_ONES).contains(n))
-            .ok_or_else(|| format!("Say how many people each guest can bring, from 0 to {}.", data::MAX_PLUS_ONES))?,
+            .ok_or_else(|| {
+                format!(
+                    "Say how many people each guest can bring, from 0 to {}.",
+                    data::MAX_PLUS_ONES
+                )
+            })?,
     };
     let rsvp_by = if form.rsvp_by.trim().is_empty() {
         None
     } else {
-        let by = parse(&form.rsvp_by).map_err(|_| "The RSVP-by time isn't a valid date and time.".to_string())?;
+        let by = parse(&form.rsvp_by)
+            .map_err(|_| "The RSVP-by time isn't a valid date and time.".to_string())?;
         if by > starts_at {
-            return Err("Ask for answers before the party starts, or leave \"RSVP by\" empty.".into());
+            return Err(
+                "Ask for answers before the party starts, or leave \"RSVP by\" empty.".into(),
+            );
         }
         Some(by)
     };
-    Ok(ValidEvent { title, starts_at, ends_at, location, description, plus_one_limit, rsvp_by })
+    Ok(ValidEvent {
+        title,
+        starts_at,
+        ends_at,
+        location,
+        description,
+        plus_one_limit,
+        rsvp_by,
+    })
 }
 
 /// "a day", "36 hours", "90 minutes": a grace period in words.
 fn describe_duration(d: SignedDuration) -> String {
     let mins = d.as_secs() / 60;
-    let plural = |n: i64, unit: &str| if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") };
+    let plural = |n: i64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{n} {unit}s")
+        }
+    };
     match mins {
         1440 => "a day".into(),
         m if m % 1440 == 0 => plural(m / 1440, "day"),
@@ -3202,12 +4077,22 @@ async fn rsvp(
         let page = ErrorPage::bad_request("Pick yes, no or maybe.", format!("/events/{event_id}"));
         return Ok(page.into_response());
     }
-    let back = if form.from == "event" { format!("/events/{event_id}") } else { format!("/events#event-{event_id}") };
+    let back = if form.from == "event" {
+        format!("/events/{event_id}")
+    } else {
+        format!("/events#event-{event_id}")
+    };
     let plus_ones = match form.plus_ones.trim() {
         "" => 0,
         n => match n.parse::<i64>() {
             Ok(n) if n >= 0 => n,
-            _ => return Ok(ErrorPage::bad_request("Say how many people you're bringing, as a number.", back).into_response()),
+            _ => {
+                return Ok(ErrorPage::bad_request(
+                    "Say how many people you're bringing, as a number.",
+                    back,
+                )
+                .into_response());
+            }
         },
     };
     let names: String = form.plus_one_names.trim().to_string();
@@ -3219,15 +4104,22 @@ async fn rsvp(
     let grace = state.rsvp_grace;
     let outcome = state
         .db(move |c| {
-            let answer =
-                data::RsvpAnswer { response: &response, plus_ones, plus_one_names: &names, host_note: note.as_deref(), private };
+            let answer = data::RsvpAnswer {
+                response: &response,
+                plus_ones,
+                plus_one_names: &names,
+                host_note: note.as_deref(),
+                private,
+            };
             data::set_rsvp(c, event_id, guest_id, &answer, now, grace)
         })
         .await?;
     Ok(match outcome {
         data::RsvpOutcome::Saved => rsvp_saved(event_id, form.from == "event"),
         data::RsvpOutcome::NotInvited => ErrorPage::not_found().into_response(),
-        data::RsvpOutcome::EventOver => ErrorPage::event_over(event_id, state.rsvp_grace).into_response(),
+        data::RsvpOutcome::EventOver => {
+            ErrorPage::event_over(event_id, state.rsvp_grace).into_response()
+        }
         data::RsvpOutcome::Cancelled => ErrorPage::event_cancelled(event_id).into_response(),
         data::RsvpOutcome::TooManyPlusOnes(limit) => {
             let message = match limit {
@@ -3265,11 +4157,19 @@ async fn edit_comment_page(
     let guest_id = guest.id;
     let found = state
         .db(move |c| {
-            let Some(invite) = data::guest_invitation(c, guest_id, event_id)? else { return Ok(None) };
-            let Some(comment) = data::own_comment(c, comment_id, guest_id)?.filter(|x| x.event_id == event_id) else {
+            let Some(invite) = data::guest_invitation(c, guest_id, event_id)? else {
                 return Ok(None);
             };
-            Ok(Some((invite, data::banner_changes(c, &[event_id])?, comment)))
+            let Some(comment) =
+                data::own_comment(c, comment_id, guest_id)?.filter(|x| x.event_id == event_id)
+            else {
+                return Ok(None);
+            };
+            Ok(Some((
+                invite,
+                data::banner_changes(c, &[event_id])?,
+                comment,
+            )))
         })
         .await?;
     let Some((invite, changes, comment)) = found else {
@@ -3315,7 +4215,8 @@ async fn edit_comment(
     let done = state
         .db(move |c| {
             // Only on this party, and only their own.
-            if !data::own_comment(c, comment_id, guest_id)?.is_some_and(|x| x.event_id == event_id) {
+            if !data::own_comment(c, comment_id, guest_id)?.is_some_and(|x| x.event_id == event_id)
+            {
                 return Ok(false);
             }
             data::edit_comment(c, comment_id, guest_id, &content, now)
@@ -3324,7 +4225,10 @@ async fn edit_comment(
     if !done {
         return Ok(ErrorPage::not_found().into_response());
     }
-    Ok(back_to_event_page(event_id, &format!("?edited={comment_id}#comment-{comment_id}")))
+    Ok(back_to_event_page(
+        event_id,
+        &format!("?edited={comment_id}#comment-{comment_id}"),
+    ))
 }
 
 /// Nothing lives at the comments' own address: someone who opens it (a
@@ -3354,13 +4258,28 @@ async fn add_comment(
     let now = crate::clock::now();
     let text = content.clone();
     let added = state
-        .db(move |c| data::add_comment(c, event_id, guest_id, data::NewComment { content: &content, private, announce, parent }, now))
+        .db(move |c| {
+            data::add_comment(
+                c,
+                event_id,
+                guest_id,
+                data::NewComment {
+                    content: &content,
+                    private,
+                    announce,
+                    parent,
+                },
+                now,
+            )
+        })
         .await?;
     match added {
         data::CommentAdded::NotInvited => Ok(ErrorPage::not_found().into_response()),
-        data::CommentAdded::NoSuchComment => {
-            Ok(ErrorPage::bad_request("That comment isn't here anymore, so there's nothing to reply to.", back).into_response())
-        }
+        data::CommentAdded::NoSuchComment => Ok(ErrorPage::bad_request(
+            "That comment isn't here anymore, so there's nothing to reply to.",
+            back,
+        )
+        .into_response()),
         // Back to the comment they just posted.
         data::CommentAdded::Added { id, announcement } => {
             if parent.is_some() {
@@ -3369,14 +4288,20 @@ async fn add_comment(
             if announcement {
                 crate::notify::announced(&state, event_id, guest_id, guest.name.clone(), text);
             }
-            Ok(back_to_event_page(event_id, &format!("?posted={id}#comment-{id}")))
+            Ok(back_to_event_page(
+                event_id,
+                &format!("?posted={id}#comment-{id}"),
+            ))
         }
     }
 }
 
 /// Renders a full page or fragment template to an HTML response.
 fn render(state: &AppState, template: &str, ctx: minijinja::Value) -> Result<Response, WebError> {
-    let html = state.templates.get_template(template)?.render(with_site(state, ctx))?;
+    let html = state
+        .templates
+        .get_template(template)?
+        .render(with_site(state, ctx))?;
     Ok(Html(html).into_response())
 }
 
@@ -3388,6 +4313,7 @@ fn with_site(state: &AppState, ctx: minijinja::Value) -> minijinja::Value {
     let css = state.css();
     minijinja::context! {
         css_url => css.url,
+        css_first => css.first,
         css_extra => css.extra,
         cls => css.classes,
         css_html_attrs => css.html_attrs,
@@ -3440,7 +4366,8 @@ impl ErrorPage {
             template: "error.html",
             title: "You can't plan parties here yet".into(),
             message: if can_ask {
-                "You can ask the person who runs this site to let you, on Your link and settings.".into()
+                "You can ask the person who runs this site to let you, on Your link and settings."
+                    .into()
             } else {
                 "Ask the person who runs this site to let you create parties.".into()
             },
@@ -3456,7 +4383,10 @@ impl ErrorPage {
         let message = if grace.is_zero() {
             "RSVPs close once an event ends.".to_string()
         } else {
-            format!("RSVPs close {} after an event ends.", describe_duration(grace))
+            format!(
+                "RSVPs close {} after an event ends.",
+                describe_duration(grace)
+            )
         };
         Self {
             status: StatusCode::CONFLICT,
@@ -3519,9 +4449,10 @@ async fn render_error_pages(State(state): State<AppState>, mut response: Respons
         format!("<h1>{}</h1>", page.status)
     });
     *response.body_mut() = Body::from(html);
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
     response
 }
 
@@ -3562,15 +4493,43 @@ mod new_event_tests {
         let ok = validate_new_event(&form(" Game night ", "2027-02-01T19:00", ""), now).unwrap();
         assert_eq!(ok.title, "Game night");
         assert_eq!(ok.ends_at, None);
-        let ok = validate_new_event(&form("Game night", "2027-02-01T19:00", "2027-02-01T23:30"), now).unwrap();
+        let ok = validate_new_event(
+            &form("Game night", "2027-02-01T19:00", "2027-02-01T23:30"),
+            now,
+        )
+        .unwrap();
         assert!(ok.ends_at.is_some());
         assert!(validate_new_event(&form("", "2027-02-01T19:00", ""), now).is_err());
         assert!(validate_new_event(&form("Game night", "", ""), now).is_err());
-        assert!(validate_new_event(&form("Game night", "2026-12-01T19:00", ""), now).is_err(), "in the past");
-        assert!(validate_new_event(&form("Game night", "2027-02-01T19:00", "2027-02-01T18:00"), now).is_err());
-        assert!(validate_new_event(&form(&"x".repeat(MAX_TITLE_CHARS + 1), "2027-02-01T19:00", ""), now).is_err());
-        let nowhere = NewEventForm { location: "  ".into(), ..form("Game night", "2027-02-01T19:00", "") };
-        assert!(validate_new_event(&nowhere, now).err().unwrap().contains("TBD"), "where is required");
+        assert!(
+            validate_new_event(&form("Game night", "2026-12-01T19:00", ""), now).is_err(),
+            "in the past"
+        );
+        assert!(
+            validate_new_event(
+                &form("Game night", "2027-02-01T19:00", "2027-02-01T18:00"),
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            validate_new_event(
+                &form(&"x".repeat(MAX_TITLE_CHARS + 1), "2027-02-01T19:00", ""),
+                now
+            )
+            .is_err()
+        );
+        let nowhere = NewEventForm {
+            location: "  ".into(),
+            ..form("Game night", "2027-02-01T19:00", "")
+        };
+        assert!(
+            validate_new_event(&nowhere, now)
+                .err()
+                .unwrap()
+                .contains("TBD"),
+            "where is required"
+        );
     }
 
     #[test]
@@ -3578,19 +4537,34 @@ mod new_event_tests {
         let now: DateTime = "2027-02-06T19:00".parse().unwrap();
         let started = form("Game night", "2027-02-06T18:00", "2027-02-06T23:00");
         assert!(validate_new_event(&started, now).is_err());
-        assert!(validate_event(&started, now, Some("2027-02-06T18:00".parse().unwrap())).is_ok(), "unchanged");
+        assert!(
+            validate_event(&started, now, Some("2027-02-06T18:00".parse().unwrap())).is_ok(),
+            "unchanged"
+        );
         let moved_back = form("Game night", "2027-02-06T17:00", "2027-02-06T23:00");
-        assert!(validate_event(&moved_back, now, Some("2027-02-06T18:00".parse().unwrap())).is_err());
+        assert!(
+            validate_event(&moved_back, now, Some("2027-02-06T18:00".parse().unwrap())).is_err()
+        );
     }
 
     #[test]
     fn says_when_in_large_type() {
         let now: DateTime = "2027-01-01T12:00".parse().unwrap();
         let at = |s: &str| s.parse::<DateTime>().unwrap();
-        assert_eq!(describe_day(at("2027-05-15T17:00"), now), "Saturday, May 15");
-        assert_eq!(describe_day(at("2028-05-15T17:00"), now), "Monday, May 15, 2028", "another year says so");
+        assert_eq!(
+            describe_day(at("2027-05-15T17:00"), now),
+            "Saturday, May 15"
+        );
+        assert_eq!(
+            describe_day(at("2028-05-15T17:00"), now),
+            "Monday, May 15, 2028",
+            "another year says so"
+        );
         assert_eq!(describe_time(at("2027-05-15T17:00"), None, now), "5:00 PM");
-        assert_eq!(describe_time(at("2027-05-15T17:00"), Some(at("2027-05-15T21:00")), now), "5:00 PM – 9:00 PM");
+        assert_eq!(
+            describe_time(at("2027-05-15T17:00"), Some(at("2027-05-15T21:00")), now),
+            "5:00 PM – 9:00 PM"
+        );
         assert_eq!(
             describe_time(at("2027-05-15T20:00"), Some(at("2027-05-16T02:00")), now),
             "8:00 PM – Sunday, May 16, 2:00 AM"
@@ -3608,7 +4582,10 @@ mod invite_tests {
             "Sam Rivera <Sam@Example.test>\n\n  Lena Novak, lena@example.test\nmei@example.test, Mei Chen\nana@example.test\nsam@example.test\n",
         )
         .unwrap();
-        let got: Vec<_> = rows.iter().map(|r| (r.line, r.name.as_deref(), r.email.as_str())).collect();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.line, r.name.as_deref(), r.email.as_str()))
+            .collect();
         assert_eq!(
             got,
             vec![
@@ -3619,7 +4596,12 @@ mod invite_tests {
             ],
             "the repeat of Sam's email (any case) is dropped"
         );
-        assert_eq!(parse_invite_lines("\"Ben O.\" <ben@example.test>").unwrap()[0].name.as_deref(), Some("Ben O."));
+        assert_eq!(
+            parse_invite_lines("\"Ben O.\" <ben@example.test>").unwrap()[0]
+                .name
+                .as_deref(),
+            Some("Ben O.")
+        );
     }
 
     #[test]
@@ -3628,7 +4610,9 @@ mod invite_tests {
         assert!(parse_invite_lines("Sam Rivera").is_err());
         assert!(parse_invite_lines("Sam <sam@localhost>").is_err());
         assert!(parse_invite_lines("Sam <sam @example.test>").is_err());
-        let many: String = (0..=MAX_INVITES_AT_ONCE).map(|i| format!("g{i}@example.test\n")).collect();
+        let many: String = (0..=MAX_INVITES_AT_ONCE)
+            .map(|i| format!("g{i}@example.test\n"))
+            .collect();
         assert!(parse_invite_lines(&many).is_err());
     }
 }
@@ -3641,9 +4625,15 @@ mod rsvp_grace_tests {
     fn grace_periods_read_naturally() {
         assert_eq!(describe_duration(SignedDuration::from_hours(24)), "a day");
         assert_eq!(describe_duration(SignedDuration::from_hours(48)), "2 days");
-        assert_eq!(describe_duration(SignedDuration::from_hours(36)), "36 hours");
+        assert_eq!(
+            describe_duration(SignedDuration::from_hours(36)),
+            "36 hours"
+        );
         assert_eq!(describe_duration(SignedDuration::from_hours(1)), "1 hour");
-        assert_eq!(describe_duration(SignedDuration::from_mins(90)), "90 minutes");
+        assert_eq!(
+            describe_duration(SignedDuration::from_mins(90)),
+            "90 minutes"
+        );
     }
 
     #[test]
@@ -3651,7 +4641,13 @@ mod rsvp_grace_tests {
         let over: DateTime = "2027-07-03T23:00".parse().unwrap();
         let close = crate::state::rsvps_close_at(over, SignedDuration::from_hours(24));
         assert_eq!(close, "2027-07-04T23:00".parse().unwrap());
-        assert_eq!(crate::state::rsvps_close_at(over, SignedDuration::ZERO), over);
-        assert_eq!(crate::state::rsvps_close_at(DateTime::MAX, SignedDuration::from_hours(1)), DateTime::MAX);
+        assert_eq!(
+            crate::state::rsvps_close_at(over, SignedDuration::ZERO),
+            over
+        );
+        assert_eq!(
+            crate::state::rsvps_close_at(DateTime::MAX, SignedDuration::from_hours(1)),
+            DateTime::MAX
+        );
     }
 }

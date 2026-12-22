@@ -58,17 +58,24 @@
             only; they can still ask you to invite someone.</small>
     </label>
     <label>
-        <span>Secret code <small class="{{ cls.muted }}">(optional: a door, gate or buzzer code)</small></span>
+        <span>Door, gate or buzzer code <small class="{{ cls.muted }}">(optional)</small></span>
         <input type="text" name="secret_code" value="{{ form.secret_code }}" autocomplete="off" placeholder="Buzz 4B, door code 1234" />
         <small class="{{ cls.muted }}">Only invited guests see it, on the party's page, until the party ends: the
             end time above, or 12 hours after it starts if you leave that empty. It's never in emails, calendars
             or feeds, so a forwarded invitation doesn't give it away. Put it here, not in the details, which do go
             out.</small>
     </label>
+    <label class="checkbox-row">
+        <input type="checkbox" class="{{ cls.checkbox }}" name="no_code" {% if form.no_code %}checked{% endif %} />
+        <span>No code needed <small class="{{ cls.muted }}">(guests just knock or walk in; the party's page says so,
+            so nobody goes looking for one)</small></span>
+    </label>
     <label>
         <span>Details <small class="{{ cls.muted }}">(Markdown works: **bold**, lists, links)</small></span>
         <textarea name="description" class="{{ cls.textarea }}" rows="6"
             placeholder="What to bring, parking, dress code…">{{ form.description }}</textarea>
+        <small class="{{ cls.muted }}">Goes out in invitation emails, calendars and feeds, so keep door codes in
+            the box above.</small>
     </label>
     {% if editing %}
     <label>

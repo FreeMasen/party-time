@@ -23,8 +23,10 @@
 //! - `html_attrs`: attributes on `<html>`. Every preset sets `data-fw`, which
 //!   public/css/style.css uses for frameworks it supplies colours for. The
 //!   script reads `data-light-class` / `data-dark-class` (classes to add to
-//!   `<html>` when a mode is forced) and `data-dark-selector` /
-//!   `data-dark-toggle` (a class to toggle on matching elements in dark).
+//!   `<html>` when a mode is forced), `data-dark-selector` /
+//!   `data-dark-toggle` (a class to toggle on matching elements in dark) and
+//!   `data-effective-attr` (an attribute on `<html>` to set to the mode
+//!   showing, "light" or "dark": classless.css's `color-scheme`).
 //! - `variants`: separate light and dark stylesheets to swap between, and
 //!   whether the main stylesheet already follows the system by itself.
 
@@ -38,6 +40,8 @@ pub const DEFAULT: &str = "simple";
 pub struct Preset {
     pub name: &'static str,
     pub url: &'static str,
+    /// Stylesheets to load before `url`, e.g. a reset it's built on.
+    pub first: &'static [&'static str],
     /// More stylesheets to load after `url`, e.g. web fonts.
     pub extra: &'static [&'static str],
     /// Role -> classes; empty for classless frameworks.
@@ -63,6 +67,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "simple",
         url: "https://cdn.simplecss.org/simple.min.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[("data-fw", "simple")],
@@ -71,6 +76,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "pico",
         url: "https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.classless.min.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[("data-fw", "pico")],
@@ -79,6 +85,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "water",
         url: "https://cdn.jsdelivr.net/npm/water.css@2/out/water.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[("data-fw", "water")],
@@ -91,6 +98,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "new",
         url: "https://cdn.jsdelivr.net/npm/@exampledev/new.css@1/new.min.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[("data-fw", "new")],
@@ -98,19 +106,21 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "sakura",
-        url: "https://cdn.jsdelivr.net/npm/sakura.css/css/sakura.css",
+        url: "https://cdn.jsdelivr.net/npm/sakura.css@1/css/sakura.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[("data-fw", "sakura")],
         variants: Some(Variants {
-            light: "https://cdn.jsdelivr.net/npm/sakura.css/css/sakura.css",
-            dark: "https://cdn.jsdelivr.net/npm/sakura.css/css/sakura-dark.css",
+            light: "https://cdn.jsdelivr.net/npm/sakura.css@1/css/sakura.css",
+            dark: "https://cdn.jsdelivr.net/npm/sakura.css@1/css/sakura-dark.css",
             auto_native: false,
         }),
     },
     Preset {
         name: "mvp",
-        url: "https://unpkg.com/mvp.css",
+        url: "https://unpkg.com/mvp.css@1/mvp.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[("data-fw", "mvp"), ("color-mode", "user")],
@@ -119,6 +129,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "holiday",
         url: "https://cdn.jsdelivr.net/npm/holiday.css@0.11/dist/holiday.min.css",
+        first: &[],
         extra: &[],
         classes: CLASSLESS,
         html_attrs: &[
@@ -131,6 +142,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "chota",
         url: "https://unpkg.com/chota@0.9.2/dist/chota.min.css",
+        first: &[],
         extra: &[],
         classes: &[
             ("container", "container"),
@@ -147,6 +159,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "nes",
         url: "https://unpkg.com/nes.css@2.3.0/css/nes.min.css",
+        first: &[],
         // NES.css expects this pixel font but doesn't bundle it.
         extra: &["https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap"],
         classes: &[
@@ -170,6 +183,90 @@ pub const PRESETS: &[Preset] = &[
         ],
         variants: None,
     },
+    // From https://github.com/FreeMasen/party-time/issues/2. Projects with
+    // no npm release are pinned to a commit through jsDelivr's GitHub CDN.
+    Preset {
+        name: "classless",
+        url: "https://cdn.jsdelivr.net/gh/digitallytailored/classless@0581f644539735afcaad9f0b7e48b72539a027ae/classless.min.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        // Dark when <html color-scheme="dark">; it doesn't follow the system
+        // by itself, so the theme script always sets it.
+        html_attrs: &[
+            ("data-fw", "classless"),
+            ("data-effective-attr", "color-scheme"),
+        ],
+        variants: None,
+    },
+    Preset {
+        name: "spcss",
+        url: "https://cdn.jsdelivr.net/npm/spcss@0.9.0/sp.min.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        html_attrs: &[("data-fw", "spcss")],
+        variants: None,
+    },
+    Preset {
+        name: "sumi",
+        url: "https://cdn.jsdelivr.net/gh/vladocar/Sumi.css@0a9d1b0dae01d18eee58b76e255e32a7c8bb8fdf/sumi.min.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        // Follows the system, and <html data-theme> forces a mode: the
+        // theme script's own attribute.
+        html_attrs: &[("data-fw", "sumi")],
+        variants: None,
+    },
+    Preset {
+        name: "bahunya",
+        url: "https://cdn.jsdelivr.net/gh/kimeiga/bahunya@4c92348f5648b8ad9d7d884681fe4745b6457432/dist/bahunya.min.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        // Dark unless <html data-theme="light">; style.css adds light for
+        // Auto on a light system.
+        html_attrs: &[("data-fw", "bahunya")],
+        variants: None,
+    },
+    Preset {
+        name: "magick",
+        url: "https://unpkg.com/magick.css@1.0.6/magick.min.css",
+        // magick.css is built on normalize.css and recommends loading it first.
+        first: &["https://unpkg.com/normalize.css@8.0.1/normalize.css"],
+        extra: &[],
+        classes: CLASSLESS,
+        html_attrs: &[("data-fw", "magick")],
+        variants: None,
+    },
+    Preset {
+        name: "axist",
+        url: "https://unpkg.com/axist@1.0.1/dist/axist.min.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        html_attrs: &[("data-fw", "axist")],
+        variants: None,
+    },
+    Preset {
+        name: "mercury",
+        url: "https://cdn.jsdelivr.net/gh/wmeredith/MercuryCSS@173e9533dcde7a67dbc7d1289281ef27569cb9ef/dist/mercury.min.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        html_attrs: &[("data-fw", "mercury")],
+        variants: None,
+    },
+    Preset {
+        name: "fieber",
+        url: "https://cdn.jsdelivr.net/gh/zichy/fieber@298f09ca6d6ef9039570e9426c3827008613be26/fieber.css",
+        first: &[],
+        extra: &[],
+        classes: CLASSLESS,
+        html_attrs: &[("data-fw", "fieber")],
+        variants: None,
+    },
 ];
 
 /// The current choice: what was asked for (a preset name or URL), the
@@ -179,6 +276,8 @@ pub const PRESETS: &[Preset] = &[
 pub struct CssChoice {
     pub spec: String,
     pub url: String,
+    #[serde(default)]
+    pub first: Vec<String>,
     #[serde(default)]
     pub extra: Vec<String>,
     #[serde(default)]
@@ -190,7 +289,10 @@ pub struct CssChoice {
 }
 
 fn owned_pairs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 impl CssChoice {
@@ -205,13 +307,17 @@ impl CssChoice {
                     ("data-auto", p.url),
                     ("data-light", v.light),
                     ("data-dark", v.dark),
-                    ("data-auto-native", if v.auto_native { "true" } else { "false" }),
+                    (
+                        "data-auto-native",
+                        if v.auto_native { "true" } else { "false" },
+                    ),
                 ]),
                 None => BTreeMap::new(),
             };
             return Ok(Self {
                 spec: p.name.to_string(),
                 url: p.url.to_string(),
+                first: p.first.iter().map(|u| u.to_string()).collect(),
                 extra: p.extra.iter().map(|u| u.to_string()).collect(),
                 classes: owned_pairs(p.classes),
                 html_attrs: owned_pairs(p.html_attrs),
@@ -222,6 +328,7 @@ impl CssChoice {
             return Ok(Self {
                 spec: spec.to_string(),
                 url: spec.to_string(),
+                first: Vec::new(),
                 extra: Vec::new(),
                 classes: BTreeMap::new(),
                 html_attrs: owned_pairs(&[("data-fw", "custom")]),
@@ -237,5 +344,47 @@ impl CssChoice {
 
     pub fn default_choice() -> Self {
         Self::new(DEFAULT).expect("the default CSS preset exists")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_preset_loads_and_is_pinned() {
+        let mut names = std::collections::HashSet::new();
+        for p in PRESETS {
+            assert!(names.insert(p.name), "{} is listed twice", p.name);
+            let choice = CssChoice::new(p.name).unwrap();
+            assert_eq!(
+                choice.html_attrs.get("data-fw").map(String::as_str),
+                Some(p.name)
+            );
+            let variants = p.variants.iter().flat_map(|v| [v.light, v.dark]);
+            for url in p
+                .first
+                .iter()
+                .copied()
+                .chain([p.url])
+                .chain(p.extra.iter().copied())
+                .chain(variants)
+            {
+                // A package CDN without a version serves whatever is newest,
+                // which can change the site's look on its own.
+                if url.contains("cdn.jsdelivr.net/") || url.contains("unpkg.com/") {
+                    assert!(
+                        url.contains('@'),
+                        "{}: {url} isn't pinned to a version",
+                        p.name
+                    );
+                }
+            }
+        }
+        assert!(CssChoice::new(DEFAULT).is_ok());
+        assert!(
+            CssChoice::new("MAGICK").is_ok(),
+            "names match case-insensitively"
+        );
     }
 }

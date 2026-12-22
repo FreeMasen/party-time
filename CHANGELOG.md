@@ -22,7 +22,8 @@ bringing what, and the talk about each party, in one place.
 - The secret code (door, gate, buzzer) is shown only to invited guests, only
   on the party's page, until the party ends (12 hours after the start if it
   has no end). Never in emails, calendars or feeds: don't put codes in the
-  details, which do go out.
+  details, which do go out. A host can say no code is needed instead, and
+  the page tells guests so.
 - Hosts invite people from the party's Invite page, one per line
   (`Name <email>`), with an optional note for the invitation email, or invite
   everyone from another party they hosted. With email on, invitations go out
@@ -62,7 +63,35 @@ bringing what, and the talk about each party, in one place.
   (PARTY_LINK_DAYS), letting guests ask to host (PARTY_HOST_REQUESTS) and
   passkeys (PARTY_PASSKEYS).
 
-## 0.1.0-rc4 (unreleased)
+## 0.1.0-rc5 (unreleased)
+
+- Eight more looks for `party-time css set`: classless, spcss, sumi,
+  bahunya, magick, axist, mercury and fieber. Each follows the visitor's
+  Auto, Light or Dark choice.
+- Every look's stylesheet is pinned to a version, so a framework's new
+  release can't change the site by itself (Sakura and MVP weren't).
+- The Theme button is readable under frameworks with a small base font.
+- Simple, MVP and magick headers take less room, so the party starts near
+  the top, and their centred titles no longer wrap around the Theme button
+  on phones.
+- Every page shows the party-time version at the bottom, and
+  `party-time --version` prints it.
+- The secret code is now "Door, gate or buzzer code" on the party form,
+  with a "No code needed" box: the party's page then says so, so guests
+  don't go looking for one. A host who sets neither sees a reminder on
+  their party, and the details box says it goes out in emails and feeds.
+- `event add` and `event edit` take `--door-code` and `--no-code`, so the
+  CLI can set them too.
+- `party-time init` on a machine with an earlier install but no database
+  asks for the default host again. It used to assume an upgrade, because
+  it couldn't see into the data directory, and finish with no database
+  and the service stopped. It now checks with sudo, and the install step
+  asks too if it finds no database. `init --defaults`, and `init
+  --answers` without a "default_host", stop and say so instead.
+- "Read them" in the "Since you last looked" note goes to the first new
+  comment, not the comment form above them all.
+
+## 0.1.0-rc4
 
 - Passwords: optional, set on Your link and settings; sign in with your
   email and it. Ten wrong in a row pause it for 15 minutes.

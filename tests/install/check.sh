@@ -207,4 +207,32 @@ sleep 2
 grep -q "$TITLE" /tmp/events.html || fail "/events lost \"$TITLE\" after the rerun"
 echo "still serving \"$TITLE\" with the old cookie"
 
+# ---- an earlier install, but no database ----------------------------------------
+# The installer runs its questions as tester, who can't see into the data
+# directory; it used to guess "an upgrade, so the database is there" and
+# skip the default host. Now it checks with sudo.
+step "Removing the database, then rerunning the installer"
+DB=$(sh -c '. /etc/party-time/party-time.env; echo "$PARTY_DB"')
+[[ -n "$DB" ]] || fail "no PARTY_DB in party-time.env"
+systemctl stop party-time
+rm -f "$DB" "$DB.wal"
+out=$(su - tester -c '/release/party-time init --defaults' 2>&1) && fail "init --defaults went ahead with no database: $out"
+grep -q "no database at $DB" <<< "$out" || fail "init --defaults didn't say the database is missing: $out"
+echo "init --defaults stops and says why"
+# The same answers without default_host (and the comma before it).
+sed -e '/"default_host"/d' -e 's/^  "email": \(.*\),$/  "email": \1/' /home/tester/answers.json > /home/tester/no-host.json
+chown tester: /home/tester/no-host.json
+out=$(su - tester -c '/release/party-time init --answers ~/no-host.json' 2>&1) && fail "init --answers went ahead with no default_host: $out"
+grep -q 'needs a "default_host"' <<< "$out" || fail "init --answers didn't ask for a default_host: $out"
+echo "init --answers without a default_host stops and says why"
+sed -i 's/"Harness Host"/"Second Host"/' /home/tester/answers.json
+su - tester -c '/release/party-time init --answers ~/answers.json' || fail "the reinstall failed"
+systemctl is-active --quiet party-time || fail "party-time isn't running after the reinstall"
+for _ in $(seq 30); do
+    party-admin guest list > /dev/null 2>&1 && break
+    sleep 1
+done
+grep -q "Second Host" <<< "$(party-admin guest list)" || fail "the reinstall didn't create the default host"
+echo "the reinstall made a new database with its default host"
+
 printf '\nPASS: %s with TLS %s\n' "$PROXY" "$TLS"

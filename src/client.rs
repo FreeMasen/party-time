@@ -41,7 +41,11 @@ impl AdminClient {
         self.finish(resp)
     }
 
-    pub fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> anyhow::Result<T> {
+    pub fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
         let resp = self
             .agent
             .post(format!("{}{path}", self.base_url))
@@ -93,7 +97,11 @@ impl AdminClient {
             .and_then(|v| v.split('"').next())
             .map(str::to_string);
         // ureq caps bodies read into memory at 10 MB by default.
-        let body = resp.body_mut().with_config().limit(u64::MAX).read_to_vec()?;
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(u64::MAX)
+            .read_to_vec()?;
         Ok((file_name, body))
     }
 
@@ -104,7 +112,10 @@ impl AdminClient {
         resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
         let mut resp = resp.with_context(|| {
-            format!("couldn't reach the server's admin API at {} (is it running?)", self.base_url)
+            format!(
+                "couldn't reach the server's admin API at {} (is it running?)",
+                self.base_url
+            )
         })?;
         let status = resp.status();
         if !status.is_success() {

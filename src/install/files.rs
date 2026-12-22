@@ -14,7 +14,10 @@ use anyhow::{Context, bail};
 use super::Answers;
 
 const TEMPLATES: &[(&str, &str)] = &[
-    ("party-time.service", include_str!("templates/party-time.service")),
+    (
+        "party-time.service",
+        include_str!("templates/party-time.service"),
+    ),
     ("party-time.env", include_str!("templates/party-time.env")),
     ("party-admin", include_str!("templates/party-admin")),
     ("haproxy.cfg", include_str!("templates/haproxy.cfg")),
@@ -38,7 +41,9 @@ pub fn render(name: &str, ctx: &minijinja::Value) -> anyhow::Result<String> {
     for (n, src) in TEMPLATES {
         env.add_template(n, src)?;
     }
-    env.get_template(name)?.render(ctx).with_context(|| format!("rendering {name}"))
+    env.get_template(name)?
+        .render(ctx)
+        .with_context(|| format!("rendering {name}"))
 }
 
 /// The values every template can use.
@@ -64,8 +69,14 @@ pub fn parse_env(text: &str) -> BTreeMap<String, String> {
             }
             let (k, v) = l.split_once('=')?;
             let v = v.trim();
-            let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
-            let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(v);
+            let v = v
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(v);
+            let v = v
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .unwrap_or(v);
             Some((k.trim().to_string(), v.to_string()))
         })
         .collect()
@@ -84,12 +95,18 @@ pub fn set_env(text: &str, settings: &[(&str, Option<String>)]) -> String {
         };
         let (k, _) = t.split_once('=')?;
         let k = k.trim();
-        (!k.is_empty() && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
-            .then(|| (k.to_string(), commented))
+        (!k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+        .then(|| (k.to_string(), commented))
     };
     for (key, value) in settings {
-        let live = lines.iter().position(|l| key_of(l) == Some((key.to_string(), false)));
-        let example = lines.iter().position(|l| key_of(l) == Some((key.to_string(), true)));
+        let live = lines
+            .iter()
+            .position(|l| key_of(l) == Some((key.to_string(), false)));
+        let example = lines
+            .iter()
+            .position(|l| key_of(l) == Some((key.to_string(), true)));
         match (value, live, example) {
             (Some(v), Some(i), _) | (Some(v), None, Some(i)) => lines[i] = format!("{key}={v}"),
             (Some(v), None, None) => lines.push(format!("{key}={v}")),
@@ -205,7 +222,8 @@ impl Target {
         }
         copy_tree(from, &fresh)?;
         if dest.exists() {
-            fs::remove_dir_all(&dest).with_context(|| format!("removing the old {}", dest.display()))?;
+            fs::remove_dir_all(&dest)
+                .with_context(|| format!("removing the old {}", dest.display()))?;
         }
         fs::rename(&fresh, &dest)?;
         Ok(())
@@ -243,11 +261,15 @@ impl Owner {
             }
             Ok(String::from_utf8_lossy(&out.stdout).trim().parse()?)
         };
-        Ok(Owner { uid: id("-u")?, gid: id("-g")? })
+        Ok(Owner {
+            uid: id("-u")?,
+            gid: id("-g")?,
+        })
     }
 
     pub fn chown(&self, path: &Path) -> anyhow::Result<()> {
-        chown(path, Some(self.uid), Some(self.gid)).with_context(|| format!("chown {}", path.display()))
+        chown(path, Some(self.uid), Some(self.gid))
+            .with_context(|| format!("chown {}", path.display()))
     }
 
     /// Root keeps ownership; the service's group can read it.
@@ -296,7 +318,9 @@ mod tests {
 
     #[test]
     fn parse_env_reads_live_lines() {
-        let env = parse_env("#PARTY_TZ=x\nPARTY_PUBLIC_URL=\"https://a.example\"\n  PARTY_LISTEN = 127.0.0.1:1\n");
+        let env = parse_env(
+            "#PARTY_TZ=x\nPARTY_PUBLIC_URL=\"https://a.example\"\n  PARTY_LISTEN = 127.0.0.1:1\n",
+        );
         assert_eq!(env.get("PARTY_PUBLIC_URL").unwrap(), "https://a.example");
         assert_eq!(env.get("PARTY_LISTEN").unwrap(), "127.0.0.1:1");
         assert!(!env.contains_key("PARTY_TZ"));

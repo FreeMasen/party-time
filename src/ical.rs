@@ -71,17 +71,29 @@ impl Calendar<'_> {
         if let Some(end) = ev.ends_at {
             out.line(&format!("DTEND:{}", self.civil_utc(end)));
         }
-        let summary = if ev.cancelled { format!("Cancelled: {}", ev.title) } else { ev.title.clone() };
+        let summary = if ev.cancelled {
+            format!("Cancelled: {}", ev.title)
+        } else {
+            ev.title.clone()
+        };
         out.prop("SUMMARY", &summary);
         if !ev.location.is_empty() {
             out.prop("LOCATION", &ev.location);
         }
         out.prop("DESCRIPTION", &self.description(e));
         out.prop("URL", &e.url);
-        out.line(if ev.cancelled { "STATUS:CANCELLED" } else { "STATUS:CONFIRMED" });
+        out.line(if ev.cancelled {
+            "STATUS:CANCELLED"
+        } else {
+            "STATUS:CONFIRMED"
+        });
         // A party you said no to (or that's off) shouldn't block your day.
         let free = ev.cancelled || e.response == Some("no");
-        out.line(if free { "TRANSP:TRANSPARENT" } else { "TRANSP:OPAQUE" });
+        out.line(if free {
+            "TRANSP:TRANSPARENT"
+        } else {
+            "TRANSP:OPAQUE"
+        });
         out.line("END:VEVENT");
     }
 
@@ -102,8 +114,15 @@ impl Calendar<'_> {
             .to_string(),
         );
         if e.plus_ones > 0 && e.response == Some("yes") {
-            let who = if e.plus_one_names.trim().is_empty() { String::new() } else { format!(": {}", e.plus_one_names.trim()) };
-            lines.push(format!("You're bringing {}{who}.", crate::data::people(e.plus_ones)));
+            let who = if e.plus_one_names.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", e.plus_one_names.trim())
+            };
+            lines.push(format!(
+                "You're bringing {}{who}.",
+                crate::data::people(e.plus_ones)
+            ));
         }
         if !e.event.description.trim().is_empty() {
             lines.push(String::new());
@@ -235,7 +254,9 @@ mod tests {
         assert!(ics.contains("\r\nSEQUENCE:2\r\n"));
         assert!(ics.contains("\r\nSUMMARY:Fourth of July BBQ\\; bring chairs\\, please\r\n"));
         assert!(ics.contains("\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\n"));
-        assert!(ics.contains("You said you're going.\\n\\nBurgers\\, veggie dogs.\\nRain plan: TBD \\\\ maybe"));
+        assert!(ics.contains(
+            "You said you're going.\\n\\nBurgers\\, veggie dogs.\\nRain plan: TBD \\\\ maybe"
+        ));
         assert!(!ics.contains("\r\nCOMMENT"), "no comments in calendars");
     }
 

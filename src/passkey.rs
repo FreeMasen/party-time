@@ -94,15 +94,24 @@ pub fn verify_registration(
 ) -> Result<NewPasskey, Refused> {
     check_client_data(rp, "webauthn.create", challenge, client_data_json)?;
     let object = Cbor::decode(attestation_object)?;
-    let auth_data = object.get_text("authData").and_then(Cbor::bytes).ok_or("no authenticator data")?;
+    let auth_data = object
+        .get_text("authData")
+        .and_then(Cbor::bytes)
+        .ok_or("no authenticator data")?;
     let parsed = AuthData::parse(auth_data)?;
     parsed.check(rp)?;
-    let attested = parsed.attested.ok_or("no credential in the authenticator data")?;
+    let attested = parsed
+        .attested
+        .ok_or("no credential in the authenticator data")?;
     if attested.credential_id.is_empty() || attested.credential_id.len() > 1023 {
         return Err("credential ID has the wrong length");
     }
     CoseKey::parse(&attested.public_key)?;
-    Ok(NewPasskey { credential_id: attested.credential_id, public_key: attested.public_key, sign_count: parsed.sign_count })
+    Ok(NewPasskey {
+        credential_id: attested.credential_id,
+        public_key: attested.public_key,
+        sign_count: parsed.sign_count,
+    })
 }
 
 /// Checks a sign-in (`navigator.credentials.get`'s response) against the
@@ -130,7 +139,12 @@ pub fn verify_assertion(
     Ok(parsed.sign_count)
 }
 
-fn check_client_data(rp: &RelyingParty, kind: &str, challenge: &[u8], json: &[u8]) -> Result<(), Refused> {
+fn check_client_data(
+    rp: &RelyingParty,
+    kind: &str,
+    challenge: &[u8],
+    json: &[u8],
+) -> Result<(), Refused> {
     #[derive(serde::Deserialize)]
     struct ClientData {
         #[serde(rename = "type")]
@@ -178,7 +192,9 @@ impl AuthData {
         if b.len() < 37 {
             return Err("authenticator data is too short");
         }
-        let rp_id_hash: [u8; 32] = b[..32].try_into().map_err(|_| "authenticator data is too short")?;
+        let rp_id_hash: [u8; 32] = b[..32]
+            .try_into()
+            .map_err(|_| "authenticator data is too short")?;
         let flags = b[32];
         let sign_count = u32::from_be_bytes([b[33], b[34], b[35], b[36]]);
         let mut rest = &b[37..];
@@ -197,7 +213,10 @@ impl AuthData {
             Cbor::parse(after, &mut pos, 0)?;
             let (key, after) = after.split_at(pos);
             rest = after;
-            Some(Attested { credential_id: id.to_vec(), public_key: key.to_vec() })
+            Some(Attested {
+                credential_id: id.to_vec(),
+                public_key: key.to_vec(),
+            })
         } else {
             None
         };
@@ -209,7 +228,12 @@ impl AuthData {
         if !rest.is_empty() {
             return Err("extra bytes after the authenticator data");
         }
-        Ok(Self { rp_id_hash, flags, sign_count, attested })
+        Ok(Self {
+            rp_id_hash,
+            flags,
+            sign_count,
+            attested,
+        })
     }
 
     fn check(&self, rp: &RelyingParty) -> Result<(), Refused> {
@@ -268,11 +292,17 @@ impl CoseKey {
     fn verify(&self, message: &[u8], sig: &[u8]) -> Result<(), Refused> {
         let ok = match self {
             CoseKey::Es256 { point } => {
-                signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, point).verify(message, sig)
+                signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, point)
+                    .verify(message, sig)
             }
-            CoseKey::EdDsa { x } => signature::UnparsedPublicKey::new(&signature::ED25519, x).verify(message, sig),
-            CoseKey::Rs256 { n, e } => signature::RsaPublicKeyComponents { n, e }
-                .verify(&signature::RSA_PKCS1_2048_8192_SHA256, message, sig),
+            CoseKey::EdDsa { x } => {
+                signature::UnparsedPublicKey::new(&signature::ED25519, x).verify(message, sig)
+            }
+            CoseKey::Rs256 { n, e } => signature::RsaPublicKeyComponents { n, e }.verify(
+                &signature::RSA_PKCS1_2048_8192_SHA256,
+                message,
+                sig,
+            ),
         };
         ok.map_err(|_| "bad signature")
     }
@@ -321,13 +351,19 @@ impl Cbor {
             _ => return Err("indefinite or reserved CBOR length"),
         };
         let len = |arg: u64| -> Result<usize, Refused> {
-            usize::try_from(arg).ok().filter(|&n| n <= b.len()).ok_or("CBOR length is too long")
+            usize::try_from(arg)
+                .ok()
+                .filter(|&n| n <= b.len())
+                .ok_or("CBOR length is too long")
         };
         Ok(match major {
             0 => Cbor::Int(arg as i128),
             1 => Cbor::Int(-1 - arg as i128),
             2 => Cbor::Bytes(take(pos, len(arg)?)?.to_vec()),
-            3 => Cbor::Text(String::from_utf8(take(pos, len(arg)?)?.to_vec()).map_err(|_| "CBOR text isn't UTF-8")?),
+            3 => Cbor::Text(
+                String::from_utf8(take(pos, len(arg)?)?.to_vec())
+                    .map_err(|_| "CBOR text isn't UTF-8")?,
+            ),
             4 => {
                 let n = len(arg)?;
                 let mut items = Vec::with_capacity(n.min(64));
@@ -386,7 +422,10 @@ pub fn b64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
         for i in 0..chunk.len() + 1 {
             out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
         }
@@ -440,7 +479,11 @@ pub(crate) mod tests {
     }
 
     fn int(i: i64, out: &mut Vec<u8>) {
-        if i >= 0 { head(0, i as usize, out) } else { head(1, (-1 - i) as usize, out) }
+        if i >= 0 {
+            head(0, i as usize, out)
+        } else {
+            head(1, (-1 - i) as usize, out)
+        }
     }
 
     fn bytes(b: &[u8], out: &mut Vec<u8>) {
@@ -462,9 +505,16 @@ pub(crate) mod tests {
     impl Device {
         pub fn new() -> Self {
             let rng = SystemRandom::new();
-            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-            let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-            Self { key, credential_id: b"credential-1234".to_vec(), count: 0 }
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let key =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            Self {
+                key,
+                credential_id: b"credential-1234".to_vec(),
+                count: 0,
+            }
         }
 
         fn cose_key(&self) -> Vec<u8> {
@@ -483,7 +533,9 @@ pub(crate) mod tests {
         }
 
         fn auth_data(&self, rp: &RelyingParty, flags: u8, attested: bool) -> Vec<u8> {
-            let mut a = digest::digest(&digest::SHA256, rp.id.as_bytes()).as_ref().to_vec();
+            let mut a = digest::digest(&digest::SHA256, rp.id.as_bytes())
+                .as_ref()
+                .to_vec();
             a.push(flags | if attested { ATTESTED } else { 0 });
             a.extend(self.count.to_be_bytes());
             if attested {
@@ -496,8 +548,11 @@ pub(crate) mod tests {
         }
 
         pub fn client_data(kind: &str, challenge: &[u8], origin: &str) -> Vec<u8> {
-            format!(r#"{{"type":"{kind}","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#, b64url(challenge))
-                .into_bytes()
+            format!(
+                r#"{{"type":"{kind}","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
+                b64url(challenge)
+            )
+            .into_bytes()
         }
 
         /// (clientDataJSON, attestationObject)
@@ -509,18 +564,33 @@ pub(crate) mod tests {
             text("attStmt", &mut obj);
             head(5, 0, &mut obj);
             text("authData", &mut obj);
-            bytes(&self.auth_data(rp, USER_PRESENT | USER_VERIFIED, true), &mut obj);
-            (Self::client_data("webauthn.create", challenge, &rp.origin), obj)
+            bytes(
+                &self.auth_data(rp, USER_PRESENT | USER_VERIFIED, true),
+                &mut obj,
+            );
+            (
+                Self::client_data("webauthn.create", challenge, &rp.origin),
+                obj,
+            )
         }
 
         /// (clientDataJSON, authenticatorData, signature)
-        pub fn sign_in(&mut self, rp: &RelyingParty, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        pub fn sign_in(
+            &mut self,
+            rp: &RelyingParty,
+            challenge: &[u8],
+        ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             self.count += 1;
             let client = Self::client_data("webauthn.get", challenge, &rp.origin);
             let auth = self.auth_data(rp, USER_PRESENT | USER_VERIFIED, false);
             let mut msg = auth.clone();
             msg.extend(digest::digest(&digest::SHA256, &client).as_ref());
-            let sig = self.key.sign(&SystemRandom::new(), &msg).unwrap().as_ref().to_vec();
+            let sig = self
+                .key
+                .sign(&SystemRandom::new(), &msg)
+                .unwrap()
+                .as_ref()
+                .to_vec();
             (client, auth, sig)
         }
     }
@@ -532,7 +602,10 @@ pub(crate) mod tests {
     #[test]
     fn relying_party_from_url() {
         let r = RelyingParty::from_public_url("http://127.0.0.1:6565/x", "P").unwrap();
-        assert_eq!((r.id.as_str(), r.origin.as_str()), ("127.0.0.1", "http://127.0.0.1:6565"));
+        assert_eq!(
+            (r.id.as_str(), r.origin.as_str()),
+            ("127.0.0.1", "http://127.0.0.1:6565")
+        );
         assert_eq!(rp().origin, "https://party.example");
         assert!(RelyingParty::from_public_url("ftp://x", "P").is_none());
     }
@@ -555,9 +628,31 @@ pub(crate) mod tests {
         let pk = verify_registration(&rp, b"challenge-one", &client, &obj).unwrap();
         assert_eq!(pk.credential_id, d.credential_id);
         let (client, auth, sig) = d.sign_in(&rp, b"challenge-two");
-        assert_eq!(verify_assertion(&rp, b"challenge-two", &client, &auth, &sig, &pk.public_key, 0), Ok(1));
+        assert_eq!(
+            verify_assertion(
+                &rp,
+                b"challenge-two",
+                &client,
+                &auth,
+                &sig,
+                &pk.public_key,
+                0
+            ),
+            Ok(1)
+        );
         // The same response again: the counter didn't move.
-        assert!(verify_assertion(&rp, b"challenge-two", &client, &auth, &sig, &pk.public_key, 1).is_err());
+        assert!(
+            verify_assertion(
+                &rp,
+                b"challenge-two",
+                &client,
+                &auth,
+                &sig,
+                &pk.public_key,
+                1
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -565,9 +660,15 @@ pub(crate) mod tests {
         let rp = rp();
         let mut d = Device::new();
         let (client, obj) = d.register(&rp, b"c1");
-        assert_eq!(verify_registration(&rp, b"c2", &client, &obj), Err("wrong challenge"));
+        assert_eq!(
+            verify_registration(&rp, b"c2", &client, &obj),
+            Err("wrong challenge")
+        );
         let other = RelyingParty::from_public_url("https://evil.example", "P").unwrap();
-        assert_eq!(verify_registration(&other, b"c1", &client, &obj), Err("wrong origin"));
+        assert_eq!(
+            verify_registration(&other, b"c1", &client, &obj),
+            Err("wrong origin")
+        );
         let pk = verify_registration(&rp, b"c1", &client, &obj).unwrap();
         // A sign-in response can't register, and vice versa.
         let (client, auth, sig) = d.sign_in(&rp, b"c3");
@@ -578,12 +679,21 @@ pub(crate) mod tests {
         assert!(verify_assertion(&rp, b"c3", &client, &auth, &bad, &pk.public_key, 0).is_err());
         let mut tampered = auth.clone();
         tampered[36] ^= 0x10; // the counter
-        assert_eq!(verify_assertion(&rp, b"c3", &client, &tampered, &sig, &pk.public_key, 0), Err("bad signature"));
+        assert_eq!(
+            verify_assertion(&rp, b"c3", &client, &tampered, &sig, &pk.public_key, 0),
+            Err("bad signature")
+        );
         // Not verified (no Face ID / PIN).
         let mut unverified = auth.clone();
         unverified[32] &= !USER_VERIFIED;
-        assert_eq!(verify_assertion(&rp, b"c3", &client, &unverified, &sig, &pk.public_key, 0), Err("user not verified"));
+        assert_eq!(
+            verify_assertion(&rp, b"c3", &client, &unverified, &sig, &pk.public_key, 0),
+            Err("user not verified")
+        );
         assert!(Cbor::decode(&[0x5f]).is_err(), "indefinite lengths");
-        assert!(Cbor::decode(&[0x5a, 0xff, 0xff, 0xff, 0xff]).is_err(), "lengths past the end");
+        assert!(
+            Cbor::decode(&[0x5a, 0xff, 0xff, 0xff, 0xff]).is_err(),
+            "lengths past the end"
+        );
     }
 }

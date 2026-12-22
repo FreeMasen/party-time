@@ -32,7 +32,14 @@ pub fn event_guest_list(rows: &[Rsvp], tz: &TimeZone, audience: Audience<'_>) ->
     if let Audience::Admin { .. } = audience {
         header.extend(["email", "link"]);
     }
-    header.extend(["response", "plus_ones", "plus_one_names", "host", "responded_at", "note"]);
+    header.extend([
+        "response",
+        "plus_ones",
+        "plus_one_names",
+        "host",
+        "responded_at",
+        "note",
+    ]);
     let mut w = writer();
     w.write_record(&header).expect("writing to memory");
     for r in rows {
@@ -47,7 +54,11 @@ pub fn event_guest_list(rows: &[Rsvp], tz: &TimeZone, audience: Audience<'_>) ->
         record.push(if r.is_host { "yes" } else { "" }.to_string());
         record.push(
             r.responded_at
-                .map(|t| t.to_zoned_datetime(tz.clone()).strftime("%Y-%m-%d %H:%M").to_string())
+                .map(|t| {
+                    t.to_zoned_datetime(tz.clone())
+                        .strftime("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
                 .unwrap_or_default(),
         );
         record.push(cell(&r.host_note));
@@ -67,13 +78,18 @@ pub fn file_name(event: &crate::data::Event) -> String {
         }
     }
     let slug = slug.trim_end_matches('-');
-    if slug.is_empty() { format!("event-{}-guests.csv", event.id) } else { format!("{slug}-guests.csv") }
+    if slug.is_empty() {
+        format!("event-{}-guests.csv", event.id)
+    } else {
+        format!("{slug}-guests.csv")
+    }
 }
 
 /// Every guest (admin only), with email and invite link for mail merges.
 pub fn all_guests(rows: &[(Guest, i64)], link: &dyn Fn(&Guest) -> String) -> String {
     let mut w = writer();
-    w.write_record(["guest_id", "name", "email", "link", "invitations"]).expect("writing to memory");
+    w.write_record(["guest_id", "name", "email", "link", "invitations"])
+        .expect("writing to memory");
     for (g, invitations) in rows {
         w.write_record([
             g.id.to_string(),
@@ -93,15 +109,25 @@ pub fn all_guests(rows: &[(Guest, i64)], link: &dyn Fn(&Guest) -> String) -> Str
 /// "Email" from a spreadsheet work too.
 pub fn parse_import(text: &str) -> anyhow::Result<Vec<ImportRow>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut r = csv::ReaderBuilder::new().flexible(true).trim(csv::Trim::All).from_reader(text.as_bytes());
-    let headers: Vec<String> = r.headers().context("reading the header row")?.iter().map(normalize).collect();
+    let mut r = csv::ReaderBuilder::new()
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(text.as_bytes());
+    let headers: Vec<String> = r
+        .headers()
+        .context("reading the header row")?
+        .iter()
+        .map(normalize)
+        .collect();
     let col = |names: &[&str]| headers.iter().position(|h| names.contains(&h.as_str()));
     let id_col = col(&["guest_id", "id"]);
     let name_col = col(&["name", "guest"]);
     let email_col = col(&["email", "e-mail", "email_address"]);
     let host_col = col(&["host"]);
     if id_col.is_none() && name_col.is_none() {
-        bail!("the first row must be a header with a `name` (or `guest_id`) column; found {headers:?}");
+        bail!(
+            "the first row must be a header with a `name` (or `guest_id`) column; found {headers:?}"
+        );
     }
     let mut rows = Vec::new();
     for record in r.records() {
@@ -116,12 +142,19 @@ pub fn parse_import(text: &str) -> anyhow::Result<Vec<ImportRow>> {
             }
             bytes[..start].iter().filter(|&&b| b == b'\n').count() as u64 + 1
         });
-        let get = |i: Option<usize>| i.and_then(|i| record.get(i)).map(uncell).filter(|v| !v.is_empty());
+        let get = |i: Option<usize>| {
+            i.and_then(|i| record.get(i))
+                .map(uncell)
+                .filter(|v| !v.is_empty())
+        };
         if record.iter().all(|v| v.is_empty()) {
             continue;
         }
         let guest_id = match get(id_col) {
-            Some(v) => Some(v.parse::<i64>().with_context(|| format!("line {line}: guest_id {v:?} isn't a number"))?),
+            Some(v) => Some(
+                v.parse::<i64>()
+                    .with_context(|| format!("line {line}: guest_id {v:?} isn't a number"))?,
+            ),
             None => None,
         };
         let name = get(name_col).unwrap_or_default();
@@ -140,7 +173,13 @@ pub fn parse_import(text: &str) -> anyhow::Result<Vec<ImportRow>> {
             Some(v) if ["no", "n", "false", "0"].contains(&v.as_str()) => false,
             Some(v) => bail!("line {line}: host should be yes or no, not {v:?}"),
         };
-        rows.push(ImportRow { line, guest_id, name, email, host });
+        rows.push(ImportRow {
+            line,
+            guest_id,
+            name,
+            email,
+            host,
+        });
     }
     if rows.is_empty() {
         bail!("no guests found below the header row");
@@ -149,11 +188,16 @@ pub fn parse_import(text: &str) -> anyhow::Result<Vec<ImportRow>> {
 }
 
 fn normalize(h: &str) -> String {
-    h.trim().to_ascii_lowercase().replace([' ', '-'], "_").replace("e_mail", "email")
+    h.trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_")
+        .replace("e_mail", "email")
 }
 
 fn writer() -> csv::Writer<Vec<u8>> {
-    csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(Vec::new())
+    csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(Vec::new())
 }
 
 fn finish(w: csv::Writer<Vec<u8>>) -> String {
@@ -166,7 +210,11 @@ fn finish(w: csv::Writer<Vec<u8>>) -> String {
 const FORMULA_START: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
 
 fn cell(v: &str) -> String {
-    if v.starts_with(FORMULA_START) { format!("'{v}") } else { v.to_string() }
+    if v.starts_with(FORMULA_START) {
+        format!("'{v}")
+    } else {
+        v.to_string()
+    }
 }
 
 fn uncell(v: &str) -> String {
@@ -181,22 +229,64 @@ mod tests {
     use super::*;
 
     fn guest(id: i64, name: &str, email: Option<&str>) -> Guest {
-        Guest { id, name: name.into(), email: email.map(Into::into), token: "t".into(), feed_token: "f".into(), calendar_token: "c".into(), can_create_events: false, added_by: None, claimed: false }
+        Guest {
+            id,
+            name: name.into(),
+            email: email.map(Into::into),
+            token: "t".into(),
+            feed_token: "f".into(),
+            calendar_token: "c".into(),
+            can_create_events: false,
+            added_by: None,
+            claimed: false,
+        }
     }
 
     #[test]
     fn host_export_omits_emails_and_round_trips() {
         let rows = vec![
-            Rsvp { guest: guest(1, "Maya", Some("maya@example.test")), response: Some("yes".into()), is_host: true, responded_at: None, plus_ones: 2, plus_one_names: "Ana, Luis".into(), host_note: String::new(), private: false },
-            Rsvp { guest: guest(7, "=HYPERLINK(\"x\")", None), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new(), private: false },
-            Rsvp { guest: guest(9, "O'Brien, Pat", Some("pat@example.test")), response: Some("maybe".into()), is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new(), private: false },
+            Rsvp {
+                guest: guest(1, "Maya", Some("maya@example.test")),
+                response: Some("yes".into()),
+                is_host: true,
+                responded_at: None,
+                plus_ones: 2,
+                plus_one_names: "Ana, Luis".into(),
+                host_note: String::new(),
+                private: false,
+            },
+            Rsvp {
+                guest: guest(7, "=HYPERLINK(\"x\")", None),
+                response: None,
+                is_host: false,
+                responded_at: None,
+                plus_ones: 0,
+                plus_one_names: String::new(),
+                host_note: String::new(),
+                private: false,
+            },
+            Rsvp {
+                guest: guest(9, "O'Brien, Pat", Some("pat@example.test")),
+                response: Some("maybe".into()),
+                is_host: false,
+                responded_at: None,
+                plus_ones: 0,
+                plus_one_names: String::new(),
+                host_note: String::new(),
+                private: false,
+            },
         ];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Host);
         assert!(!csv.contains("maya@example.test"));
         assert!(!csv.contains("/i/"), "hosts never get other guests' links");
-        assert!(csv.starts_with("guest_id,name,response,plus_ones,plus_one_names,host,responded_at,note\r\n"));
+        assert!(csv.starts_with(
+            "guest_id,name,response,plus_ones,plus_one_names,host,responded_at,note\r\n"
+        ));
         assert!(csv.contains("1,Maya,yes,2,\"Ana, Luis\",yes,"), "{csv}");
-        assert!(csv.contains("'=HYPERLINK"), "formula cells are defused: {csv}");
+        assert!(
+            csv.contains("'=HYPERLINK"),
+            "formula cells are defused: {csv}"
+        );
         let back = parse_import(&csv).unwrap();
         assert_eq!(back.len(), 3);
         assert_eq!(back[0].guest_id, Some(1));
@@ -209,20 +299,38 @@ mod tests {
     #[test]
     fn admin_export_has_mail_merge_columns_and_round_trips() {
         let link = |g: &Guest| format!("https://party.example/i/{}", g.token);
-        let rows = vec![Rsvp { guest: guest(3, "Theo", Some("theo@example.test")), response: None, is_host: false, responded_at: None, plus_ones: 0, plus_one_names: String::new(), host_note: String::new(), private: false }];
+        let rows = vec![Rsvp {
+            guest: guest(3, "Theo", Some("theo@example.test")),
+            response: None,
+            is_host: false,
+            responded_at: None,
+            plus_ones: 0,
+            plus_one_names: String::new(),
+            host_note: String::new(),
+            private: false,
+        }];
         let csv = event_guest_list(&rows, &TimeZone::UTC, Audience::Admin { link: &link });
         assert!(csv.starts_with("guest_id,name,email,link,response,plus_ones,plus_one_names,host,responded_at,note\r\n"), "{csv}");
-        assert!(csv.contains("theo@example.test,https://party.example/i/t,"), "{csv}");
+        assert!(
+            csv.contains("theo@example.test,https://party.example/i/t,"),
+            "{csv}"
+        );
         let back = parse_import(&csv).unwrap();
         assert_eq!(back[0].email.as_deref(), Some("theo@example.test"));
 
         let all = all_guests(&[(guest(3, "Theo", Some("theo@example.test")), 2)], &link);
-        assert_eq!(all, "guest_id,name,email,link,invitations\r\n3,Theo,theo@example.test,https://party.example/i/t,2\r\n");
+        assert_eq!(
+            all,
+            "guest_id,name,email,link,invitations\r\n3,Theo,theo@example.test,https://party.example/i/t,2\r\n"
+        );
     }
 
     #[test]
     fn spreadsheet_headers_and_blank_lines() {
-        let rows = parse_import("\u{feff}Name,E-mail,Phone\nRosa Delgado,,555\n\n Ben Okoro , ben@example.test ,\n").unwrap();
+        let rows = parse_import(
+            "\u{feff}Name,E-mail,Phone\nRosa Delgado,,555\n\n Ben Okoro , ben@example.test ,\n",
+        )
+        .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].email, None);
         assert_eq!(rows[1].name, "Ben Okoro");

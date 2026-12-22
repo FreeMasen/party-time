@@ -18,7 +18,7 @@
 {% if whats_new %}
 <section class="whats-new" role="status">
     <p><strong>Since you last looked</strong> <span class="{{ cls.muted }}">({{ whats_new.since }})</span>:
-        {{ whats_new.parts | join("; ") }}.{% if whats_new.comments %} <a href="#comments">Read them</a>{% endif %}</p>
+        {{ whats_new.parts | join("; ") }}.{% if whats_new.comments %} <a href="#{% if first_new %}comment-{{ first_new }}{% else %}comments{% endif %}">Read them</a>{% endif %}</p>
 </section>
 {% endif %}
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
@@ -53,6 +53,11 @@
             it, ask the host.</p>
         {% endif %}
     </section>
+    {% elif door_note == "none_needed" %}
+    <p class="secret-code" id="secret-code">🔑 No door code needed: just knock or come in.</p>
+    {% elif door_note == "unset" %}
+    <p class="secret-code {{ cls.muted }}" id="secret-code">🔑 No door code set, so guests can't tell whether they
+        need one. <a href="/events/{{ invite.id }}/edit">Add it, or say none is needed</a>.</p>
     {% endif %}
     {{ rsvp_status(invite, going=going, show_saved=false) }}
     {% if not invite.cancelled and invite.rsvp_open %}

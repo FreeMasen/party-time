@@ -257,7 +257,12 @@ async fn set_clock(State(state): State<AppState>, Json(body): Json<SetClock>) ->
             }
             Json(serde_json::json!({ "now": crate::clock::now().to_string() })).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiErrorBody { error: e.to_string() }))
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                error: e.to_string(),
+            }),
+        )
             .into_response(),
     }
 }
@@ -272,6 +277,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(list_events).post(create_event))
         .route("/events/{id}/rsvps", get(rsvps))
         .route("/events/{id}/edit", post(edit_event))
+        .route("/events/{id}/door", post(set_door_code))
         .route("/events/{id}/cancel", post(cancel_event))
         .route("/events/{id}/restore", post(restore_event))
         .route("/events/{id}/comments", get(comments))
@@ -307,7 +313,9 @@ async fn require_admin(
         {
             next.run(req).await
         }
-        _ => ApiError::new(StatusCode::UNAUTHORIZED, "missing or wrong admin token").into_response(),
+        _ => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "missing or wrong admin token").into_response()
+        }
     }
 }
 
@@ -324,7 +332,9 @@ async fn create_event(
         return Err(ApiError::bad_request("title can't be empty"));
     }
     if new.ends_at.is_some_and(|end| end <= new.starts_at) {
-        return Err(ApiError::bad_request("the end time must be after the start time"));
+        return Err(ApiError::bad_request(
+            "the end time must be after the start time",
+        ));
     }
     let outcome = state
         .db(move |c| {
@@ -346,9 +356,9 @@ async fn create_event(
         .await?;
     match outcome {
         data::CreateEvent::Created(event) => Ok(Json(event)),
-        data::CreateEvent::NoSuchHost(id) => {
-            Err(ApiError::not_found(format!("no guest with id {id} to host it")))
-        }
+        data::CreateEvent::NoSuchHost(id) => Err(ApiError::not_found(format!(
+            "no guest with id {id} to host it"
+        ))),
         // The server refuses to start before `init`, so this means the
         // settings row was removed out from under it.
         data::CreateEvent::NoDefaultHost => Err(ApiError::new(
@@ -369,7 +379,9 @@ async fn edit_event(
         description: edit.description.map(|d| d.trim().to_string()),
         ..edit
     };
-    let outcome = state.db(move |c| data::edit_event(c, event_id, &edit)).await?;
+    let outcome = state
+        .db(move |c| data::edit_event(c, event_id, &edit))
+        .await?;
     match outcome {
         data::EditOutcome::Edited(event, change) => {
             if let Some(change) = &change {
@@ -380,11 +392,38 @@ async fn edit_event(
             } else {
                 Vec::new()
             };
-            Ok(Json(EventChangeResult { event, change, to_tell }))
+            Ok(Json(EventChangeResult {
+                event,
+                change,
+                to_tell,
+            }))
         }
-        data::EditOutcome::NoSuchEvent => Err(ApiError::not_found(format!("no event with id {event_id}"))),
+        data::EditOutcome::NoSuchEvent => {
+            Err(ApiError::not_found(format!("no event with id {event_id}")))
+        }
         data::EditOutcome::Invalid(msg) => Err(ApiError::bad_request(msg)),
     }
+}
+
+/// Sets a party's door code, or says none is needed (an empty code and
+/// `none_needed: false` clears both). Returns what's saved.
+async fn set_door_code(
+    State(state): State<AppState>,
+    Path(event_id): Path<i64>,
+    Json(door): Json<data::DoorCode>,
+) -> Result<Json<data::DoorCode>, ApiError> {
+    let saved = state
+        .db(move |c| {
+            if data::get_event(c, event_id)?.is_none() {
+                return Ok(None);
+            }
+            data::set_event_secret(c, event_id, &door.code, door.none_needed)?;
+            Ok(Some(data::event_secret(c, event_id)?))
+        })
+        .await?;
+    saved
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))
 }
 
 async fn cancel_event(
@@ -409,14 +448,22 @@ async fn set_cancelled(
     Json(body): Json<ChangeNote>,
     cancel: bool,
 ) -> Result<Json<EventChangeResult>, ApiError> {
-    let outcome = state.db(move |c| data::set_cancelled(c, event_id, cancel, &body.note)).await?;
+    let outcome = state
+        .db(move |c| data::set_cancelled(c, event_id, cancel, &body.note))
+        .await?;
     match outcome {
         data::CancelOutcome::Done(event, change) => {
             crate::notify::changed(&state, event.clone(), change.clone(), None);
             let to_tell = to_tell(&state, event_id).await?;
-            Ok(Json(EventChangeResult { event, change: Some(change), to_tell }))
+            Ok(Json(EventChangeResult {
+                event,
+                change: Some(change),
+                to_tell,
+            }))
         }
-        data::CancelOutcome::NoSuchEvent => Err(ApiError::not_found(format!("no event with id {event_id}"))),
+        data::CancelOutcome::NoSuchEvent => {
+            Err(ApiError::not_found(format!("no event with id {event_id}")))
+        }
         data::CancelOutcome::AlreadyThatWay(event) => Err(ApiError::new(
             StatusCode::CONFLICT,
             if cancel {
@@ -430,7 +477,9 @@ async fn set_cancelled(
 
 /// Names of the non-host guests who said yes or maybe.
 async fn to_tell(state: &AppState, event_id: i64) -> Result<Vec<String>, ApiError> {
-    let rsvps = state.db(move |c| data::rsvps_for_event(c, event_id)).await?;
+    let rsvps = state
+        .db(move |c| data::rsvps_for_event(c, event_id))
+        .await?;
     Ok(rsvps
         .into_iter()
         .filter(|r| !r.is_host && matches!(r.response.as_deref(), Some("yes" | "maybe")))
@@ -477,7 +526,10 @@ async fn list_guests(State(state): State<AppState>) -> Result<Json<Vec<GuestSumm
     Ok(Json(
         guests
             .into_iter()
-            .map(|(g, invitations)| GuestSummary { guest: guest_link(&state, g), invitations })
+            .map(|(g, invitations)| GuestSummary {
+                guest: guest_link(&state, g),
+                invitations,
+            })
             .collect(),
     ))
 }
@@ -487,7 +539,10 @@ async fn invite(
     Json(new): Json<NewInvite>,
 ) -> Result<Json<InviteResult>, ApiError> {
     let NewInvite { event_id, guest_id } = new;
-    let (guest, already_invited) = match state.db(move |c| data::invite(c, event_id, guest_id)).await? {
+    let (guest, already_invited) = match state
+        .db(move |c| data::invite(c, event_id, guest_id))
+        .await?
+    {
         data::InviteOutcome::Invited(g) => (g, false),
         data::InviteOutcome::AlreadyInvited(g) => (g, true),
         data::InviteOutcome::NoSuchEvent => {
@@ -502,7 +557,10 @@ async fn invite(
     if !already_invited {
         crate::notify::invited(&state, event_id, vec![guest.id], None, None);
     }
-    Ok(Json(InviteResult { guest: guest_link(&state, guest), already_invited }))
+    Ok(Json(InviteResult {
+        guest: guest_link(&state, guest),
+        already_invited,
+    }))
 }
 
 async fn rsvps(
@@ -534,7 +592,10 @@ async fn rsvps(
 async fn guests_csv(State(state): State<AppState>) -> Result<Response, ApiError> {
     let guests = state.db(data::list_guests).await?;
     let link = |g: &data::Guest| state.invite_link(&g.token);
-    Ok(csv_download("guests.csv", crate::guest_csv::all_guests(&guests, &link)))
+    Ok(csv_download(
+        "guests.csv",
+        crate::guest_csv::all_guests(&guests, &link),
+    ))
 }
 
 /// An event's guest list as CSV, with emails and invite links.
@@ -550,17 +611,28 @@ async fn event_guests_csv(
             })
         })
         .await?;
-    let (event, rows) = found.ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))?;
+    let (event, rows) =
+        found.ok_or_else(|| ApiError::not_found(format!("no event with id {event_id}")))?;
     let link = |g: &data::Guest| state.invite_link(&g.token);
-    let body = crate::guest_csv::event_guest_list(&rows, &state.tz, crate::guest_csv::Audience::Admin { link: &link });
+    let body = crate::guest_csv::event_guest_list(
+        &rows,
+        &state.tz,
+        crate::guest_csv::Audience::Admin { link: &link },
+    );
     Ok(csv_download(&crate::guest_csv::file_name(&event), body))
 }
 
 pub fn csv_download(file_name: &str, body: String) -> Response {
     (
         [
-            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/csv; charset=utf-8".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{file_name}\""),
+            ),
         ],
         body,
     )
@@ -575,11 +647,16 @@ async fn import_guests(
         return Err(ApiError::bad_request("no guests to import"));
     }
     let event_id = body.event_id;
-    let outcome = state.db(move |c| data::import_guests(c, event_id, &body.rows)).await?;
+    let outcome = state
+        .db(move |c| data::import_guests(c, event_id, &body.rows))
+        .await?;
     match outcome {
         data::ImportOutcome::Done(rows) => Ok(Json({
             if let Some(event_id) = event_id {
-                let invited = rows.iter().filter(|r| matches!(r.invited, data::Invited::Invited)).map(|r| r.guest.id);
+                let invited = rows
+                    .iter()
+                    .filter(|r| matches!(r.invited, data::Invited::Invited))
+                    .map(|r| r.guest.id);
                 crate::notify::invited(&state, event_id, invited.collect(), None, None);
             }
             rows.into_iter()
@@ -591,10 +668,13 @@ async fn import_guests(
                 })
                 .collect::<Vec<_>>()
         })),
-        data::ImportOutcome::NoSuchEvent => {
-            Err(ApiError::not_found(format!("no event with id {}", event_id.unwrap_or_default())))
-        }
-        data::ImportOutcome::Rejected(msg) => Err(ApiError::bad_request(format!("{msg} (nothing was imported)"))),
+        data::ImportOutcome::NoSuchEvent => Err(ApiError::not_found(format!(
+            "no event with id {}",
+            event_id.unwrap_or_default()
+        ))),
+        data::ImportOutcome::Rejected(msg) => Err(ApiError::bad_request(format!(
+            "{msg} (nothing was imported)"
+        ))),
     }
 }
 
@@ -633,7 +713,10 @@ async fn snapshot(State(state): State<AppState>) -> Result<Response, ApiError> {
     tracing::info!("snapshot {} ({} bytes)", snap.file_name, snap.archive.len());
     Ok((
         [
-            (axum::http::header::CONTENT_TYPE, "application/x-xz".to_string()),
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/x-xz".to_string(),
+            ),
             (
                 axum::http::header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{}\"", snap.file_name),
@@ -675,7 +758,9 @@ async fn add_host(
     Json(body): Json<HostChangeBody>,
 ) -> Result<Json<GuestLink>, ApiError> {
     let guest_id = body.guest_id;
-    let change = state.db(move |c| data::add_host(c, event_id, guest_id)).await?;
+    let change = state
+        .db(move |c| data::add_host(c, event_id, guest_id))
+        .await?;
     host_change_response(&state, change, event_id, guest_id)
 }
 
@@ -685,7 +770,9 @@ async fn remove_host(
     Json(body): Json<HostChangeBody>,
 ) -> Result<Json<GuestLink>, ApiError> {
     let guest_id = body.guest_id;
-    let change = state.db(move |c| data::remove_host(c, event_id, guest_id)).await?;
+    let change = state
+        .db(move |c| data::remove_host(c, event_id, guest_id))
+        .await?;
     host_change_response(&state, change, event_id, guest_id)
 }
 
@@ -776,13 +863,21 @@ async fn list_host_requests(State(state): State<AppState>) -> Result<Json<HostRe
         enabled: state.host_requests,
         requests: rows
             .into_iter()
-            .map(|(g, when)| HostRequestRow { guest_id: g.id, name: g.name, email: g.email, asked_at: when.to_string() })
+            .map(|(g, when)| HostRequestRow {
+                guest_id: g.id,
+                name: g.name,
+                email: g.email,
+                asked_at: when.to_string(),
+            })
             .collect(),
     }))
 }
 
 /// Says no to a guest's request to host; they may ask again.
-async fn deny_host(State(state): State<AppState>, Path(guest_id): Path<i64>) -> Result<Json<GuestLink>, ApiError> {
+async fn deny_host(
+    State(state): State<AppState>,
+    Path(guest_id): Path<i64>,
+) -> Result<Json<GuestLink>, ApiError> {
     let guest = state
         .db(move |c| data::deny_host(c, guest_id))
         .await?
@@ -801,24 +896,41 @@ async fn edit_guest(
         other => other,
     };
     let email = match (edit.email, edit.clear_email) {
-        (Some(_), true) => return Err(ApiError::bad_request("give an email or clear it, not both")),
+        (Some(_), true) => {
+            return Err(ApiError::bad_request("give an email or clear it, not both"));
+        }
         (None, true) => Some(None),
         (Some(e), false) => match data::normalize_email(&e) {
             Ok(Some(e)) => Some(Some(e)),
-            Ok(None) => return Err(ApiError::bad_request("the email is empty; to remove it, clear it instead")),
+            Ok(None) => {
+                return Err(ApiError::bad_request(
+                    "the email is empty; to remove it, clear it instead",
+                ));
+            }
             Err(msg) => return Err(ApiError::bad_request(msg)),
         },
         (None, false) => None,
     };
     if name.is_none() && email.is_none() {
-        return Err(ApiError::bad_request("nothing to change: give a name or an email"));
+        return Err(ApiError::bad_request(
+            "nothing to change: give a name or an email",
+        ));
     }
     let outcome = state
-        .db(move |c| data::update_guest(c, guest_id, name.as_deref(), email.as_ref().map(|e| e.as_deref())))
+        .db(move |c| {
+            data::update_guest(
+                c,
+                guest_id,
+                name.as_deref(),
+                email.as_ref().map(|e| e.as_deref()),
+            )
+        })
         .await?;
     match outcome {
         data::UpdateGuest::Updated(g) => Ok(Json(guest_link(&state, g))),
-        data::UpdateGuest::NotFound => Err(ApiError::not_found(format!("no guest with id {guest_id}"))),
+        data::UpdateGuest::NotFound => {
+            Err(ApiError::not_found(format!("no guest with id {guest_id}")))
+        }
         data::UpdateGuest::EmailTaken(other) => Err(ApiError::new(
             StatusCode::CONFLICT,
             format!(
@@ -834,7 +946,10 @@ async fn edit_guest(
 }
 
 /// Sends a test email with the server's settings.
-async fn email_test(State(state): State<AppState>, Json(req): Json<EmailTest>) -> Result<Json<EmailTestResult>, ApiError> {
+async fn email_test(
+    State(state): State<AppState>,
+    Json(req): Json<EmailTest>,
+) -> Result<Json<EmailTestResult>, ApiError> {
     let Some(mailer) = state.mailer.clone() else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -850,7 +965,9 @@ async fn email_test(State(state): State<AppState>, Json(req): Json<EmailTest>) -
         .send(&req.to, &format!("Test email from {site}"), body)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    Ok(Json(EmailTestResult { via: mailer.describe().to_string() }))
+    Ok(Json(EmailTestResult {
+        via: mailer.describe().to_string(),
+    }))
 }
 
 /// Folds one guest into another.
@@ -859,12 +976,22 @@ async fn merge_guests(
     Json(req): Json<MergeRequest>,
 ) -> Result<Json<MergeResult>, ApiError> {
     let (keep, other, dry_run) = (req.keep, req.other, req.dry_run);
-    match state.db(move |c| data::merge_guests(c, keep, other, dry_run)).await? {
+    match state
+        .db(move |c| data::merge_guests(c, keep, other, dry_run))
+        .await?
+    {
         data::MergeGuests::SameGuest => Err(ApiError::bad_request("those are the same guest")),
-        data::MergeGuests::NotFound(id) => Err(ApiError::not_found(format!("no guest with id {id}"))),
+        data::MergeGuests::NotFound(id) => {
+            Err(ApiError::not_found(format!("no guest with id {id}")))
+        }
         data::MergeGuests::Merged(m) => {
             if !dry_run {
-                tracing::info!("merged guest {} ({}) into guest {}", m.removed.id, m.removed.name, m.kept.id);
+                tracing::info!(
+                    "merged guest {} ({}) into guest {}",
+                    m.removed.id,
+                    m.removed.name,
+                    m.kept.id
+                );
             }
             Ok(Json(MergeResult {
                 removed_id: m.removed.id,
@@ -896,7 +1023,10 @@ pub struct ApiError {
 
 impl ApiError {
     fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        Self {
+            status,
+            message: message.into(),
+        }
     }
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
@@ -915,6 +1045,12 @@ impl From<anyhow::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(ApiErrorBody { error: self.message })).into_response()
+        (
+            self.status,
+            Json(ApiErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
     }
 }

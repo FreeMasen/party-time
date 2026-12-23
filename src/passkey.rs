@@ -30,9 +30,9 @@ use ring::{digest, signature};
 /// Who the passkeys are for: the site, as browsers see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelyingParty {
-    /// The RP ID: the site's host name ("mashton.party").
+    /// The RP ID: the site's host name.
     pub id: String,
-    /// The origin pages are served from ("https://mashton.party").
+    /// The origin pages are served from.
     pub origin: String,
     /// Shown by the device when saving a passkey.
     pub name: String,

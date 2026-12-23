@@ -1717,8 +1717,8 @@ mod tests {
     #[test]
     fn hosts_from_urls() {
         assert_eq!(
-            url_host("https://Mashton.Party/").as_deref(),
-            Some("mashton.party")
+            url_host("https://example.com/").as_deref(),
+            Some("example.com")
         );
         assert_eq!(
             url_host("http://party.example.com:6565/x?y").as_deref(),

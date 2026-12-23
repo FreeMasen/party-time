@@ -49,7 +49,7 @@ struct Cli {
     #[arg(long, env = "PARTY_DB", default_value = "data.duckdb", global = true)]
     db: PathBuf,
 
-    /// Base URL used in invite links, e.g. https://mashton.party. Used by
+    /// Base URL used in invite links; Used by
     /// `serve` and `init`.
     #[arg(
         long,

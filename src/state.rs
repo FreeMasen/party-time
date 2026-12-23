@@ -22,7 +22,7 @@ pub struct AppState {
     /// so no write is in flight while it checkpoints and reads the file.
     gate: Arc<tokio::sync::RwLock<()>>,
     pub templates: Arc<minijinja::Environment<'static>>,
-    /// Where guests reach the site, e.g. `https://mashton.party`. Used to
+    /// Where guests reach the site; Used to
     /// build invite links.
     pub public_url: Arc<str>,
     /// Shared secret the CLI must present to the admin API.
@@ -103,7 +103,7 @@ impl AppState {
         Ok(state)
     }
 
-    /// The site's host name, e.g. "mashton.party", for emails.
+    /// The site's host name
     pub fn site_name(&self) -> String {
         let rest = self
             .public_url

@@ -46,8 +46,7 @@
     {% if guest.email %}Hosts who invite {{ guest.email }} will reach you.{% else %}You have no email address on file now.{% endif %}</p></div>
 {% elif notice == "notifications" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Saved.</strong>
-    {% if notifications.invites or notifications.changes or notifications.reminders or notifications.requests or notifications.digest != "off" %}Your email choices are saved.{% else %}No more emails about your parties; your
-    calendar and feed still keep up.{% endif %}</p></div>
+    Your notification choices are saved.</p></div>
 {% elif notice == "asked" %}
 <div class="event-banner event-banner-restored" role="status"><p><strong>Asked.</strong> Whoever runs this site
     will let you know. Until they answer, you can't ask again.</p></div>
@@ -188,38 +187,63 @@
     </form>
 </section>
 
-{% if email_confirms %}
+{% if email_confirms or push_key %}
 <section class="me-notifications" id="notifications">
-    <h2>Email about your parties</h2>
-    <p class="{{ cls.muted }}">Pick what's worth an email. Your calendar and feed get everything either way.</p>
+    <h2>Notifications</h2>
+    <p class="{{ cls.muted }}">Pick what's worth {% if email_confirms and push_key %}an email or a notification{% elif push_key %}a notification{% else %}an email{% endif %}.
+        Your calendar and feed get everything either way.</p>
+    {% if push_key %}
+    <div class="push-browser" id="push-browser" data-key="{{ push_key }}">
+        <p>{% if push_browsers == 1 %}Notifications are on in one browser of yours.{% elif push_browsers %}Notifications are on in {{ push_browsers }} browsers of yours.{% else %}Notifications aren't on in any browser of yours yet.{% endif %}
+            <span id="push-here" role="status"></span></p>
+        <p>
+            <button type="button" id="push-on" class="{{ cls.button }}" hidden>Turn on notifications in this browser</button>
+            <button type="button" id="push-off" class="{{ cls.button_secondary or cls.button }}" hidden>Turn them off in this browser</button>
+        </p>
+        <noscript><p class="{{ cls.muted }}">Turning them on needs JavaScript.</p></noscript>
+    </div>
+    {% endif %}
     <form method="post" action="/me/notifications" class="email-prefs">
-        <label>
-            <input type="checkbox" class="{{ cls.checkbox }}" name="invites" {% if notifications.invites %}checked{% endif %} />
-            <span>New invitations</span>
-        </label>
-        <label>
-            <input type="checkbox" class="{{ cls.checkbox }}" name="changes" {% if notifications.changes %}checked{% endif %} />
-            <span>A new time or place, or a party called off</span>
-        </label>
-        <label>
-            <input type="checkbox" class="{{ cls.checkbox }}" name="reminders" {% if notifications.reminders %}checked{% endif %} />
-            <span>A reminder the day before parties I'm going to</span>
-        </label>
-        <label>
-            <input type="checkbox" class="{{ cls.checkbox }}" name="requests" {% if notifications.requests %}checked{% endif %} />
-            <span>When a host invites someone I asked them to</span>
-        </label>
-        <label>
-            <input type="checkbox" class="{{ cls.checkbox }}" name="replies" {% if notifications.replies %}checked{% endif %} />
-            <span>When someone replies to a comment of mine, or in a thread I replied in</span>
-        </label>
+        {% if email_confirms %}<input type="hidden" name="email" value="1" />{% endif %}
+        {% if push_key %}<input type="hidden" name="push" value="1" />{% endif %}
+        <table class="notify-table">
+            <thead>
+                <tr>
+                    <th scope="col">Tell me about</th>
+                    {% if email_confirms %}<th scope="col">Email</th>{% endif %}
+                    {% if push_key %}<th scope="col">Browser</th>{% endif %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for key, label in [
+                    ("invites", "New invitations"),
+                    ("announcements", "Announcements from a party's host"),
+                    ("changes", "A new time or place, or a party called off"),
+                    ("reminders", "A reminder the day before parties I'm going to"),
+                    ("replies", "Replies to a comment of mine, or in a thread I replied in"),
+                    ("requests", "When a host invites someone I asked them to"),
+                ] %}
+                <tr>
+                    <th scope="row">{{ label }}</th>
+                    {#- The empty span is where NES.css draws its checkbox. -#}
+                    {% if email_confirms %}<td><label><input type="checkbox" class="{{ cls.checkbox }}" name="{{ key }}"
+                        aria-label="Email: {{ label }}" {% if notifications[key] %}checked{% endif %} /><span></span></label></td>{% endif %}
+                    {% if push_key %}<td><label><input type="checkbox" class="{{ cls.checkbox }}" name="push_{{ key }}"
+                        aria-label="Browser: {{ label }}" {% if push_prefs[key] %}checked{% endif %} /><span></span></label></td>{% endif %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% if push_key %}<p class="{{ cls.muted }}">Browser notifications go to every browser you've turned them on in.</p>{% endif %}
+        {% if email_confirms %}
         <fieldset class="digest">
             <legend>New comments on my parties, in one email</legend>
             <label><input type="radio" name="digest" value="off" {% if notifications.digest == "off" %}checked{% endif %} /> <span>No</span></label>
             <label><input type="radio" name="digest" value="daily" {% if notifications.digest == "daily" %}checked{% endif %} /> <span>Once a day</span></label>
             <label><input type="radio" name="digest" value="weekly" {% if notifications.digest == "weekly" %}checked{% endif %} /> <span>Once a week (Mondays)</span></label>
         </fieldset>
-        {% if not guest.email %}<p class="{{ cls.muted }}">Add your email above to get these.</p>{% endif %}
+        {% if not guest.email %}<p class="{{ cls.muted }}">Add your email above to get emails.</p>{% endif %}
+        {% endif %}
         <button type="submit" class="{{ cls.button_secondary or cls.button }}">Save</button>
     </form>
 </section>
@@ -258,4 +282,5 @@
 </section>
 {% endblock %}
 
-{% block scripts %}{% if passkeys_on %}<script src="/js/passkeys.js" defer></script>{% endif %}{% endblock %}
+{% block scripts %}{% if passkeys_on %}<script src="/js/passkeys.js" defer></script>{% endif %}
+{% if push_key %}<script src="/js/push.js" defer></script>{% endif %}{% endblock %}

@@ -67,6 +67,17 @@ bringing what, and the talk about each party, in one place.
 
 ## 0.1.0-rc6 (unreleased)
 
+- Browser notifications (Web Push): guests turn them on per browser on
+  "Your link and settings", and choose kind by kind, beside email, what
+  they're told about: invitations, announcements, changes, day-before
+  reminders, replies and invite requests. They reach a browser even with
+  the site closed, stop when that browser signs out, and need HTTPS.
+  `PARTY_PUSH` (asked by `party-time init`, on by default) turns them off
+  for the site; the site's key is made on first start and kept in the
+  database.
+- Announcements by email are their own choice now, apart from changes
+  (guests who turned change emails off keep announcements off).
+
 - Reply opens its own box under the thread it answers, with the cursor
   already in it, instead of turning the comment box at the top into a
   reply. The comment box at the top stays as it was.

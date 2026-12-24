@@ -45,6 +45,9 @@ pub fn router(state: AppState) -> Router {
         .route("/me/rotate-feed", post(me_rotate_feed))
         .route("/me/rotate-calendar", post(me_rotate_calendar))
         .route("/me/notifications", post(me_notifications))
+        .route("/me/push", post(push_subscribe))
+        .route("/me/push/delete", post(push_unsubscribe))
+        .route("/sw.js", get(service_worker))
         .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
@@ -933,17 +936,20 @@ async fn render_me(
     let guest_id = guest.id;
     let ask_enabled = state.host_requests;
     let link_days = state.link_days;
-    let (asked, notifications, link_expires, passkeys, has_password) = state
-        .db(move |c| {
-            Ok((
-                data::host_request(c, guest_id)?,
-                data::email_prefs(c, guest_id)?,
-                data::link_expires(c, guest_id, link_days)?,
-                data::passkeys_for(c, guest_id)?,
-                data::has_password(c, guest_id)?,
-            ))
-        })
-        .await?;
+    let (asked, notifications, push_prefs, push_browsers, link_expires, passkeys, has_password) =
+        state
+            .db(move |c| {
+                Ok((
+                    data::host_request(c, guest_id)?,
+                    data::email_prefs(c, guest_id)?,
+                    data::push_prefs(c, guest_id)?,
+                    data::push_browsers(c, guest_id)?,
+                    data::link_expires(c, guest_id, link_days)?,
+                    data::passkeys_for(c, guest_id)?,
+                    data::has_password(c, guest_id)?,
+                ))
+            })
+            .await?;
     let day = |t: Timestamp| {
         t.to_zoned_datetime(state.tz.clone())
             .strftime("%b %-d, %Y")
@@ -988,6 +994,9 @@ async fn render_me(
             email_confirms => state.mailer.is_some(),
             ask_to_host => ask_enabled && !guest.can_create_events,
             notifications => Serde(notifications),
+            push_key => state.push.as_ref().map(|v| v.public_key()),
+            push_prefs => Serde(push_prefs),
+            push_browsers => push_browsers,
             link_days => link_days,
             link_expires => link_expires,
             link_expired => link_expired,
@@ -1228,11 +1237,20 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
     }
 }
 
+/// The notification choices on /me: a checkbox per kind for email and for
+/// browsers. Each column is only saved when it was on the page (`email`,
+/// `push`): one that wasn't keeps what it had.
 #[derive(Deserialize)]
 struct NotificationsForm {
-    /// The checkboxes: present when ticked.
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    push: Option<String>,
+    /// The email checkboxes: present when ticked.
     #[serde(default)]
     invites: Option<String>,
+    #[serde(default)]
+    announcements: Option<String>,
     #[serde(default)]
     changes: Option<String>,
     #[serde(default)]
@@ -1244,9 +1262,22 @@ struct NotificationsForm {
     /// "off", "daily" or "weekly".
     #[serde(default)]
     digest: Option<String>,
+    /// The browser checkboxes.
+    #[serde(default)]
+    push_invites: Option<String>,
+    #[serde(default)]
+    push_announcements: Option<String>,
+    #[serde(default)]
+    push_changes: Option<String>,
+    #[serde(default)]
+    push_reminders: Option<String>,
+    #[serde(default)]
+    push_requests: Option<String>,
+    #[serde(default)]
+    push_replies: Option<String>,
 }
 
-/// The email choices on /me.
+/// The email and browser-notification choices on /me.
 async fn me_notifications(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1256,18 +1287,143 @@ async fn me_notifications(
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    let prefs = data::EmailPrefs {
+    let email = (form.email.is_some() && state.mailer.is_some()).then(|| data::EmailPrefs {
         invites: form.invites.is_some(),
+        announcements: form.announcements.is_some(),
         changes: form.changes.is_some(),
         reminders: form.reminders.is_some(),
         requests: form.requests.is_some(),
         replies: form.replies.is_some(),
         digest: form.digest.unwrap_or_else(|| "off".into()),
-    };
+    });
+    let push = (form.push.is_some() && state.push.is_some()).then(|| data::PushPrefs {
+        invites: form.push_invites.is_some(),
+        announcements: form.push_announcements.is_some(),
+        changes: form.push_changes.is_some(),
+        reminders: form.push_reminders.is_some(),
+        requests: form.push_requests.is_some(),
+        replies: form.push_replies.is_some(),
+    });
     state
-        .db(move |c| data::set_email_prefs(c, guest_id, &prefs))
+        .db(move |c| {
+            if let Some(p) = email {
+                data::set_email_prefs(c, guest_id, &p)?;
+            }
+            if let Some(p) = push {
+                data::set_push_prefs(c, guest_id, &p)?;
+            }
+            Ok(())
+        })
         .await?;
     Ok(Redirect::to("/me?notifications=1#notifications").into_response())
+}
+
+/// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
+#[derive(Deserialize)]
+struct PushSubscriptionJson {
+    endpoint: String,
+    #[serde(default)]
+    keys: PushKeys,
+}
+
+#[derive(Deserialize, Default)]
+struct PushKeys {
+    #[serde(default)]
+    p256dh: String,
+    #[serde(default)]
+    auth: String,
+}
+
+fn push_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// Turns notifications on in this browser: keeps its subscription, tied to
+/// this browser's session. Sent again on every visit to /me, so a browser
+/// that signed out and back in is tied to its new session.
+async fn push_subscribe(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PushSubscriptionJson>,
+) -> Result<Response, WebError> {
+    if state.push.is_none() {
+        return Ok(push_error(
+            StatusCode::NOT_FOUND,
+            "Notifications are off on this site.",
+        ));
+    }
+    let Some(session) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) else {
+        return Ok(push_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
+    };
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(push_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
+    };
+    let sub = crate::push::Subscription {
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+    };
+    if let Err(why) = sub.validate() {
+        tracing::info!(
+            "guest {}'s browser sent a bad subscription: {why:#}",
+            guest.id
+        );
+        return Ok(push_error(
+            StatusCode::BAD_REQUEST,
+            "Your browser sent something the site couldn't use.",
+        ));
+    }
+    let guest_id = guest.id;
+    state
+        .db(move |c| data::save_push_subscription(c, guest_id, &session, &sub, crate::clock::now()))
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PushEndpoint {
+    endpoint: String,
+}
+
+/// Turns notifications off in this browser.
+async fn push_unsubscribe(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PushEndpoint>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(push_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
+    };
+    let guest_id = guest.id;
+    state
+        .db(move |c| data::delete_push_subscription(c, &body.endpoint, Some(guest_id)))
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+}
+
+/// The service worker that shows notifications. At the site's root, so it
+/// can open any page when one is tapped.
+async fn service_worker() -> Result<Response, WebError> {
+    let js = tokio::fs::read_to_string("public/js/sw.js")
+        .await
+        .map_err(anyhow::Error::from)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        js,
+    )
+        .into_response())
 }
 
 /// Forgets the guest in this browser only. Other devices stay signed in;

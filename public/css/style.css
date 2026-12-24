@@ -624,6 +624,55 @@ html[data-fw="magick"] .event-card::after {
     margin: 0.75rem 0;
     padding: 0.25rem 0.75rem 0.5rem;
 }
+/* What to be told about, by email and in browsers: a row per kind, a
+   checkbox per way. */
+.notify-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.5rem 0;
+}
+.notify-table th,
+.notify-table td {
+    padding: 0.4rem 0.5rem;
+    border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+    text-align: left;
+    vertical-align: middle;
+}
+.notify-table th[scope="row"] {
+    font-weight: normal;
+}
+.notify-table thead th:not(:first-child),
+.notify-table td {
+    width: 6.5rem;
+    text-align: center;
+    white-space: nowrap;
+}
+.notify-table input[type="checkbox"] {
+    margin: 0;
+}
+.notify-table td label {
+    display: inline-flex;
+    margin: 0;
+}
+/* Row labels read like the rest of the page (classless.css styles every
+   th as a white-on-colour header). */
+.notify-table tbody th {
+    background: none;
+    color: inherit;
+    text-transform: none;
+    letter-spacing: normal;
+}
+/* magick.css lays forms out in two columns; this one reads top to bottom. */
+html[data-fw="magick"] form.email-prefs {
+    display: block;
+}
+.push-browser button {
+    width: auto;
+}
+/* Frameworks style buttons display: inline-block, over [hidden]. */
+.push-browser button[hidden] {
+    display: none;
+}
 
 /* "✓ Saved: you're going, bringing Ana. 19 going now." after an RSVP. */
 .rsvp-saved,

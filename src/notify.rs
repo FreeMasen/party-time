@@ -1,15 +1,22 @@
-//! Email about parties, when the site has outgoing email: invitations,
-//! changes of time or place, cancellations, the day-before reminder, and a
-//! note when a host invites someone you asked for. Guests turn it off on
-//! "Your link and settings"; with email off nothing here does anything, and
-//! the feed and calendar stay the email-free way to keep up.
+//! Telling guests about their parties, by email (when the site has outgoing
+//! email) and in browsers they turned notifications on in (Web Push, see
+//! push.rs): invitations, announcements, changes of time or place,
+//! cancellations, replies, the day-before reminder, and a note when a host
+//! invites someone you asked for. Guests choose each kind for each on
+//! "Your link and settings"; with both off nothing here does anything, and
+//! the feed and calendar stay the way to keep up.
 //!
-//! Everything is fire-and-forget: the request that caused an email doesn't
-//! wait for it, and a failure is logged, not shown.
+//! Everything is fire-and-forget: the request that caused a notification
+//! doesn't wait for it, and a failure is logged, not shown.
 
 use std::time::Duration;
 
-use crate::{data, state::AppState, web};
+use crate::{
+    data,
+    push::{self, Message},
+    state::AppState,
+    web,
+};
 
 /// How often the reminder loop looks for parties starting within a day.
 /// Short, so a simulated clock that jumps ahead still gets its reminders.
@@ -32,6 +39,52 @@ fn send_later(state: &AppState, mails: Vec<Mail>) {
         for m in mails {
             if let Err(e) = mailer.send(&m.to, &m.subject, m.body).await {
                 tracing::error!("couldn't send \"{}\": {e:#}", m.subject);
+            }
+        }
+    });
+}
+
+/// A browser notification for a guest.
+struct Push {
+    guest_id: i64,
+    msg: Message,
+}
+
+/// Sends browser notifications to every browser each guest turned them on
+/// in, forgetting any a push service says are gone.
+fn push_later(state: &AppState, pushes: Vec<Push>) {
+    let Some(vapid) = state.push.clone() else {
+        return;
+    };
+    if pushes.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let ids: Vec<i64> = pushes.iter().map(|p| p.guest_id).collect();
+        let subs = match state.db(move |c| data::push_subscriptions(c, &ids)).await {
+            Ok(s) => s,
+            Err(e) => return tracing::error!("couldn't look up browsers to notify: {e:#}"),
+        };
+        for p in pushes {
+            for (_, sub) in subs.iter().filter(|(g, _)| *g == p.guest_id) {
+                let (vapid, sub, msg) = (vapid.clone(), sub.clone(), p.msg.clone());
+                let endpoint = sub.endpoint.clone();
+                match tokio::task::spawn_blocking(move || push::send(&vapid, &sub, &msg)).await {
+                    Ok(Ok(push::Sent::Delivered)) => {}
+                    Ok(Ok(push::Sent::Gone)) => {
+                        if let Err(e) = state
+                            .db(move |c| data::delete_push_subscription(c, &endpoint, None))
+                            .await
+                        {
+                            tracing::error!("couldn't forget a browser's subscription: {e:#}");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("couldn't notify a browser of \"{}\": {e:#}", p.msg.title)
+                    }
+                    Err(e) => tracing::error!("notifying a browser: {e}"),
+                }
             }
         }
     });
@@ -114,7 +167,7 @@ fn invitation(
     note: Option<String>,
     again: bool,
 ) {
-    if state.mailer.is_none() || guest_ids.is_empty() {
+    if !state.notifies() || guest_ids.is_empty() {
         return;
     }
     let state = state.clone();
@@ -141,9 +194,31 @@ fn invitation(
         let note = note
             .map(|n| format!("A note from {who}:\n\n{n}\n\n"))
             .unwrap_or_default();
+        let recipients: Vec<_> = recipients.into_iter().filter(|r| !r.is_host).collect();
+        let pushes = recipients
+            .iter()
+            .filter(|r| r.by_push)
+            .map(|r| Push {
+                guest_id: r.guest.id,
+                msg: Message::new(
+                    if again {
+                        format!("Still invited: {}", event.title)
+                    } else {
+                        format!("You're invited: {}", event.title)
+                    },
+                    &format!(
+                        "{who} invited you. {}",
+                        web::describe_when(event.starts_at, event.ends_at)
+                    ),
+                    format!("/events/{}", event.id),
+                    format!("event-{}", event.id),
+                ),
+            })
+            .collect();
+        push_later(&state, pushes);
         let mails = recipients
             .into_iter()
-            .filter(|r| !r.is_host)
+            .filter(|r| r.by_email)
             .map(|r| Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
                 subject: if again {
@@ -170,10 +245,10 @@ fn invitation(
     });
 }
 
-/// Emails a host's announcement to the party's guests who get change
-/// emails, except the host who posted it.
+/// Tells the party's guests who want announcements about a host's
+/// announcement, except the host who posted it.
 pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String, text: String) {
-    if state.mailer.is_none() {
+    if !state.notifies() {
         return;
     }
     let state = state.clone();
@@ -182,7 +257,7 @@ pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String
             .db(move |c| {
                 Ok((
                     data::get_event(c, event_id)?,
-                    data::recipients(c, event_id, None, data::EmailKind::Changes)?,
+                    data::recipients(c, event_id, None, data::EmailKind::Announcements)?,
                 ))
             })
             .await;
@@ -199,9 +274,27 @@ pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String
         if event.cancelled {
             return;
         }
-        let mails = recipients
+        let recipients: Vec<_> = recipients
             .into_iter()
             .filter(|r| r.guest.id != author_id)
+            .collect();
+        let pushes = recipients
+            .iter()
+            .filter(|r| r.by_push)
+            .map(|r| Push {
+                guest_id: r.guest.id,
+                msg: Message::new(
+                    format!("{}: news from {author}", event.title),
+                    &text,
+                    format!("/events/{}", event.id),
+                    format!("event-{}", event.id),
+                ),
+            })
+            .collect();
+        push_later(&state, pushes);
+        let mails = recipients
+            .into_iter()
+            .filter(|r| r.by_email)
             .map(|r| Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
                 subject: format!("{}: news from {author}", event.title),
@@ -219,10 +312,10 @@ pub fn announced(state: &AppState, event_id: i64, author_id: i64, author: String
     });
 }
 
-/// Emails everyone else in a comment thread about a new reply (see
-/// `data::reply_recipients`): the whole reply, never cut.
+/// Tells everyone else in a comment thread about a new reply (see
+/// `data::reply_recipients`): by email, the whole reply, never cut.
 pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
-    if state.mailer.is_none() {
+    if !state.notifies() {
         return;
     }
     let state = state.clone();
@@ -232,7 +325,7 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
                 let Some((root, to)) = data::reply_recipients(c, reply_id)? else {
                     return Ok(None);
                 };
-                let ids: Vec<i64> = to.iter().map(|g| g.id).collect();
+                let ids: Vec<i64> = to.iter().map(|r| r.guest.id).collect();
                 data::note_reply_mails(c, root.id, &ids, crate::clock::now())?;
                 Ok(data::get_event(c, root.event_id)?.map(|e| (root, to, e)))
             })
@@ -251,8 +344,24 @@ pub fn replied(state: &AppState, reply_id: i64, author: String, text: String) {
         } else {
             ""
         };
+        let pushes = recipients
+            .iter()
+            .filter(|r| r.by_push)
+            .map(|r| Push {
+                guest_id: r.guest.id,
+                msg: Message::new(
+                    format!("{}: {author} replied", event.title),
+                    &text,
+                    format!("/events/{}#comment-{reply_id}", event.id),
+                    format!("thread-{}", root.id),
+                ),
+            })
+            .collect();
+        push_later(&state, pushes);
         let mails = recipients
             .into_iter()
+            .filter(|r| r.by_email)
+            .map(|r| r.guest)
             .map(|g| {
                 let theirs = if g.id == root.guest_id { "your comment".to_string() } else { format!("{}'s comment", root.author) };
                 Mail {
@@ -288,7 +397,7 @@ pub fn changed(
     change: data::EventChange,
     actor: Option<i64>,
 ) {
-    if state.mailer.is_none() {
+    if !state.notifies() {
         return;
     }
     if change.kind == data::ChangeKind::Edited && !change.before.moved() {
@@ -356,13 +465,31 @@ async fn send_change(
             data::ChangeKind::Cancelled => "",
             _ => "\nIf that changes your plans, update your RSVP.\n",
         };
-        let mails = recipients
+        let recipients: Vec<_> = recipients
             .into_iter()
             .filter(|r| Some(r.guest.id) != actor)
             // Someone who said no doesn't need to hear it's off.
             .filter(|r| {
                 !(change.kind == data::ChangeKind::Cancelled && r.response.as_deref() == Some("no"))
             })
+            .collect();
+        let pushes = recipients
+            .iter()
+            .filter(|r| r.by_push)
+            .map(|r| Push {
+                guest_id: r.guest.id,
+                msg: Message::new(
+                    headline.clone(),
+                    &summary,
+                    format!("/events/{event_id}"),
+                    format!("event-{event_id}"),
+                ),
+            })
+            .collect();
+        push_later(&state, pushes);
+        let mails = recipients
+            .into_iter()
+            .filter(|r| r.by_email)
             .map(|r| Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
                 subject: headline.clone(),
@@ -381,7 +508,7 @@ async fn send_change(
 /// Tells the guest who asked that the host invited the person they asked
 /// for. (A "no" isn't emailed; they see it on the party's page.)
 pub fn request_invited(state: &AppState, request: data::InviteRequest, host_name: String) {
-    if state.mailer.is_none() {
+    if !state.notifies() {
         return;
     }
     let state = state.clone();
@@ -398,8 +525,23 @@ pub fn request_invited(state: &AppState, request: data::InviteRequest, host_name
         let Ok((Some(event), recipients)) = found else {
             return;
         };
+        let pushes = recipients
+            .iter()
+            .filter(|r| r.by_push)
+            .map(|r| Push {
+                guest_id: r.guest.id,
+                msg: Message::new(
+                    format!("{host_name} invited {}", request.name),
+                    &format!("You asked them to, for {}.", event.title),
+                    format!("/events/{event_id}"),
+                    format!("event-{event_id}"),
+                ),
+            })
+            .collect();
+        push_later(&state, pushes);
         let mails = recipients
             .into_iter()
+            .filter(|r| r.by_email)
             .map(|r| Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
                 subject: format!("{host_name} invited {} to {}", request.name, event.title),
@@ -418,9 +560,9 @@ pub fn request_invited(state: &AppState, request: data::InviteRequest, host_name
 }
 
 /// Sends day-before reminders forever, checking every `REMINDER_CHECK`.
-/// Does nothing with email off.
+/// Does nothing with email and browser notifications both off.
 pub fn spawn_reminders(state: AppState) {
-    if state.mailer.is_none() {
+    if !state.notifies() {
         return;
     }
     tokio::spawn(async move {
@@ -440,7 +582,10 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
     if let Err(e) = send_due_changes(state).await {
         tracing::error!("change emails: {e:#}");
     }
-    if let Err(e) = send_digests(state).await {
+    // Digests are email only: without email, leave them due.
+    if state.mailer.is_some()
+        && let Err(e) = send_digests(state).await
+    {
         tracing::error!("comment digests: {e:#}");
     }
     let now = state.now().datetime();
@@ -449,8 +594,36 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
         .db(move |c| data::take_due_reminders(c, now, now_utc))
         .await?;
     let count = due.len();
+    let when = |event: &data::Event| {
+        if event.starts_at.date() == now.date() {
+            "Today"
+        } else {
+            "Tomorrow"
+        }
+    };
+    let pushes = due
+        .iter()
+        .filter(|(r, _)| r.by_push)
+        .map(|(r, event)| Push {
+            guest_id: r.guest.id,
+            msg: Message::new(
+                format!("{}: {}", when(event), event.title),
+                &match event.location.as_str() {
+                    "" => web::describe_when(event.starts_at, event.ends_at),
+                    at => format!(
+                        "{}, {at}",
+                        web::describe_when(event.starts_at, event.ends_at)
+                    ),
+                },
+                format!("/events/{}", event.id),
+                format!("event-{}", event.id),
+            ),
+        })
+        .collect();
+    push_later(state, pushes);
     let mails = due
         .into_iter()
+        .filter(|(r, _)| r.by_email)
         .map(|(r, event)| {
             let answer = if r.is_host {
                 "You're hosting."
@@ -461,11 +634,7 @@ pub async fn send_reminders(state: &AppState) -> anyhow::Result<usize> {
             };
             Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
-                subject: format!(
-                    "{}: {}",
-                    if event.starts_at.date() == now.date() { "Today" } else { "Tomorrow" },
-                    event.title
-                ),
+                subject: format!("{}: {}", when(&event), event.title),
                 body: format!(
                     "Hi {name},\n\nA reminder: {title} is coming up.\n\n{details}\n{answer}\n\n{link}\n{footer}",
                     name = r.guest.name,

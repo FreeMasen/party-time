@@ -134,6 +134,12 @@ enum Command {
         #[arg(long, env = "PARTY_PASSKEYS", default_value = "on",
               value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         passkeys: bool,
+        /// Let guests turn on notifications in their browsers, beside email
+        /// ("on" or "off"). Browsers only allow them over HTTPS (or on
+        /// localhost).
+        #[arg(long, env = "PARTY_PUSH", default_value = "on",
+              value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        push: bool,
         #[command(flatten)]
         email: party::email::EmailConfig,
     },
@@ -478,6 +484,7 @@ fn main() -> anyhow::Result<()> {
             link_days,
             host_requests,
             passkeys,
+            push,
             email,
         } => {
             let (db, public_url) = (cli.db, cli.public_url);
@@ -497,6 +504,7 @@ fn main() -> anyhow::Result<()> {
                 link_days,
                 host_requests,
                 passkeys,
+                push,
                 &email,
                 &cli.admin_token_file,
             ))
@@ -590,6 +598,7 @@ async fn serve(
     link_days: u32,
     host_requests: bool,
     passkeys: bool,
+    push: bool,
     email: &party::email::EmailConfig,
     token_file: &Path,
 ) -> anyhow::Result<()> {
@@ -632,7 +641,18 @@ async fn serve(
         .with_mailer(mailer)
         .with_host_requests(host_requests)
         .with_passkeys(passkeys)
-        .with_link_days(link_days);
+        .with_link_days(link_days)
+        .with_push(push)
+        .await
+        .context("browser notifications' key")?;
+    match (&state.push, state.public_url.starts_with("https://")) {
+        (Some(_), false) if !state.public_url.contains("://localhost") => tracing::warn!(
+            "browser notifications are on, but browsers only allow them over HTTPS; {} isn't",
+            state.public_url
+        ),
+        (Some(_), _) => tracing::info!("guests can turn on notifications in their browsers"),
+        (None, _) => tracing::info!("browser notifications are off"),
+    }
     match &state.passkeys {
         Some(rp) if !rp.origin.starts_with("https://") && rp.id != "localhost" => {
             tracing::warn!(

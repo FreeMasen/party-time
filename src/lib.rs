@@ -9,6 +9,7 @@ pub mod ical;
 pub mod notify;
 pub mod passkey;
 pub mod password;
+pub mod push;
 pub mod snapshot;
 pub mod state;
 pub mod web;

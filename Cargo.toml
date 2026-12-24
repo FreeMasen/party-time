@@ -47,7 +47,11 @@ tower = "0.5"
 tower-http = { version = "0.7", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ureq = { version = "3", default-features = false, features = ["json"] }
+# TLS for browser notifications' push services (all https), with ring and
+# the system's certificates as lettre already has them: no aws-lc.
+ureq = { version = "3", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs", "file-transport", "tracing"] }
 argon2 = "0.5"

@@ -42,6 +42,9 @@ pub struct AppState {
     pub link_days: Option<u32>,
     /// Who passkeys are for, when they're on (`PARTY_PASSKEYS`).
     pub passkeys: Option<Arc<crate::passkey::RelyingParty>>,
+    /// The site's key for browser notifications, when they're on
+    /// (`PARTY_PUSH`).
+    pub push: Option<Arc<crate::push::Vapid>>,
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
     sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
@@ -84,6 +87,7 @@ impl AppState {
             host_requests: false,
             link_days: None,
             passkeys: None,
+            push: None,
             sign_in_ips: Arc::default(),
             password_ips: Arc::default(),
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
@@ -101,6 +105,12 @@ impl AppState {
             }
         }
         Ok(state)
+    }
+
+    /// Whether anything can reach guests: outgoing email, or browser
+    /// notifications.
+    pub fn notifies(&self) -> bool {
+        self.mailer.is_some() || self.push.is_some()
     }
 
     /// The site's host name
@@ -158,6 +168,34 @@ impl AppState {
             .flatten()
             .map(Arc::new);
         self
+    }
+
+    /// Lets guests turn on browser notifications. The site's key pair is
+    /// made the first time and kept in the database, so browsers that
+    /// subscribed keep working across restarts.
+    pub async fn with_push(mut self, on: bool) -> anyhow::Result<Self> {
+        if !on {
+            self.push = None;
+            return Ok(self);
+        }
+        let saved = self
+            .db(|c| data::get_setting(c, crate::push::VAPID_KEY))
+            .await?;
+        let pkcs8 = match saved.as_deref().and_then(crate::passkey::from_b64url) {
+            Some(k) => k,
+            None => {
+                let k = crate::push::Vapid::generate()?;
+                let text = crate::passkey::b64url(&k);
+                self.db(move |c| data::set_setting(c, crate::push::VAPID_KEY, &text))
+                    .await?;
+                k
+            }
+        };
+        self.push = Some(Arc::new(crate::push::Vapid::from_pkcs8(
+            &pkcs8,
+            &self.public_url,
+        )?));
+        Ok(self)
     }
 
     /// Lets guests ask to host parties from their page.

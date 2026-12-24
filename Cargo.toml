@@ -20,24 +20,29 @@ sim-clock = []
 
 [dependencies]
 anyhow = "1"
+argon2 = "0.6"
 axum = { version = "0.8", features = ["macros"] }
 axum-extra = { version = "0.12", features = ["cookie", "file-stream", "form", "typed-header"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1.4.0"
 deadpool-r2d2 = "0.4.2"
+dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 # `bundled` compiles DuckDB into the binary, so releases are one
 # self-contained file: no libduckdb.so to ship, and no build-time download
 # (which pulled in rustls and aws-lc). Defaults are off for the same reason.
 duckdb = { version = "1.20001.0", default-features = false, features = ["bundled", "r2d2"] }
 # Only here to turn on the C API bindings, which duckdb's defaults normally
 # enable; keep the version in step with duckdb's.
-libduckdb-sys = { version = "=1.20001.0", default-features = false, features = ["capi-v1"] }
-getrandom = "0.3"
+getrandom = "0.4"
 jiff = { version = "1.1.1", features = ["serde"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs", "file-transport", "tracing"] }
+libduckdb-sys = { version = "=1.20001.0", default-features = false, features = ["capi-v1"] }
 liblzma = { version = "0.4.9", features = ["static"] }
 minijinja = { version = "3.1.0", features = ["json", "loop_controls", "urlencode", "unicode", "serde"] }
 # Passkey signatures (see passkey.rs); already in the build for email's TLS.
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -50,11 +55,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # TLS for browser notifications' push services (all https), with ring and
 # the system's certificates as lettre already has them: no aws-lc.
 ureq = { version = "3", default-features = false, features = ["json", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
-dialoguer = { version = "0.12", default-features = false, features = ["password"] }
-lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs", "file-transport", "tracing"] }
-argon2 = "0.5"
 
 # The profile that 'dist' will build with
 [profile.dist]

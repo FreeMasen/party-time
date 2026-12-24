@@ -8,6 +8,24 @@ A self-hosted party planning and invitation platform.
 
 The app supports authorizing guests from something as simple as invite links to passwords and passkeys
 
+### Email
+
+If you have a way to send email, the app can be configured to use SMTP with or without TLS to send emails
+to guests and hosts.
+
+Guest have a fine grained control of the emails they recieve.
+
+### Web Push
+
+An admin can choose to enable WebPush to allow users to get push notifications for updates.
+
+Guest have a fine grained control of the notifications they recieve.
+
+### Flexible hosting and invites
+
+Admins can enable guests to host their own events from the site. There is also an option to allow
+invited guests to request someone be invited (for when those +1s become regulars).
+
 ### What to bring list
 
 Guests can list what they are going to be brininging
@@ -21,6 +39,11 @@ hosts. Hosts can mark their comments as anouncements.
 
 A hidden by default and expiring fields on each event for things like door codes or phone numbers
 to call when arriving.
+
+### Customizable Style
+
+Multiple styles are provided out of the box, an admin can choose from a handuful of styles and
+it supports any CDN hosted "classless" stylesheets.
 
 ## Installing
 

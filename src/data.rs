@@ -2989,6 +2989,17 @@ pub fn delete_push_subscription(
     Ok(())
 }
 
+/// Forgets whatever subscription the browser signed in with `session`
+/// had: it found it has none (its notifications were blocked or reset in
+/// the browser's settings), so whatever the site kept for it is dead.
+pub fn delete_session_push_subscriptions(c: &Connection, session: &str) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM push_subscriptions WHERE session = ?",
+        [session],
+    )?;
+    Ok(())
+}
+
 /// How many browsers the guest has notifications on in (still signed in).
 pub fn push_browsers(c: &Connection, guest_id: i64) -> anyhow::Result<i64> {
     Ok(c.query_row(
@@ -5406,6 +5417,20 @@ mod notification_tests {
         assert_eq!(push_browsers(&c, 2).unwrap(), 1);
         delete_push_subscription(&c, &sub.endpoint, Some(2)).unwrap();
         assert_eq!(push_browsers(&c, 2).unwrap(), 0);
+
+        // A browser that finds it has no subscription anymore (blocked in
+        // its settings) clears what the site kept for it, and only that.
+        let other = create_session(&c, 2).unwrap();
+        let other_sub = crate::push::Subscription {
+            endpoint: "https://push.example.net/ben-laptop".into(),
+            ..sub.clone()
+        };
+        save_push_subscription(&c, 2, &session, &sub, crate::clock::now()).unwrap();
+        save_push_subscription(&c, 2, &other, &other_sub, crate::clock::now()).unwrap();
+        delete_session_push_subscriptions(&c, &session).unwrap();
+        let left = push_subscriptions(&c, &[2]).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1.endpoint, other_sub.endpoint);
     }
 
     #[test]

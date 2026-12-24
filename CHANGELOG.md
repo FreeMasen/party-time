@@ -74,7 +74,12 @@ bringing what, and the talk about each party, in one place.
   the site closed, stop when that browser signs out, and need HTTPS.
   `PARTY_PUSH` (asked by `party-time init`, on by default) turns them off
   for the site; the site's key is made on first start and kept in the
-  database.
+  database. A browser whose notifications were blocked in its settings is
+  forgotten the next time it opens "Your link and settings" (or the next
+  time a push to it is refused), and one holding a subscription from an
+  older site key quietly gets a new one there.
+- `snapshot` saves its file readable only by you: it holds every guest's
+  link and sign-ins, and the key browser notifications are signed with.
 - Announcements by email are their own choice now, apart from changes
   (guests who turned change emails off keep announcements off).
 

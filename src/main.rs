@@ -181,7 +181,9 @@ enum Command {
     /// Save a backup of the database as a .tar.xz, while the server keeps
     /// running. Restore by stopping the server, deleting any leftover .wal
     /// file next to the database, and extracting it in place of the
-    /// database file.
+    /// database file. Keep it private (it's saved readable only by you): it
+    /// holds every guest's link and sign-ins, and the key browser
+    /// notifications are signed with.
     Snapshot {
         /// Where to save it. Defaults to party-snapshot-<time>.tar.xz here.
         #[arg(long, short)]
@@ -1357,10 +1359,14 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let path = output.unwrap_or_else(|| {
                 PathBuf::from(suggested.unwrap_or_else(|| "party-snapshot.tar.xz".into()))
             });
-            // create_new: never overwrite an existing backup.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            // create_new: never overwrite an existing backup. Only its owner
+            // can read it: it holds every guest's link and sign-ins, and the
+            // key browser notifications are signed with.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options
                 .open(&path)
                 .with_context(|| format!("creating {}", path.display()))?;
             std::io::Write::write_all(&mut file, &archive)

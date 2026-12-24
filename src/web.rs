@@ -1380,34 +1380,48 @@ async fn push_subscribe(
         ));
     }
     let guest_id = guest.id;
-    state
-        .db(move |c| data::save_push_subscription(c, guest_id, &session, &sub, crate::clock::now()))
+    let browsers = state
+        .db(move |c| {
+            data::save_push_subscription(c, guest_id, &session, &sub, crate::clock::now())?;
+            data::push_browsers(c, guest_id)
+        })
         .await?;
-    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+    Ok(Json(serde_json::json!({ "ok": true, "browsers": browsers })).into_response())
 }
 
 #[derive(Deserialize)]
 struct PushEndpoint {
-    endpoint: String,
+    /// The subscription to forget. None: whatever this browser had, as when
+    /// it finds it has none anymore (blocked in its settings).
+    #[serde(default)]
+    endpoint: Option<String>,
 }
 
-/// Turns notifications off in this browser.
+/// Turns notifications off in this browser, or tidies up after a browser
+/// whose notifications were blocked or reset in its settings.
 async fn push_unsubscribe(
     State(state): State<AppState>,
     jar: CookieJar,
     Json(body): Json<PushEndpoint>,
 ) -> Result<Response, WebError> {
-    let Some(guest) = current_guest(&state, &jar).await? else {
+    let session = jar.get(GUEST_COOKIE).map(|c| c.value().to_string());
+    let (Some(session), Some(guest)) = (session, current_guest(&state, &jar).await?) else {
         return Ok(push_error(
             StatusCode::UNAUTHORIZED,
             "You're not signed in here anymore. Reload the page.",
         ));
     };
     let guest_id = guest.id;
-    state
-        .db(move |c| data::delete_push_subscription(c, &body.endpoint, Some(guest_id)))
+    let browsers = state
+        .db(move |c| {
+            match &body.endpoint {
+                Some(endpoint) => data::delete_push_subscription(c, endpoint, Some(guest_id))?,
+                None => data::delete_session_push_subscriptions(c, &session)?,
+            }
+            data::push_browsers(c, guest_id)
+        })
         .await?;
-    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+    Ok(Json(serde_json::json!({ "ok": true, "browsers": browsers })).into_response())
 }
 
 /// The service worker that shows notifications. At the site's root, so it

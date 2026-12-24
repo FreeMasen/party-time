@@ -194,7 +194,7 @@
         Your calendar and feed get everything either way.</p>
     {% if push_key %}
     <div class="push-browser" id="push-browser" data-key="{{ push_key }}">
-        <p>{% if push_browsers == 1 %}Notifications are on in one browser of yours.{% elif push_browsers %}Notifications are on in {{ push_browsers }} browsers of yours.{% else %}Notifications aren't on in any browser of yours yet.{% endif %}
+        <p><span id="push-count">{% if push_browsers == 1 %}Notifications are on in one browser of yours.{% elif push_browsers %}Notifications are on in {{ push_browsers }} browsers of yours.{% else %}Notifications aren't on in any browser of yours yet.{% endif %}</span>
             <span id="push-here" role="status"></span></p>
         <p>
             <button type="button" id="push-on" class="{{ cls.button }}" hidden>Turn on notifications in this browser</button>

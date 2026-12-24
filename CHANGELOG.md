@@ -68,8 +68,8 @@ bringing what, and the talk about each party, in one place.
 ## 0.1.0-rc6 (unreleased)
 
 - Each party on the events page (and past events) sits in its own
-  bordered box, in every look: under magick, a hand-drawn one
-  to match its hand-lettered fonts, two pencil strokes with uneven corners.
+  bordered box, in every look. Under magick it's framed like a grimoire
+  page: a fine double rule, with ☾ ✦ ☽ breaking the top and a ✦ the bottom.
 
 - Delete your own comments, from "Edit or delete". The party's page offers
   Undo straight after. Others see a deleted comment only while it has

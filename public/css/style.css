@@ -599,16 +599,35 @@ html[data-fw="mvp"] body > header h1 {
     padding-left: 0.5rem;
 }
 
-/* A host's pinned announcement. */
-.announcement {
-    margin: 0.75rem 0;
-    padding: 0.5rem 0.75rem;
+/* A host's announcement, among the comments: an amber border all round
+   (a new one keeps the blue edge on the left), and the top of the party
+   links to the latest. */
+.comment-announcement {
     border: 2px solid #c98a00;
+    border-left-width: 3px;
     border-radius: 4px;
-    background: color-mix(in srgb, #c98a00 10%, transparent);
+    padding: 0.5rem 0.75rem;
+    background: color-mix(in srgb, #c98a00 8%, transparent);
 }
-.announcement .comment-content {
-    white-space: pre-wrap;
+.comment-announcement.comment-new {
+    border-left-color: #3b6fb6;
+}
+.announcement-links {
+    margin: 0.75rem 0;
+}
+.comment-previous-announcement {
+    margin: 0.25rem 0 0;
+    font-size: 0.9em;
+}
+/* "✓ Deleted. Undo" after deleting a comment. */
+.comment-deleted-note p {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+.comment-deleted-note button {
+    margin: 0;
 }
 .comments-older summary {
     cursor: pointer;

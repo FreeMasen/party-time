@@ -23,13 +23,11 @@
 {% endif %}
 <article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     {{ banner(invite, full=true) }}
-    {% for a in announcements | reverse %}
-    <aside class="announcement{% if a.new %} comment-new{% endif %}">
-        <p class="comment-meta"><strong>📌 From {% if a.mine %}you{% else %}{{ a.author }}{% endif %}</strong>
-            <span class="{{ cls.muted }}">· {{ a.submitted }}</span>{% if a.edited %} <span class="{{ cls.muted }}">(edited {{ a.edited }})</span>{% endif %}{% if a.new %} <mark>New</mark>{% endif %}</p>
-        <p class="comment-content">{{ a.content }}</p>
-    </aside>
-    {% endfor %}
+    {% if announcements.count %}
+    <p class="announcement-links">📌 {% if announcements.count == 1 %}An announcement{% else %}{{ announcements.count }} announcements{% endif %}:
+        <a href="#comment-{{ announcements.latest }}">Jump to the latest announcement</a>{% if announcements.count > 1 %} ·
+        <a href="/events/{{ invite.id }}/announcements">See all of them</a>{% endif %}</p>
+    {% endif %}
     <p class="event-hosts">Hosted by {{ invite.hosts }}</p>
     {% if invite.is_host and not invite.over %}
     {% if invite.cancelled %}
@@ -198,18 +196,28 @@
         {% if invite.is_host %}
         <label>
             <input type="checkbox" class="{{ cls.checkbox }}" name="announce" />
-            <span>Announcement: pin it to the top of the party and email it to everyone invited</span>
+            <span>Announcement: mark it out among the comments, link to it from the top of the party, and email
+                it to everyone invited</span>
         </label>
         {% endif %}
         <button type="submit" class="{{ cls.button }}">Post comment</button>
         {% endif %}
     </form>
+    {% if deleted %}
+    <form method="post" action="/events/{{ invite.id }}/comments/{{ deleted }}/restore" class="comment-deleted-note" role="status">
+        <p>✓ Deleted.
+            <button type="submit" class="{{ cls.button_secondary or cls.button }}">Undo</button></p>
+    </form>
+    {% endif %}
     {% for comment in comments %}
     {% if folded and loop.index0 == shown %}
     <details class="comments-older">
         <summary>Show {{ folded }} older {{ "comment" if folded == 1 else "comments" }}</summary>
     {% endif %}
-    <div id="comment-{{ comment.id }}" class="comment{% if comment.reply %} comment-reply{% endif %}{% if comment.private %} comment-private{% endif %}{% if comment.announcement %} comment-announcement{% endif %}{% if comment.new %} comment-new{% endif %}">
+    <div id="comment-{{ comment.id }}" class="comment{% if comment.reply %} comment-reply{% endif %}{% if comment.private %} comment-private{% endif %}{% if comment.announcement %} comment-announcement{% endif %}{% if comment.new %} comment-new{% endif %}{% if comment.deleted %} comment-deleted{% endif %}">
+        {% if comment.deleted %}
+        <p class="comment-content {{ cls.muted }}"><em>Message deleted</em></p>
+        {% else %}
         <p class="comment-meta">
             {% if comment.reply %}<span class="comment-reply-mark">↳ </span>{% endif %}<strong>{% if comment.mine %}You{% else %}{{ comment.author }}{% endif %}</strong>{% if comment.reply %} replied{% endif %}
             <span class="{{ cls.muted }}">· {{ comment.submitted }}</span>
@@ -217,13 +225,16 @@
             {% if comment.new %}<mark>New</mark>{% endif %}
             {% if comment.id == posted %}<mark class="comment-posted" role="status">✓ Posted</mark>{% endif %}
             {% if comment.id == edited %}<mark class="comment-posted" role="status">✓ Saved</mark>{% endif %}
+            {% if comment.id == restored %}<mark class="comment-posted" role="status">✓ It's back</mark>{% endif %}
             {% if comment.edited %}<span class="{{ cls.muted }}">(edited {{ comment.edited }})</span>{% endif %}
             {% if comment.private %}
             {% if not comment.reply %}<mark>Private: only {{ comment.private_with }} and the hosts can see this</mark>{% endif %}
             {% endif %}
         </p>
         <p class="comment-content">{{ comment.content }}</p>
-        {% if comment.mine %}<p class="comment-edit-link"><a href="/events/{{ invite.id }}/comments/{{ comment.id }}/edit">Edit</a></p>{% endif %}
+        {% if comment.previous_announcement %}<p class="comment-previous-announcement"><a href="#comment-{{ comment.previous_announcement }}">← The announcement before this one</a></p>{% endif %}
+        {% if comment.mine %}<p class="comment-edit-link"><a href="/events/{{ invite.id }}/comments/{{ comment.id }}/edit">Edit or delete</a></p>{% endif %}
+        {% endif %}
         {#- One Reply per thread, after its last reply: replies answer the thread. -#}
         {% if loop.last or not loop.nextitem.reply %}
         <p class="comment-reply-link"><a href="/events/{{ invite.id }}?reply={{ comment.id }}#comment-form">Reply{% if comment.reply %} to this thread{% endif %}</a></p>
@@ -236,4 +247,23 @@
     </details>
     {% endif %}
 </section>
+{% endblock %}
+{% block scripts %}
+<script>
+    // A link to a comment in the folded "older comments" (an earlier
+    // announcement, say) opens the fold, so the comment is there to see.
+    (() => {
+        const reveal = () => {
+            const id = decodeURIComponent(location.hash.slice(1));
+            const target = id && document.getElementById(id);
+            const fold = target && target.closest("details");
+            if (fold && !fold.open) {
+                fold.open = true;
+                target.scrollIntoView();
+            }
+        };
+        addEventListener("hashchange", reveal);
+        reveal();
+    })();
+</script>
 {% endblock %}

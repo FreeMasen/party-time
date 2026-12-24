@@ -42,9 +42,10 @@ bringing what, and the talk about each party, in one place.
   still needed, or give it back. This is where "what are you bringing"
   goes, not the comments.
 - Comments, the only form on the page: newest conversation first, replies
-  under each in order. Reply to a comment, edit your own, or post
-  privately (only the hosts see it, and they can answer just you). Hosts
-  can make a comment an announcement: pinned, and emailed to everyone.
+  under each in order. Reply to a comment, edit or delete your own (with
+  an undo), or post privately (only the hosts see it, and they can answer
+  just you). Hosts can make a comment an announcement: marked out among
+  the comments, linked from the top of the party, and emailed to everyone.
 - "Since you last looked" sums up what's new.
 
 **Keeping up**
@@ -65,6 +66,17 @@ bringing what, and the talk about each party, in one place.
   passkeys (PARTY_PASSKEYS).
 
 ## 0.1.0-rc6 (unreleased)
+
+- Delete your own comments, from "Edit or delete". The party's page offers
+  Undo straight after. A deleted comment with replies stays as "Message
+  deleted", so the replies keep their place; without replies it's gone.
+  Deleted comments leave feeds, digests, calendars and "new" counts, and
+  `party-time comments` marks them.
+- Announcements sit among the comments, with an amber border, instead of in
+  boxes at the top of the party. The top links to the latest ("Jump to the
+  latest announcement") and, when there are more, to a page of all of them;
+  each announcement links to the one before it. Links into folded older
+  comments open them.
 
 - A host inviting someone who's already invited sends the invitation again
   ("Still invited: …") if they haven't answered and the last one went out

@@ -66,6 +66,15 @@ pub fn router(state: AppState) -> Router {
             "/events/{id}/comments/{comment}/edit",
             get(edit_comment_page).post(edit_comment),
         )
+        .route(
+            "/events/{id}/comments/{comment}/delete",
+            post(delete_comment),
+        )
+        .route(
+            "/events/{id}/comments/{comment}/restore",
+            post(restore_comment),
+        )
+        .route("/events/{id}/announcements", get(announcements_page))
         .route("/events/{id}/bring", get(bring_page).post(bring_add))
         .route("/events/{id}/bring/{item}", post(bring_change))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
@@ -1584,6 +1593,10 @@ struct SavedQuery {
     posted: Option<i64>,
     /// The comment they just edited, marked as saved.
     edited: Option<i64>,
+    /// The comment they just deleted, with a button to undo it.
+    deleted: Option<i64>,
+    /// The comment they just brought back.
+    restored: Option<i64>,
 }
 
 /// The notice at the top of a changed event.
@@ -1782,6 +1795,10 @@ struct CommentView {
     new: bool,
     /// "Mar 3 at 2:05 PM" if its author edited it.
     edited: String,
+    /// Deleted by its author, but kept (without its words) for its replies.
+    deleted: bool,
+    /// For an announcement: the one before it, if any.
+    previous_announcement: Option<i64>,
 }
 
 fn invite_views(
@@ -1853,8 +1870,10 @@ impl CommentView {
             } else {
                 starter_name
             },
-            new: c.guest_id != viewer_id && since.is_some_and(|s| c.created_at > s),
+            new: c.guest_id != viewer_id && !c.deleted && since.is_some_and(|s| c.created_at > s),
             announcement: c.announcement,
+            deleted: c.deleted,
+            previous_announcement: None,
             mine: c.guest_id == viewer_id,
             submitted: c
                 .created_at
@@ -2551,6 +2570,19 @@ async fn event_page(
     });
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
+    // A deleted comment is gone, unless replies still hang off it: then
+    // it keeps the thread's place, without its words.
+    let mut comments = comments;
+    let answered: std::collections::HashSet<i64> = comments
+        .iter()
+        .filter(|c| !c.deleted)
+        .filter_map(|c| c.parent_id)
+        .collect();
+    comments.retain(|c| !c.deleted || (c.parent_id.is_none() && answered.contains(&c.id)));
+    for c in comments.iter_mut().filter(|c| c.deleted) {
+        c.content.clear();
+        c.announcement = false;
+    }
     let whats_new = since.map(|since| {
         WhatsNew::new(
             since,
@@ -2584,7 +2616,22 @@ async fn event_page(
         .into_iter()
         .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
         .collect();
-    let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
+    // Announcements sit among the comments, each linking to the one before
+    // it; the top of the page jumps to the latest, or lists them all.
+    let mut comments = comments;
+    let mut announced: Vec<i64> = comments
+        .iter()
+        .filter(|c| c.announcement)
+        .map(|c| c.id)
+        .collect();
+    announced.sort_unstable();
+    for c in comments.iter_mut().filter(|c| c.announcement) {
+        c.previous_announcement = announced.iter().rev().find(|&&a| a < c.id).copied();
+    }
+    let announcements = minijinja::context! {
+        count => announced.len(),
+        latest => announced.last(),
+    };
     // "Read them" goes straight to the first new comment down the page,
     // not to the comment form above them all.
     let first_new = comments.iter().find(|c| c.new).map(|c| c.id);
@@ -2634,7 +2681,9 @@ async fn event_page(
             guest => Serde(&guest),
             invite => Serde(InviteView { just_saved: q.saved == Some(event_id), ..InviteView::new(invite, &guest.name, now.datetime(), &changes, &state) }),
             description_html => minijinja::Value::from_safe_string(description_html),
-            announcements => Serde(&announcements),
+            announcements => announcements,
+            deleted => q.deleted,
+            restored => q.restored,
             folded => folded,
             shown => shown,
             comments => Serde(&comments),
@@ -2757,7 +2806,7 @@ impl WhatsNew {
         }
         let comments = comments
             .iter()
-            .filter(|c| c.guest_id != viewer && c.created_at > since)
+            .filter(|c| c.guest_id != viewer && !c.deleted && c.created_at > since)
             .count();
         if comments > 0 {
             what.push(count_of(comments, "new comment"));
@@ -4135,7 +4184,7 @@ struct CommentForm {
     /// An HTML checkbox: present (as "on") when ticked, absent otherwise.
     #[serde(default)]
     private: Option<String>,
-    /// Hosts only: pin it to the top and email it to the guests.
+    /// Hosts only: mark it out as an announcement and email it to the guests.
     #[serde(default)]
     announce: Option<String>,
     /// A reply: the comment it answers (from `?reply=`); empty for none.
@@ -4179,7 +4228,7 @@ async fn edit_comment_page(
         "event_form.html",
         minijinja::context! {
             page => "edit_comment",
-            heading => if comment.announcement { "Edit your announcement" } else { "Edit your comment" },
+            heading => if comment.announcement { "Edit or delete your announcement" } else { "Edit or delete your comment" },
             guest => Serde(&guest),
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
             comment => minijinja::context! {
@@ -4227,6 +4276,97 @@ async fn edit_comment(
         event_id,
         &format!("?edited={comment_id}#comment-{comment_id}"),
     ))
+}
+
+/// "Delete" on one of your own comments. It's only marked deleted, so the
+/// party page can offer to undo it.
+async fn delete_comment(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, comment_id)): Path<(i64, i64)>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let (guest_id, now) = (guest.id, crate::clock::now());
+    let done = state
+        .db(move |c| data::delete_comment(c, event_id, comment_id, guest_id, now))
+        .await?;
+    if !done {
+        return Ok(ErrorPage::not_found().into_response());
+    }
+    tracing::info!("guest {guest_id} deleted comment {comment_id}");
+    Ok(back_to_event_page(
+        event_id,
+        &format!("?deleted={comment_id}#comments"),
+    ))
+}
+
+/// "Undo" after deleting a comment: it's back as it was.
+async fn restore_comment(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, comment_id)): Path<(i64, i64)>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let done = state
+        .db(move |c| data::restore_comment(c, event_id, comment_id, guest_id))
+        .await?;
+    if !done {
+        return Ok(ErrorPage::not_found().into_response());
+    }
+    Ok(back_to_event_page(
+        event_id,
+        &format!("?restored={comment_id}#comment-{comment_id}"),
+    ))
+}
+
+/// Every announcement on a party, newest first.
+async fn announcements_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let found = state
+        .db(move |c| {
+            let Some(invite) = data::guest_invitation(c, guest_id, event_id)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                invite,
+                data::banner_changes(c, &[event_id])?,
+                data::announcements(c, &[event_id])?,
+            )))
+        })
+        .await?;
+    let Some((invite, changes, announcements)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let no_threads = HashMap::new();
+    let announcements: Vec<CommentView> = announcements
+        .into_iter()
+        .rev()
+        .map(|c| CommentView::new(c, guest_id, &state.tz, None, &no_threads))
+        .collect();
+    let now = state.now();
+    render(
+        &state,
+        "event_form.html",
+        minijinja::context! {
+            page => "announcements",
+            heading => "Announcements",
+            guest => Serde(&guest),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
+            announcements => Serde(announcements),
+        },
+    )
 }
 
 /// Nothing lives at the comments' own address: someone who opens it (a

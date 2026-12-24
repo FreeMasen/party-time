@@ -161,13 +161,16 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMP;
 UPDATE guests SET email_invites = false, email_changes = false, email_reminders = false, email_requests = false,
     email_notifications = true WHERE email_notifications = false;
 
--- A host's comment can be an announcement: pinned at the top of the party
--- and emailed to the guests.
+-- A host's comment can be an announcement: marked out among the comments,
+-- linked from the top of the party, and emailed to the guests.
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS announcement BOOLEAN DEFAULT false;
 -- A reply: the comment that starts its thread (threads are one level deep).
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS parent_id BIGINT;
 -- When its author last edited it (NULL: never).
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;
+-- When its author deleted it (UTC), which they can undo. A deleted
+-- comment with replies still holds its thread's place, without its words.
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;
 -- A note to the hosts with an RSVP ('no nuts, please'); only hosts see it.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 -- Keep my answer private: other guests don't see my name among who's going.
@@ -1692,19 +1695,22 @@ pub struct Comment {
     /// Visible only to the author, the hosts and (in a reply) whoever
     /// started the thread.
     pub private: bool,
-    /// A host's announcement, pinned at the top of the party.
+    /// A host's announcement: marked out among the comments, and emailed.
     pub announcement: bool,
     /// A reply: the comment that starts its thread.
     pub parent_id: Option<i64>,
     /// When its author last edited it.
     pub edited_at: Option<Timestamp>,
+    /// Its author deleted it (and can undo that).
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 fn comment_select() -> String {
     format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
                 c.content, c.private, coalesce(c.announcement, false), c.parent_id, \
-                strftime(c.edited_at, {SQL_ISO}) \
+                strftime(c.edited_at, {SQL_ISO}), c.deleted_at IS NOT NULL \
          FROM comments c JOIN guests g ON g.id = c.guest_id"
     )
 }
@@ -1732,6 +1738,7 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
         edited_at: parse_datetime(r, 9)?
             .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
             .map(|z| z.timestamp()),
+        deleted: r.get(10)?,
     })
 }
 
@@ -1746,19 +1753,53 @@ pub fn edit_comment(
     now: Timestamp,
 ) -> anyhow::Result<bool> {
     Ok(c.execute(
-        "UPDATE comments SET content = ?, edited_at = CAST(? AS TIMESTAMP) WHERE id = ? AND guest_id = ?",
+        "UPDATE comments SET content = ?, edited_at = CAST(? AS TIMESTAMP) \
+         WHERE id = ? AND guest_id = ? AND deleted_at IS NULL",
         params![content, utc_civil(now).to_string(), comment_id, guest_id],
     )? == 1)
 }
 
-/// One of the guest's own comments, to edit.
+/// Deletes one of the guest's own comments on `event_id`, so that it can be
+/// undone (`restore_comment`). False if it isn't theirs, or is already gone.
+pub fn delete_comment(
+    c: &Connection,
+    event_id: i64,
+    comment_id: i64,
+    guest_id: i64,
+    now: Timestamp,
+) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE comments SET deleted_at = CAST(? AS TIMESTAMP) \
+         WHERE id = ? AND event_id = ? AND guest_id = ? AND deleted_at IS NULL",
+        params![utc_civil(now).to_string(), comment_id, event_id, guest_id],
+    )? == 1)
+}
+
+/// Undoes `delete_comment`. False if it isn't theirs, or isn't deleted.
+pub fn restore_comment(
+    c: &Connection,
+    event_id: i64,
+    comment_id: i64,
+    guest_id: i64,
+) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE comments SET deleted_at = NULL \
+         WHERE id = ? AND event_id = ? AND guest_id = ? AND deleted_at IS NOT NULL",
+        params![comment_id, event_id, guest_id],
+    )? == 1)
+}
+
+/// One of the guest's own comments (not deleted), to edit.
 pub fn own_comment(
     c: &Connection,
     comment_id: i64,
     guest_id: i64,
 ) -> anyhow::Result<Option<Comment>> {
     Ok(c.query_row(
-        &format!("{} WHERE c.id = ? AND c.guest_id = ?", comment_select()),
+        &format!(
+            "{} WHERE c.id = ? AND c.guest_id = ? AND c.deleted_at IS NULL",
+            comment_select()
+        ),
         [comment_id, guest_id],
         comment_from_row,
     )
@@ -1858,7 +1899,8 @@ pub fn announcements(c: &Connection, event_ids: &[i64]) -> anyhow::Result<Vec<Co
     }
     let placeholders = vec!["?"; event_ids.len()].join(", ");
     let mut stmt = c.prepare(&format!(
-        "{} WHERE c.event_id IN ({placeholders}) AND coalesce(c.announcement, false) ORDER BY c.created_at, c.id",
+        "{} WHERE c.event_id IN ({placeholders}) AND coalesce(c.announcement, false) AND c.deleted_at IS NULL \
+         ORDER BY c.created_at, c.id",
         comment_select()
     ))?;
     let rows = stmt.query_map(duckdb::params_from_iter(event_ids.iter()), comment_from_row)?;
@@ -2022,7 +2064,7 @@ pub fn unseen(
     let mut stmt = c.prepare(&format!(
         "SELECT i.event_id, \
             (SELECT count(*) FROM comments cm WHERE cm.event_id = i.event_id AND cm.guest_id <> i.guest_id \
-               AND cm.created_at > coalesce(i.seen_at, TIMESTAMP '1970-01-01') \
+               AND cm.deleted_at IS NULL AND cm.created_at > coalesce(i.seen_at, TIMESTAMP '1970-01-01') \
                AND (NOT cm.private OR coalesce(i.host, false) \
                     OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id))), \
             i.seen_at IS NOT NULL AND EXISTS (SELECT 1 FROM event_changes ch WHERE ch.event_id = i.event_id \
@@ -2844,7 +2886,7 @@ pub fn take_due_digests(
                 "SELECT e.id, e.title, a.name, cm.content, cm.private \
                  FROM comments cm JOIN events e ON e.id = cm.event_id JOIN guests a ON a.id = cm.guest_id \
                  JOIN invitations i ON i.event_id = cm.event_id AND i.guest_id = ? \
-                 WHERE cm.created_at > CAST(? AS TIMESTAMP) AND cm.guest_id <> ? \
+                 WHERE cm.created_at > CAST(? AS TIMESTAMP) AND cm.guest_id <> ? AND cm.deleted_at IS NULL \
                    AND (NOT cm.private OR coalesce(i.host, false) \
                         OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id)) \
                  ORDER BY e.starts_at, e.id, cm.created_at, cm.id",
@@ -4125,12 +4167,12 @@ pub fn feed_comments(
     let mut stmt = c.prepare(&format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
                 c.content, c.private, coalesce(c.announcement, false), c.parent_id, \
-                strftime(c.edited_at, {SQL_ISO}), e.title \
+                strftime(c.edited_at, {SQL_ISO}), c.deleted_at IS NOT NULL, e.title \
          FROM comments c \
          JOIN guests g ON g.id = c.guest_id \
          JOIN events e ON e.id = c.event_id \
          WHERE c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
-           AND c.guest_id <> ? \
+           AND c.guest_id <> ? AND c.deleted_at IS NULL \
            AND (NOT c.private \
                 OR EXISTS (SELECT 1 FROM comments root WHERE root.id = c.parent_id AND root.guest_id = ?) \
                 OR EXISTS (SELECT 1 FROM invitations h \
@@ -4142,7 +4184,7 @@ pub fn feed_comments(
         |r| {
             Ok(FeedComment {
                 comment: comment_from_row(r)?,
-                event_title: r.get(10)?,
+                event_title: r.get(11)?,
             })
         },
     )?;
@@ -5793,6 +5835,78 @@ mod notification_tests {
         assert!(mine.private, "still private");
         assert!(mine.edited_at.is_some());
         assert!(own_comment(&c, id, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_the_author_deletes_a_comment_and_can_undo_it() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let CommentAdded::Added { id, .. } = add_comment(
+            &mut c,
+            ev,
+            2,
+            NewComment {
+                content: "Bringing chips",
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(
+            !delete_comment(&c, ev, id, 1, now()).unwrap(),
+            "not even a host deletes someone else's"
+        );
+        assert!(
+            !delete_comment(&c, ev + 1, id, 2, now()).unwrap(),
+            "only on its party"
+        );
+        assert!(delete_comment(&c, ev, id, 2, now()).unwrap());
+        assert!(
+            !delete_comment(&c, ev, id, 2, now()).unwrap(),
+            "already gone"
+        );
+        // Still there for the page (to hold its replies' place), marked.
+        let seen = comments_visible_to(&mut c, 1, &[ev]).unwrap();
+        assert!(seen.iter().any(|x| x.id == id && x.deleted));
+        // Gone from the feed, unread counts and editing.
+        assert!(feed_comments(&mut c, 1, 50).unwrap().is_empty());
+        assert_eq!(unseen(&c, 1, &[ev]).unwrap()[&ev].0, 0);
+        assert!(own_comment(&c, id, 2).unwrap().is_none());
+        assert!(!edit_comment(&c, id, 2, "Changed", now()).unwrap());
+        // Undo: back as it was.
+        assert!(!restore_comment(&c, ev, id, 1).unwrap(), "only its author");
+        assert!(restore_comment(&c, ev, id, 2).unwrap());
+        assert!(!restore_comment(&c, ev, id, 2).unwrap(), "not deleted now");
+        let back = own_comment(&c, id, 2).unwrap().unwrap();
+        assert_eq!(
+            (back.content.as_str(), back.deleted),
+            ("Bringing chips", false)
+        );
+        assert_eq!(feed_comments(&mut c, 1, 50).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_announcement_leaves_the_calendar() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let CommentAdded::Added { id, announcement } = add_comment(
+            &mut c,
+            ev,
+            1,
+            NewComment {
+                content: "Moved inside: rain",
+                announce: true,
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(announcement);
+        assert_eq!(announcements(&c, &[ev]).unwrap().len(), 1);
+        assert!(delete_comment(&c, ev, id, 1, now()).unwrap());
+        assert!(announcements(&c, &[ev]).unwrap().is_empty());
     }
 
     fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {

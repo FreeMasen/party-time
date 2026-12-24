@@ -1318,7 +1318,15 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             } in comments
             {
                 let private = if c.private { "  [private]" } else { "" };
-                println!("{submitted}  {} (guest {}){private}", c.author, c.guest_id);
+                let deleted = if c.deleted {
+                    "  [deleted by its author]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{submitted}  {} (guest {}){private}{deleted}",
+                    c.author, c.guest_id
+                );
                 for line in c.content.lines() {
                     println!("    {line}");
                 }

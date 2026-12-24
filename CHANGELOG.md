@@ -28,7 +28,8 @@ bringing what, and the talk about each party, in one place.
   (`Name <email>`), with an optional note for the invitation email, or invite
   everyone from another party they hosted. With email on, invitations go out
   by email by themselves; without it, the page gives each new person's link
-  to send.
+  to send. Inviting someone again who hasn't answered, 3 days or more after
+  their last invitation, sends it again.
 - Guests can ask the host to invite someone; hosts invite or decline.
 - Who's coming: names of who's going (unless they keep their answer private),
   counts of maybe and can't make it, and a guest list download for hosts.
@@ -64,6 +65,12 @@ bringing what, and the talk about each party, in one place.
   passkeys (PARTY_PASSKEYS).
 
 ## 0.1.0-rc6 (unreleased)
+
+- A host inviting someone who's already invited sends the invitation again
+  ("Still invited: …") if they haven't answered and the last one went out
+  3 days ago or more, in case it never reached them. Sooner than that, or
+  once they've answered, it's still "Already invited", and the page now
+  says when inviting again would resend.
 
 ## 0.1.0-rc5
 

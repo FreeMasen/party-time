@@ -3048,10 +3048,10 @@ async fn invite_requested(
             );
         }
     };
-    let now = state.now().datetime();
+    let (now, resend) = (state.now().datetime(), state.mailer.is_some());
     let outcome = state
         .db(move |c| {
-            let outcome = data::host_invite(c, event_id, guest_id, &rows, now)?;
+            let outcome = data::host_invite(c, event_id, guest_id, &rows, now, resend)?;
             let request = match &outcome {
                 data::HostInviteOutcome::Done(_) => {
                     data::resolve_invite_request(c, event_id, request_id, "invited")?
@@ -3067,12 +3067,7 @@ async fn invite_requested(
             tracing::info!(
                 "guest {guest_id} invited someone a guest asked for, to event {event_id}"
             );
-            let newly: Vec<i64> = done
-                .iter()
-                .filter(|d| !d.already_invited)
-                .map(|d| d.guest.id)
-                .collect();
-            crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), None);
+            send_invitations(&state, event_id, &done, &guest.name, None);
             if let Some(request) = request {
                 crate::notify::request_invited(&state, request, guest.name.clone());
             }
@@ -3321,9 +3316,9 @@ async fn host_invite(
             );
         }
     };
-    let now = state.now().datetime();
+    let (now, resend) = (state.now().datetime(), state.mailer.is_some());
     let outcome = state
-        .db(move |c| data::host_invite(c, event_id, guest_id, &rows, now))
+        .db(move |c| data::host_invite(c, event_id, guest_id, &rows, now, resend))
         .await?;
     let done = match outcome {
         data::HostInviteOutcome::Done(done) => done,
@@ -3356,19 +3351,25 @@ async fn host_invite(
         "guest {guest_id} invited {} people to event {event_id}",
         done.len()
     );
-    let newly: Vec<i64> = done
-        .iter()
-        .filter(|d| !d.already_invited)
-        .map(|d| d.guest.id)
-        .collect();
-    crate::notify::invited(
-        &state,
-        event_id,
-        newly,
-        Some(guest.name.clone()),
-        note(&form.message),
-    );
+    send_invitations(&state, event_id, &done, &guest.name, note(&form.message));
     invite_result(&state, event_id, &title, "", "", None, done)
+}
+
+/// Emails the invitation to those just invited, and again to those a host
+/// invited again who hadn't answered (`data::RESEND_AFTER`).
+fn send_invitations(
+    state: &AppState,
+    event_id: i64,
+    done: &[data::HostInvited],
+    host: &str,
+    note: Option<String>,
+) {
+    let ids = |f: fn(&data::HostInvited) -> bool| {
+        done.iter().filter(|d| f(d)).map(|d| d.guest.id).collect()
+    };
+    let (newly, again): (Vec<i64>, Vec<i64>) = (ids(|d| !d.already_invited), ids(|d| d.resent));
+    crate::notify::invited(state, event_id, newly, Some(host.to_string()), note.clone());
+    crate::notify::invited_again(state, event_id, again, Some(host.to_string()), note);
 }
 
 /// A host's optional note for invitation emails: None when blank.
@@ -3406,13 +3407,14 @@ async fn host_invite_from(
         return Ok(ErrorPage::not_found().into_response());
     };
     let title = invite.event.title.clone();
-    let (from, only_yes, now) = (
+    let (from, only_yes, now, resend) = (
         form.from_event,
         form.only_yes.is_some(),
         state.now().datetime(),
+        state.mailer.is_some(),
     );
     let outcome = state
-        .db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now))
+        .db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now, resend))
         .await?;
     let done = match outcome {
         data::HostInviteOutcome::Done(done) => done,
@@ -3448,18 +3450,7 @@ async fn host_invite_from(
         "guest {guest_id} invited {} people to event {event_id} from event {from}",
         done.len()
     );
-    let newly: Vec<i64> = done
-        .iter()
-        .filter(|d| !d.already_invited)
-        .map(|d| d.guest.id)
-        .collect();
-    crate::notify::invited(
-        &state,
-        event_id,
-        newly,
-        Some(guest.name.clone()),
-        note(&form.message),
-    );
+    send_invitations(&state, event_id, &done, &guest.name, note(&form.message));
     invite_result(&state, event_id, &title, "", "", None, done)
 }
 
@@ -3487,9 +3478,14 @@ fn invite_result(
         .filter(|d| !d.created && !d.already_invited)
         .map(|d| row(d, false))
         .collect();
+    let resent: Vec<_> = done
+        .iter()
+        .filter(|d| d.resent)
+        .map(|d| row(d, false))
+        .collect();
     let already: Vec<_> = done
         .iter()
-        .filter(|d| d.already_invited)
+        .filter(|d| d.already_invited && !d.resent)
         .map(|d| row(d, false))
         .collect();
     let failed = error.is_some();
@@ -3505,6 +3501,8 @@ fn invite_result(
             created => Serde(created),
             invited => Serde(invited),
             already => Serde(already),
+            resent => Serde(resent),
+            resend_after => data::RESEND_AFTER_TEXT,
             max_invites => MAX_INVITES_AT_ONCE,
             // Invitations go out by email: say so, so hosts don't send their own.
             emailing => state.mailer.is_some(),

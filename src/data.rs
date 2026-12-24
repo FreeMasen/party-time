@@ -196,6 +196,9 @@ CREATE TABLE IF NOT EXISTS bring_items (
 );
 -- When the day-before reminder went out (UTC). Cleared when the time moves.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP;
+-- When a host last sent the invitation again (UTC): inviting someone who
+-- hasn't answered, a while after the last one went out (RESEND_AFTER).
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS resent_at TIMESTAMP;
 
 -- A guest asking an event's hosts to invite someone (who'd get their own
 -- invitation, unlike a plus-one). `outcome` is NULL while pending, then
@@ -1052,6 +1055,34 @@ pub struct HostInvited {
     /// A new guest made for this invitation: the host sends them their link.
     pub created: bool,
     pub already_invited: bool,
+    /// Already invited, but they hadn't answered and the last invitation
+    /// went out `RESEND_AFTER` ago or more, so it goes out again.
+    pub resent: bool,
+}
+
+/// How long after an invitation went out a host inviting the same person
+/// again sends it again, if they haven't answered. Sooner, it's taken for
+/// a slip, so resubmitting a list doesn't email everyone twice.
+pub const RESEND_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_hours(3 * 24);
+pub const RESEND_AFTER_TEXT: &str = "3 days";
+
+/// For a guest who was already invited: sends the invitation again (notes
+/// it, for the caller to email) if they haven't answered, aren't a host,
+/// get invitation emails, and the last one went out `RESEND_AFTER` ago.
+fn resend_if_due(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<bool> {
+    let now = crate::clock::now();
+    let due = utc_civil(now.checked_sub(RESEND_AFTER)?).to_string();
+    let updated = c.execute(
+        &format!(
+            "UPDATE invitations SET resent_at = CAST(? AS TIMESTAMP) \
+             WHERE event_id = ? AND guest_id = ? AND response IS NULL AND NOT coalesce(host, false) \
+               AND coalesce(resent_at, invited_at, TIMESTAMP '1970-01-01') <= CAST(? AS TIMESTAMP) \
+               AND guest_id IN (SELECT g.id FROM guests g WHERE g.email IS NOT NULL AND {})",
+            EmailKind::Invites.column()
+        ),
+        params![utc_civil(now).to_string(), event_id, guest_id, due],
+    )?;
+    Ok(updated > 0)
 }
 
 pub enum HostInviteOutcome {
@@ -1068,12 +1099,16 @@ pub enum HostInviteOutcome {
 /// Invites people to an event on behalf of one of its hosts, matching them
 /// by email (case-insensitively) and creating guests for new emails. All
 /// or nothing.
+///
+/// With `resend` (the site sends email), someone already invited who
+/// hasn't answered gets the invitation again (see `RESEND_AFTER`).
 pub fn host_invite(
     c: &mut Connection,
     event_id: i64,
     host_id: i64,
     rows: &[HostInviteRow],
     now: DateTime,
+    resend: bool,
 ) -> anyhow::Result<HostInviteOutcome> {
     let t = c.transaction()?;
     let state: Option<(bool, bool, bool)> = t
@@ -1136,10 +1171,12 @@ pub fn host_invite(
                 host_id
             ],
         )?;
+        let resent = inserted == 0 && resend && resend_if_due(&t, event_id, guest.id)?;
         done.push(HostInvited {
             guest,
             created,
             already_invited: inserted == 0,
+            resent,
         });
     }
     t.commit()?;
@@ -1191,6 +1228,7 @@ pub fn host_invite_from(
     from_event: i64,
     only_yes: bool,
     now: DateTime,
+    resend: bool,
 ) -> anyhow::Result<HostInviteOutcome> {
     let hosted: bool = c.query_row(
         "SELECT count(*) > 0 FROM invitations WHERE event_id = ? AND guest_id = ? AND coalesce(host, false)",
@@ -1208,7 +1246,7 @@ pub fn host_invite_from(
         stmt.query_map(params![from_event, only_yes], |r| r.get(0))?
             .collect::<Result<_, _>>()?
     };
-    host_invite_ids(c, event_id, host_id, &ids, now)
+    host_invite_ids(c, event_id, host_id, &ids, now, resend)
 }
 
 /// Invites existing guests by ID on behalf of one of the event's hosts.
@@ -1218,6 +1256,7 @@ fn host_invite_ids(
     host_id: i64,
     ids: &[i64],
     now: DateTime,
+    resend: bool,
 ) -> anyhow::Result<HostInviteOutcome> {
     let t = c.transaction()?;
     let state: Option<(bool, bool, bool)> = t
@@ -1251,10 +1290,12 @@ fn host_invite_ids(
                 host_id
             ],
         )?;
+        let resent = inserted == 0 && resend && resend_if_due(&t, event_id, guest.id)?;
         done.push(HostInvited {
             guest,
             created: false,
             already_invited: inserted == 0,
+            resent,
         });
     }
     t.commit()?;
@@ -5355,11 +5396,11 @@ mod notification_tests {
             (1, ev, 2)
         );
         assert!(matches!(
-            host_invite_from(&mut c, picnic.id, 2, ev, false, at).unwrap(),
+            host_invite_from(&mut c, picnic.id, 2, ev, false, at, false).unwrap(),
             HostInviteOutcome::NotHost
         ));
         let HostInviteOutcome::Done(done) =
-            host_invite_from(&mut c, picnic.id, 1, ev, true, at).unwrap()
+            host_invite_from(&mut c, picnic.id, 1, ev, true, at, false).unwrap()
         else {
             panic!()
         };
@@ -5375,6 +5416,78 @@ mod notification_tests {
             1,
             "Sam's left"
         );
+    }
+
+    #[test]
+    fn inviting_someone_again_resends_if_they_havent_answered_in_a_while() {
+        let (mut c, ev) = db("2099-05-15T18:00", 0);
+        c.execute(
+            "UPDATE invitations SET response = NULL WHERE guest_id = 2",
+            [],
+        )
+        .unwrap();
+        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
+        let ben = HostInviteRow {
+            line: 1,
+            name: None,
+            email: "ben@example.test".into(),
+        };
+        let again = |c: &mut Connection, resend: bool| {
+            let HostInviteOutcome::Done(done) =
+                host_invite(c, ev, 1, std::slice::from_ref(&ben), at, resend).unwrap()
+            else {
+                panic!()
+            };
+            (done[0].already_invited, done[0].resent)
+        };
+        let sql = |c: &Connection, q: &str| c.execute(q, []).unwrap();
+        assert_eq!(again(&mut c, true), (true, false), "invited just now");
+        sql(
+            &c,
+            "UPDATE invitations SET invited_at = invited_at - INTERVAL 4 DAY WHERE guest_id = 2",
+        );
+        assert_eq!(
+            again(&mut c, false),
+            (true, false),
+            "the site doesn't email"
+        );
+        assert_eq!(again(&mut c, true), (true, true), "4 days on, no answer");
+        assert_eq!(again(&mut c, true), (true, false), "sent again just now");
+        sql(
+            &c,
+            "UPDATE invitations SET resent_at = resent_at - INTERVAL 4 DAY WHERE guest_id = 2",
+        );
+        sql(&c, "UPDATE guests SET email_invites = false WHERE id = 2");
+        assert_eq!(again(&mut c, true), (true, false), "invitation emails off");
+        sql(&c, "UPDATE guests SET email_invites = true WHERE id = 2");
+        sql(
+            &c,
+            "UPDATE invitations SET response = 'no' WHERE guest_id = 2",
+        );
+        assert_eq!(again(&mut c, true), (true, false), "they answered");
+        sql(
+            &c,
+            "UPDATE invitations SET response = NULL WHERE guest_id = 2",
+        );
+        assert_eq!(
+            again(&mut c, true),
+            (true, true),
+            "4 days after the last resend"
+        );
+        let ines = HostInviteRow {
+            line: 1,
+            name: None,
+            email: "ines@example.test".into(),
+        };
+        sql(
+            &c,
+            "UPDATE invitations SET invited_at = invited_at - INTERVAL 4 DAY WHERE guest_id = 1",
+        );
+        let HostInviteOutcome::Done(done) = host_invite(&mut c, ev, 1, &[ines], at, true).unwrap()
+        else {
+            panic!()
+        };
+        assert!(!done[0].resent, "a host isn't sent their own invitation");
     }
 
     #[test]

@@ -91,6 +91,29 @@ pub fn invited(
     by: Option<String>,
     note: Option<String>,
 ) {
+    invitation(state, event_id, guest_ids, by, note, false);
+}
+
+/// The invitation again, for guests a host invited again who hadn't
+/// answered (`data::RESEND_AFTER`): the first may never have reached them.
+pub fn invited_again(
+    state: &AppState,
+    event_id: i64,
+    guest_ids: Vec<i64>,
+    by: Option<String>,
+    note: Option<String>,
+) {
+    invitation(state, event_id, guest_ids, by, note, true);
+}
+
+fn invitation(
+    state: &AppState,
+    event_id: i64,
+    guest_ids: Vec<i64>,
+    by: Option<String>,
+    note: Option<String>,
+    again: bool,
+) {
     if state.mailer.is_none() || guest_ids.is_empty() {
         return;
     }
@@ -123,10 +146,19 @@ pub fn invited(
             .filter(|r| !r.is_host)
             .map(|r| Mail {
                 to: r.guest.email.clone().unwrap_or_default(),
-                subject: format!("You're invited: {}", event.title),
+                subject: if again {
+                    format!("Still invited: {}", event.title)
+                } else {
+                    format!("You're invited: {}", event.title)
+                },
                 body: format!(
-                    "Hi {name},\n\n{who} invited you to {title}.\n\n{note}{details}\n{link}\n{footer}",
+                    "Hi {name},\n\n{who} invited you to {title}{again}.\n\n{note}{details}\n{link}\n{footer}",
                     name = r.guest.name,
+                    again = if again {
+                        ", and is sending the invitation again in case the first one didn't reach you"
+                    } else {
+                        ""
+                    },
                     title = event.title,
                     details = details(&event),
                     link = link(&state, &r.guest, event.id),

@@ -43,8 +43,8 @@ pub struct AppState {
     /// Who passkeys are for, when they're on (`PARTY_PASSKEYS`).
     pub passkeys: Option<Arc<crate::passkey::RelyingParty>>,
     /// The site's key for browser notifications, when they're on
-    /// (`PARTY_PUSH`).
-    pub push: Option<Arc<crate::push::Vapid>>,
+    /// (`PARTY_PUSH`). Replaced live by `party-time push new-key`.
+    push: Option<Arc<RwLock<Arc<crate::push::Vapid>>>>,
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
     sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
@@ -110,7 +110,7 @@ impl AppState {
     /// Whether anything can reach guests: outgoing email, or browser
     /// notifications.
     pub fn notifies(&self) -> bool {
-        self.mailer.is_some() || self.push.is_some()
+        self.mailer.is_some() || self.push_on()
     }
 
     /// The site's host name
@@ -191,11 +191,44 @@ impl AppState {
                 k
             }
         };
-        self.push = Some(Arc::new(crate::push::Vapid::from_pkcs8(
-            &pkcs8,
-            &self.public_url,
-        )?));
+        let vapid = crate::push::Vapid::from_pkcs8(&pkcs8, &self.public_url)?;
+        self.push = Some(Arc::new(RwLock::new(Arc::new(vapid))));
         Ok(self)
+    }
+
+    /// The site's key for browser notifications; None when they're off.
+    pub fn push(&self) -> Option<Arc<crate::push::Vapid>> {
+        self.push.as_ref().map(|k| k.read().unwrap().clone())
+    }
+
+    /// Whether guests can turn on browser notifications.
+    pub fn push_on(&self) -> bool {
+        self.push.is_some()
+    }
+
+    /// Replaces the site's key for browser notifications, as after a
+    /// snapshot (which holds it) got out. Every subscription was made for
+    /// the old key and push services refuse them now, so they're dropped;
+    /// each browser gets a new one the next time its guest opens their
+    /// "Your link" page. Saved even with notifications off, for when
+    /// they're turned on. Returns how many subscriptions were dropped.
+    pub async fn new_push_key(&self) -> anyhow::Result<usize> {
+        let pkcs8 = crate::push::Vapid::generate()?;
+        let vapid = crate::push::Vapid::from_pkcs8(&pkcs8, &self.public_url)?;
+        let text = crate::passkey::b64url(&pkcs8);
+        let dropped = self
+            .db(move |c| {
+                let t = c.transaction()?;
+                data::set_setting(&t, crate::push::VAPID_KEY, &text)?;
+                let dropped = data::delete_all_push_subscriptions(&t)?;
+                t.commit()?;
+                Ok(dropped)
+            })
+            .await?;
+        if let Some(key) = &self.push {
+            *key.write().unwrap() = Arc::new(vapid);
+        }
+        Ok(dropped)
     }
 
     /// Lets guests ask to host parties from their page.

@@ -60,6 +60,19 @@ pub struct CssInfo {
     pub presets: Vec<(String, String)>,
 }
 
+/// Browser notifications, for `party-time push show` and `push new-key`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PushInfo {
+    /// Whether guests can turn them on (`PARTY_PUSH`).
+    pub on: bool,
+    /// Browsers with them on (signed in), and how many guests those are.
+    pub browsers: i64,
+    pub guests: i64,
+    /// After `new-key`: how many subscriptions the old key took with it.
+    #[serde(default)]
+    pub dropped: Option<usize>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NewGuest {
     pub name: String,
@@ -282,6 +295,8 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/restore", post(restore_event))
         .route("/events/{id}/comments", get(comments))
         .route("/css", get(get_css).post(set_css))
+        .route("/push", get(get_push))
+        .route("/push/new-key", post(new_push_key))
         .route("/snapshot", post(snapshot))
         .route("/events/{id}/hosts", post(add_host))
         .route("/events/{id}/hosts/remove", post(remove_host))
@@ -750,6 +765,28 @@ async fn set_css(
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     state.set_css(choice).await?;
     Ok(Json(css_info(&state)))
+}
+
+async fn push_info(state: &AppState, dropped: Option<usize>) -> anyhow::Result<PushInfo> {
+    let (browsers, guests) = state.db(|c| data::push_totals(c)).await?;
+    Ok(PushInfo {
+        on: state.push_on(),
+        browsers,
+        guests,
+        dropped,
+    })
+}
+
+async fn get_push(State(state): State<AppState>) -> Result<Json<PushInfo>, ApiError> {
+    Ok(Json(push_info(&state, None).await?))
+}
+
+/// Replaces the site's key for browser notifications (see
+/// `AppState::new_push_key`).
+async fn new_push_key(State(state): State<AppState>) -> Result<Json<PushInfo>, ApiError> {
+    let dropped = state.new_push_key().await?;
+    tracing::info!("new key for browser notifications; dropped {dropped} subscriptions");
+    Ok(Json(push_info(&state, Some(dropped)).await?))
 }
 
 async fn add_host(

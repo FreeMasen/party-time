@@ -994,7 +994,7 @@ async fn render_me(
             email_confirms => state.mailer.is_some(),
             ask_to_host => ask_enabled && !guest.can_create_events,
             notifications => Serde(notifications),
-            push_key => state.push.as_ref().map(|v| v.public_key()),
+            push_key => state.push().map(|v| v.public_key()),
             push_prefs => Serde(push_prefs),
             push_browsers => push_browsers,
             link_days => link_days,
@@ -1296,7 +1296,7 @@ async fn me_notifications(
         replies: form.replies.is_some(),
         digest: form.digest.unwrap_or_else(|| "off".into()),
     });
-    let push = (form.push.is_some() && state.push.is_some()).then(|| data::PushPrefs {
+    let push = (form.push.is_some() && state.push_on()).then(|| data::PushPrefs {
         invites: form.push_invites.is_some(),
         announcements: form.push_announcements.is_some(),
         changes: form.push_changes.is_some(),
@@ -1346,7 +1346,7 @@ async fn push_subscribe(
     jar: CookieJar,
     Json(body): Json<PushSubscriptionJson>,
 ) -> Result<Response, WebError> {
-    if state.push.is_none() {
+    if !state.push_on() {
         return Ok(push_error(
             StatusCode::NOT_FOUND,
             "Notifications are off on this site.",

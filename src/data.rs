@@ -3000,6 +3000,23 @@ pub fn delete_session_push_subscriptions(c: &Connection, session: &str) -> anyho
     Ok(())
 }
 
+/// Forgets every browser's subscription (after a new site key: see
+/// `AppState::new_push_key`). Returns how many there were.
+pub fn delete_all_push_subscriptions(c: &Connection) -> anyhow::Result<usize> {
+    Ok(c.execute("DELETE FROM push_subscriptions", [])?)
+}
+
+/// Browsers with notifications on (still signed in), and how many guests
+/// they belong to.
+pub fn push_totals(c: &Connection) -> anyhow::Result<(i64, i64)> {
+    Ok(c.query_row(
+        "SELECT count(*), count(DISTINCT ps.guest_id) FROM push_subscriptions ps \
+         JOIN sessions s ON s.token = ps.session",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
 /// How many browsers the guest has notifications on in (still signed in).
 pub fn push_browsers(c: &Connection, guest_id: i64) -> anyhow::Result<i64> {
     Ok(c.query_row(

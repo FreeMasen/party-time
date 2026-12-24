@@ -53,7 +53,7 @@ struct Push {
 /// Sends browser notifications to every browser each guest turned them on
 /// in, forgetting any a push service says are gone.
 fn push_later(state: &AppState, pushes: Vec<Push>) {
-    let Some(vapid) = state.push.clone() else {
+    let Some(vapid) = state.push() else {
         return;
     };
     if pushes.is_empty() {

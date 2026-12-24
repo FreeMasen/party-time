@@ -12,7 +12,7 @@ use party::{
         ChangeNote, CommentRow, CssInfo, EmailTest, EmailTestResult, EventChangeResult,
         EventCreation, GuestEdit, GuestLink, GuestSummary, HostChangeBody, HostRequests,
         ImportGuests, ImportedRow, InviteResult, MergeRequest, MergeResult, NewEvent, NewGuest,
-        NewInvite, RsvpRow, SetCss,
+        NewInvite, PushInfo, RsvpRow, SetCss,
     },
     client::AdminClient,
     data::{self, Event},
@@ -146,6 +146,10 @@ enum Command {
     /// Show or change the site's CSS framework. Takes effect immediately.
     #[command(subcommand)]
     Css(CssCommand),
+    /// Browser notifications (PARTY_PUSH): how many browsers have them on,
+    /// or a new key for them.
+    #[command(subcommand)]
+    Push(PushCommand),
     /// Add or remove an event's hosts.
     #[command(subcommand)]
     Host(HostCommand),
@@ -329,6 +333,18 @@ enum CssCommand {
         /// e.g. pico, water, or https://example.com/theme.css
         framework: String,
     },
+}
+
+#[derive(Subcommand)]
+enum PushCommand {
+    /// Whether guests can turn on browser notifications, and how many have.
+    Show,
+    /// Replace the key browser notifications are signed with, say after a
+    /// snapshot (which holds it) got out: whoever has the old key could
+    /// send notifications to guests' browsers as the site. Every browser's
+    /// notifications stop until its guest next opens "Your link and
+    /// settings", which renews them without asking again.
+    NewKey,
 }
 
 #[derive(Subcommand)]
@@ -647,7 +663,7 @@ async fn serve(
         .with_push(push)
         .await
         .context("browser notifications' key")?;
-    match (&state.push, state.public_url.starts_with("https://")) {
+    match (state.push(), state.public_url.starts_with("https://")) {
         (Some(_), false) if !state.public_url.contains("://localhost") => tracing::warn!(
             "browser notifications are on, but browsers only allow them over HTTPS; {} isn't",
             state.public_url
@@ -705,6 +721,18 @@ async fn serve(
 }
 
 /// Writes `contents` to `path`, readable only by the current user.
+fn print_push(info: &PushInfo) {
+    if !info.on {
+        println!("Browser notifications are off (PARTY_PUSH=off).");
+    }
+    match (info.browsers, info.guests) {
+        (0, _) => println!("No browser has notifications on."),
+        (1, _) => println!("1 browser has notifications on."),
+        (b, 1) => println!("{b} browsers have notifications on, all one guest's."),
+        (b, g) => println!("{b} browsers have notifications on, for {g} guests."),
+    }
+}
+
 fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -973,6 +1001,32 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let info: CssInfo = client.post("/css", &SetCss { spec: framework })?;
             println!("Switched; pages use it on their next load.");
             print_css(&info);
+        }
+        Command::Push(PushCommand::Show) => {
+            let info: PushInfo = client.get("/push")?;
+            print_push(&info);
+        }
+        Command::Push(PushCommand::NewKey) => {
+            let info: PushInfo = client.post("/push/new-key", &serde_json::json!({}))?;
+            let dropped = info.dropped.unwrap_or(0);
+            println!(
+                "New key saved; the old one can't send to anyone now. {}",
+                match dropped {
+                    0 => "No browser had notifications on.".to_string(),
+                    1 => "One browser's notifications stop until its guest opens \
+                          \"Your link and settings\" again, which renews them."
+                        .to_string(),
+                    n => format!(
+                        "{n} browsers' notifications stop until their guests open \
+                         \"Your link and settings\" again, which renews them."
+                    ),
+                }
+            );
+            if !info.on {
+                println!(
+                    "(Browser notifications are off: PARTY_PUSH. The key is kept for when they're on.)"
+                );
+            }
         }
         Command::Host(HostCommand::Add { event, guest }) => {
             let g: GuestLink = client.post(

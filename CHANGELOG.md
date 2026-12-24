@@ -78,6 +78,10 @@ bringing what, and the talk about each party, in one place.
   forgotten the next time it opens "Your link and settings" (or the next
   time a push to it is refused), and one holding a subscription from an
   older site key quietly gets a new one there.
+- `party-time push show` says how many browsers have notifications on;
+  `push new-key` replaces the key they're signed with (say, after a
+  snapshot got out). Every browser's notifications stop until its guest
+  next opens "Your link and settings", which renews them without asking.
 - `snapshot` saves its file readable only by you: it holds every guest's
   link and sign-ins, and the key browser notifications are signed with.
 - Announcements by email are their own choice now, apart from changes

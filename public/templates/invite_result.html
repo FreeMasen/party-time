@@ -66,9 +66,21 @@
     </ul>
 </section>
 {% endif %}
+{% if resent %}
+<section class="invite-resent">
+    <h2>Invitation sent again</h2>
+    <p>These people were already invited but haven't answered, so the invitation is in their email again, in case
+        the first one didn't reach them.</p>
+    <ul>
+        {% for row in resent %}<li>{{ row.name }} <span class="{{ cls.muted }}">{{ row.email }}</span></li>{% endfor %}
+    </ul>
+</section>
+{% endif %}
 {% if already %}
 <section class="invite-already">
     <h2>Already invited</h2>
+    {% if emailing %}<p>Nothing was sent to them this time. If someone hasn't answered, inviting them again
+        {{ resend_after }} or more after their last invitation sends it again.</p>{% endif %}
     <ul>
         {% for row in already %}<li>{{ row.name }} <span class="{{ cls.muted }}">{{ row.email }}</span></li>{% endfor %}
     </ul>

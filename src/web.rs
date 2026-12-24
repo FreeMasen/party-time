@@ -45,6 +45,9 @@ pub fn router(state: AppState) -> Router {
         .route("/me/rotate-feed", post(me_rotate_feed))
         .route("/me/rotate-calendar", post(me_rotate_calendar))
         .route("/me/notifications", post(me_notifications))
+        .route("/me/push", post(push_subscribe))
+        .route("/me/push/delete", post(push_unsubscribe))
+        .route("/sw.js", get(service_worker))
         .route("/me/ask-to-host", post(me_ask_to_host))
         .route("/me/name", post(me_rename))
         .route("/me/email", post(me_email))
@@ -66,6 +69,15 @@ pub fn router(state: AppState) -> Router {
             "/events/{id}/comments/{comment}/edit",
             get(edit_comment_page).post(edit_comment),
         )
+        .route(
+            "/events/{id}/comments/{comment}/delete",
+            post(delete_comment),
+        )
+        .route(
+            "/events/{id}/comments/{comment}/restore",
+            post(restore_comment),
+        )
+        .route("/events/{id}/announcements", get(announcements_page))
         .route("/events/{id}/bring", get(bring_page).post(bring_add))
         .route("/events/{id}/bring/{item}", post(bring_change))
         .route("/events/{id}/guests.csv", get(guest_list_csv))
@@ -924,17 +936,20 @@ async fn render_me(
     let guest_id = guest.id;
     let ask_enabled = state.host_requests;
     let link_days = state.link_days;
-    let (asked, notifications, link_expires, passkeys, has_password) = state
-        .db(move |c| {
-            Ok((
-                data::host_request(c, guest_id)?,
-                data::email_prefs(c, guest_id)?,
-                data::link_expires(c, guest_id, link_days)?,
-                data::passkeys_for(c, guest_id)?,
-                data::has_password(c, guest_id)?,
-            ))
-        })
-        .await?;
+    let (asked, notifications, push_prefs, push_browsers, link_expires, passkeys, has_password) =
+        state
+            .db(move |c| {
+                Ok((
+                    data::host_request(c, guest_id)?,
+                    data::email_prefs(c, guest_id)?,
+                    data::push_prefs(c, guest_id)?,
+                    data::push_browsers(c, guest_id)?,
+                    data::link_expires(c, guest_id, link_days)?,
+                    data::passkeys_for(c, guest_id)?,
+                    data::has_password(c, guest_id)?,
+                ))
+            })
+            .await?;
     let day = |t: Timestamp| {
         t.to_zoned_datetime(state.tz.clone())
             .strftime("%b %-d, %Y")
@@ -979,6 +994,9 @@ async fn render_me(
             email_confirms => state.mailer.is_some(),
             ask_to_host => ask_enabled && !guest.can_create_events,
             notifications => Serde(notifications),
+            push_key => state.push().map(|v| v.public_key()),
+            push_prefs => Serde(push_prefs),
+            push_browsers => push_browsers,
             link_days => link_days,
             link_expires => link_expires,
             link_expired => link_expired,
@@ -1219,11 +1237,20 @@ async fn rotate(state: AppState, jar: CookieJar, what: data::Rotate) -> Result<R
     }
 }
 
+/// The notification choices on /me: a checkbox per kind for email and for
+/// browsers. Each column is only saved when it was on the page (`email`,
+/// `push`): one that wasn't keeps what it had.
 #[derive(Deserialize)]
 struct NotificationsForm {
-    /// The checkboxes: present when ticked.
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    push: Option<String>,
+    /// The email checkboxes: present when ticked.
     #[serde(default)]
     invites: Option<String>,
+    #[serde(default)]
+    announcements: Option<String>,
     #[serde(default)]
     changes: Option<String>,
     #[serde(default)]
@@ -1235,9 +1262,22 @@ struct NotificationsForm {
     /// "off", "daily" or "weekly".
     #[serde(default)]
     digest: Option<String>,
+    /// The browser checkboxes.
+    #[serde(default)]
+    push_invites: Option<String>,
+    #[serde(default)]
+    push_announcements: Option<String>,
+    #[serde(default)]
+    push_changes: Option<String>,
+    #[serde(default)]
+    push_reminders: Option<String>,
+    #[serde(default)]
+    push_requests: Option<String>,
+    #[serde(default)]
+    push_replies: Option<String>,
 }
 
-/// The email choices on /me.
+/// The email and browser-notification choices on /me.
 async fn me_notifications(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1247,18 +1287,157 @@ async fn me_notifications(
         return Ok(unknown_guest(jar));
     };
     let guest_id = guest.id;
-    let prefs = data::EmailPrefs {
+    let email = (form.email.is_some() && state.mailer.is_some()).then(|| data::EmailPrefs {
         invites: form.invites.is_some(),
+        announcements: form.announcements.is_some(),
         changes: form.changes.is_some(),
         reminders: form.reminders.is_some(),
         requests: form.requests.is_some(),
         replies: form.replies.is_some(),
         digest: form.digest.unwrap_or_else(|| "off".into()),
-    };
+    });
+    let push = (form.push.is_some() && state.push_on()).then(|| data::PushPrefs {
+        invites: form.push_invites.is_some(),
+        announcements: form.push_announcements.is_some(),
+        changes: form.push_changes.is_some(),
+        reminders: form.push_reminders.is_some(),
+        requests: form.push_requests.is_some(),
+        replies: form.push_replies.is_some(),
+    });
     state
-        .db(move |c| data::set_email_prefs(c, guest_id, &prefs))
+        .db(move |c| {
+            if let Some(p) = email {
+                data::set_email_prefs(c, guest_id, &p)?;
+            }
+            if let Some(p) = push {
+                data::set_push_prefs(c, guest_id, &p)?;
+            }
+            Ok(())
+        })
         .await?;
     Ok(Redirect::to("/me?notifications=1#notifications").into_response())
+}
+
+/// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
+#[derive(Deserialize)]
+struct PushSubscriptionJson {
+    endpoint: String,
+    #[serde(default)]
+    keys: PushKeys,
+}
+
+#[derive(Deserialize, Default)]
+struct PushKeys {
+    #[serde(default)]
+    p256dh: String,
+    #[serde(default)]
+    auth: String,
+}
+
+fn push_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// Turns notifications on in this browser: keeps its subscription, tied to
+/// this browser's session. Sent again on every visit to /me, so a browser
+/// that signed out and back in is tied to its new session.
+async fn push_subscribe(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PushSubscriptionJson>,
+) -> Result<Response, WebError> {
+    if !state.push_on() {
+        return Ok(push_error(
+            StatusCode::NOT_FOUND,
+            "Notifications are off on this site.",
+        ));
+    }
+    let Some(session) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) else {
+        return Ok(push_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
+    };
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(push_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
+    };
+    let sub = crate::push::Subscription {
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+    };
+    if let Err(why) = sub.validate() {
+        tracing::info!(
+            "guest {}'s browser sent a bad subscription: {why:#}",
+            guest.id
+        );
+        return Ok(push_error(
+            StatusCode::BAD_REQUEST,
+            "Your browser sent something the site couldn't use.",
+        ));
+    }
+    let guest_id = guest.id;
+    let browsers = state
+        .db(move |c| {
+            data::save_push_subscription(c, guest_id, &session, &sub, crate::clock::now())?;
+            data::push_browsers(c, guest_id)
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true, "browsers": browsers })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PushEndpoint {
+    /// The subscription to forget. None: whatever this browser had, as when
+    /// it finds it has none anymore (blocked in its settings).
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+/// Turns notifications off in this browser, or tidies up after a browser
+/// whose notifications were blocked or reset in its settings.
+async fn push_unsubscribe(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PushEndpoint>,
+) -> Result<Response, WebError> {
+    let session = jar.get(GUEST_COOKIE).map(|c| c.value().to_string());
+    let (Some(session), Some(guest)) = (session, current_guest(&state, &jar).await?) else {
+        return Ok(push_error(
+            StatusCode::UNAUTHORIZED,
+            "You're not signed in here anymore. Reload the page.",
+        ));
+    };
+    let guest_id = guest.id;
+    let browsers = state
+        .db(move |c| {
+            match &body.endpoint {
+                Some(endpoint) => data::delete_push_subscription(c, endpoint, Some(guest_id))?,
+                None => data::delete_session_push_subscriptions(c, &session)?,
+            }
+            data::push_browsers(c, guest_id)
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true, "browsers": browsers })).into_response())
+}
+
+/// The service worker that shows notifications. At the site's root, so it
+/// can open any page when one is tapped.
+async fn service_worker() -> Result<Response, WebError> {
+    let js = tokio::fs::read_to_string("public/js/sw.js")
+        .await
+        .map_err(anyhow::Error::from)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        js,
+    )
+        .into_response())
 }
 
 /// Forgets the guest in this browser only. Other devices stay signed in;
@@ -1584,6 +1763,10 @@ struct SavedQuery {
     posted: Option<i64>,
     /// The comment they just edited, marked as saved.
     edited: Option<i64>,
+    /// The comment they just deleted, with a button to undo it.
+    deleted: Option<i64>,
+    /// The comment they just brought back.
+    restored: Option<i64>,
 }
 
 /// The notice at the top of a changed event.
@@ -1767,6 +1950,8 @@ struct CommentView {
     id: i64,
     /// A reply, shown under the comment that starts its thread.
     reply: bool,
+    /// The comment that starts its thread (its own id, if it does).
+    thread: i64,
     /// For private comments: who besides the hosts can see it ("you", or
     /// the name of whoever started the thread).
     private_with: String,
@@ -1782,6 +1967,14 @@ struct CommentView {
     new: bool,
     /// "Mar 3 at 2:05 PM" if its author edited it.
     edited: String,
+    /// Deleted by its author: shown to them (to undo), and to others only
+    /// as "Message deleted", for replies that aren't deleted.
+    deleted: bool,
+    /// Deleted, and others see "Message deleted" in its place (it has
+    /// replies), rather than nothing.
+    others_see_placeholder: bool,
+    /// For an announcement: the one before it, if any.
+    previous_announcement: Option<i64>,
 }
 
 fn invite_views(
@@ -1848,13 +2041,17 @@ impl CommentView {
             id: c.id,
             edited,
             reply: c.parent_id.is_some(),
+            thread: c.parent_id.unwrap_or(c.id),
             private_with: if starter == viewer_id {
                 "you".to_string()
             } else {
                 starter_name
             },
-            new: c.guest_id != viewer_id && since.is_some_and(|s| c.created_at > s),
+            new: c.guest_id != viewer_id && !c.deleted && since.is_some_and(|s| c.created_at > s),
             announcement: c.announcement,
+            deleted: c.deleted,
+            others_see_placeholder: false,
+            previous_announcement: None,
             mine: c.guest_id == viewer_id,
             submitted: c
                 .created_at
@@ -2551,6 +2748,31 @@ async fn event_page(
     });
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
+    // A deleted comment is gone, unless replies that aren't deleted still
+    // hang off it: then it keeps the thread's place, without its words.
+    // Its author still sees it, words and all, to undo it.
+    let mut comments = comments;
+    let live_replies: std::collections::HashSet<i64> = comments
+        .iter()
+        .filter(|c| !c.deleted)
+        .filter_map(|c| c.parent_id)
+        .collect();
+    let shown_replies: std::collections::HashSet<i64> = comments
+        .iter()
+        .filter(|c| !c.deleted || c.guest_id == guest_id)
+        .filter_map(|c| c.parent_id)
+        .collect();
+    comments.retain(|c| {
+        !c.deleted
+            || c.guest_id == guest_id
+            || (c.parent_id.is_none() && shown_replies.contains(&c.id))
+    });
+    for c in comments.iter_mut().filter(|c| c.deleted) {
+        if c.guest_id != guest_id {
+            c.content.clear();
+        }
+        c.announcement = false;
+    }
     let whats_new = since.map(|since| {
         WhatsNew::new(
             since,
@@ -2582,9 +2804,29 @@ async fn event_page(
     }
     let comments: Vec<CommentView> = threaded
         .into_iter()
-        .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
+        .map(|c| {
+            let placeholder = c.deleted && c.parent_id.is_none() && live_replies.contains(&c.id);
+            let mut v = CommentView::new(c, guest_id, &state.tz, since, &starters);
+            v.others_see_placeholder = placeholder;
+            v
+        })
         .collect();
-    let announcements: Vec<&CommentView> = comments.iter().filter(|c| c.announcement).collect();
+    // Announcements sit among the comments, each linking to the one before
+    // it; the top of the page jumps to the latest, or lists them all.
+    let mut comments = comments;
+    let mut announced: Vec<i64> = comments
+        .iter()
+        .filter(|c| c.announcement)
+        .map(|c| c.id)
+        .collect();
+    announced.sort_unstable();
+    for c in comments.iter_mut().filter(|c| c.announcement) {
+        c.previous_announcement = announced.iter().rev().find(|&&a| a < c.id).copied();
+    }
+    let announcements = minijinja::context! {
+        count => announced.len(),
+        latest => announced.last(),
+    };
     // "Read them" goes straight to the first new comment down the page,
     // not to the comment form above them all.
     let first_new = comments.iter().find(|c| c.new).map(|c| c.id);
@@ -2604,7 +2846,7 @@ async fn event_page(
         0
     };
     let shown = comments.len() - folded;
-    // "Reply" on a comment: the comment form answers its thread.
+    // "Reply" on a comment: a box to answer its thread opens under it.
     let replying_to = q.reply.and_then(|id| {
         let c = comments.iter().find(|c| c.id == id)?;
         let root = if c.reply {
@@ -2634,7 +2876,9 @@ async fn event_page(
             guest => Serde(&guest),
             invite => Serde(InviteView { just_saved: q.saved == Some(event_id), ..InviteView::new(invite, &guest.name, now.datetime(), &changes, &state) }),
             description_html => minijinja::Value::from_safe_string(description_html),
-            announcements => Serde(&announcements),
+            announcements => announcements,
+            deleted => q.deleted,
+            restored => q.restored,
             folded => folded,
             shown => shown,
             comments => Serde(&comments),
@@ -2757,7 +3001,7 @@ impl WhatsNew {
         }
         let comments = comments
             .iter()
-            .filter(|c| c.guest_id != viewer && c.created_at > since)
+            .filter(|c| c.guest_id != viewer && !c.deleted && c.created_at > since)
             .count();
         if comments > 0 {
             what.push(count_of(comments, "new comment"));
@@ -3048,10 +3292,10 @@ async fn invite_requested(
             );
         }
     };
-    let now = state.now().datetime();
+    let (now, resend) = (state.now().datetime(), state.mailer.is_some());
     let outcome = state
         .db(move |c| {
-            let outcome = data::host_invite(c, event_id, guest_id, &rows, now)?;
+            let outcome = data::host_invite(c, event_id, guest_id, &rows, now, resend)?;
             let request = match &outcome {
                 data::HostInviteOutcome::Done(_) => {
                     data::resolve_invite_request(c, event_id, request_id, "invited")?
@@ -3067,12 +3311,7 @@ async fn invite_requested(
             tracing::info!(
                 "guest {guest_id} invited someone a guest asked for, to event {event_id}"
             );
-            let newly: Vec<i64> = done
-                .iter()
-                .filter(|d| !d.already_invited)
-                .map(|d| d.guest.id)
-                .collect();
-            crate::notify::invited(&state, event_id, newly, Some(guest.name.clone()), None);
+            send_invitations(&state, event_id, &done, &guest.name, None);
             if let Some(request) = request {
                 crate::notify::request_invited(&state, request, guest.name.clone());
             }
@@ -3321,9 +3560,9 @@ async fn host_invite(
             );
         }
     };
-    let now = state.now().datetime();
+    let (now, resend) = (state.now().datetime(), state.mailer.is_some());
     let outcome = state
-        .db(move |c| data::host_invite(c, event_id, guest_id, &rows, now))
+        .db(move |c| data::host_invite(c, event_id, guest_id, &rows, now, resend))
         .await?;
     let done = match outcome {
         data::HostInviteOutcome::Done(done) => done,
@@ -3356,19 +3595,25 @@ async fn host_invite(
         "guest {guest_id} invited {} people to event {event_id}",
         done.len()
     );
-    let newly: Vec<i64> = done
-        .iter()
-        .filter(|d| !d.already_invited)
-        .map(|d| d.guest.id)
-        .collect();
-    crate::notify::invited(
-        &state,
-        event_id,
-        newly,
-        Some(guest.name.clone()),
-        note(&form.message),
-    );
+    send_invitations(&state, event_id, &done, &guest.name, note(&form.message));
     invite_result(&state, event_id, &title, "", "", None, done)
+}
+
+/// Emails the invitation to those just invited, and again to those a host
+/// invited again who hadn't answered (`data::RESEND_AFTER`).
+fn send_invitations(
+    state: &AppState,
+    event_id: i64,
+    done: &[data::HostInvited],
+    host: &str,
+    note: Option<String>,
+) {
+    let ids = |f: fn(&data::HostInvited) -> bool| {
+        done.iter().filter(|d| f(d)).map(|d| d.guest.id).collect()
+    };
+    let (newly, again): (Vec<i64>, Vec<i64>) = (ids(|d| !d.already_invited), ids(|d| d.resent));
+    crate::notify::invited(state, event_id, newly, Some(host.to_string()), note.clone());
+    crate::notify::invited_again(state, event_id, again, Some(host.to_string()), note);
 }
 
 /// A host's optional note for invitation emails: None when blank.
@@ -3406,13 +3651,14 @@ async fn host_invite_from(
         return Ok(ErrorPage::not_found().into_response());
     };
     let title = invite.event.title.clone();
-    let (from, only_yes, now) = (
+    let (from, only_yes, now, resend) = (
         form.from_event,
         form.only_yes.is_some(),
         state.now().datetime(),
+        state.mailer.is_some(),
     );
     let outcome = state
-        .db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now))
+        .db(move |c| data::host_invite_from(c, event_id, guest_id, from, only_yes, now, resend))
         .await?;
     let done = match outcome {
         data::HostInviteOutcome::Done(done) => done,
@@ -3448,18 +3694,7 @@ async fn host_invite_from(
         "guest {guest_id} invited {} people to event {event_id} from event {from}",
         done.len()
     );
-    let newly: Vec<i64> = done
-        .iter()
-        .filter(|d| !d.already_invited)
-        .map(|d| d.guest.id)
-        .collect();
-    crate::notify::invited(
-        &state,
-        event_id,
-        newly,
-        Some(guest.name.clone()),
-        note(&form.message),
-    );
+    send_invitations(&state, event_id, &done, &guest.name, note(&form.message));
     invite_result(&state, event_id, &title, "", "", None, done)
 }
 
@@ -3487,9 +3722,14 @@ fn invite_result(
         .filter(|d| !d.created && !d.already_invited)
         .map(|d| row(d, false))
         .collect();
+    let resent: Vec<_> = done
+        .iter()
+        .filter(|d| d.resent)
+        .map(|d| row(d, false))
+        .collect();
     let already: Vec<_> = done
         .iter()
-        .filter(|d| d.already_invited)
+        .filter(|d| d.already_invited && !d.resent)
         .map(|d| row(d, false))
         .collect();
     let failed = error.is_some();
@@ -3505,6 +3745,8 @@ fn invite_result(
             created => Serde(created),
             invited => Serde(invited),
             already => Serde(already),
+            resent => Serde(resent),
+            resend_after => data::RESEND_AFTER_TEXT,
             max_invites => MAX_INVITES_AT_ONCE,
             // Invitations go out by email: say so, so hosts don't send their own.
             emailing => state.mailer.is_some(),
@@ -4137,7 +4379,7 @@ struct CommentForm {
     /// An HTML checkbox: present (as "on") when ticked, absent otherwise.
     #[serde(default)]
     private: Option<String>,
-    /// Hosts only: pin it to the top and email it to the guests.
+    /// Hosts only: mark it out as an announcement and email it to the guests.
     #[serde(default)]
     announce: Option<String>,
     /// A reply: the comment it answers (from `?reply=`); empty for none.
@@ -4181,7 +4423,7 @@ async fn edit_comment_page(
         "event_form.html",
         minijinja::context! {
             page => "edit_comment",
-            heading => if comment.announcement { "Edit your announcement" } else { "Edit your comment" },
+            heading => if comment.announcement { "Edit or delete your announcement" } else { "Edit or delete your comment" },
             guest => Serde(&guest),
             invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
             comment => minijinja::context! {
@@ -4229,6 +4471,97 @@ async fn edit_comment(
         event_id,
         &format!("?edited={comment_id}#comment-{comment_id}"),
     ))
+}
+
+/// "Delete" on one of your own comments. It's only marked deleted, so the
+/// party page can offer to undo it.
+async fn delete_comment(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, comment_id)): Path<(i64, i64)>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let (guest_id, now) = (guest.id, crate::clock::now());
+    let done = state
+        .db(move |c| data::delete_comment(c, event_id, comment_id, guest_id, now))
+        .await?;
+    if !done {
+        return Ok(ErrorPage::not_found().into_response());
+    }
+    tracing::info!("guest {guest_id} deleted comment {comment_id}");
+    Ok(back_to_event_page(
+        event_id,
+        &format!("?deleted={comment_id}#comments"),
+    ))
+}
+
+/// "Undo" after deleting a comment: it's back as it was.
+async fn restore_comment(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((event_id, comment_id)): Path<(i64, i64)>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let done = state
+        .db(move |c| data::restore_comment(c, event_id, comment_id, guest_id))
+        .await?;
+    if !done {
+        return Ok(ErrorPage::not_found().into_response());
+    }
+    Ok(back_to_event_page(
+        event_id,
+        &format!("?restored={comment_id}#comment-{comment_id}"),
+    ))
+}
+
+/// Every announcement on a party, newest first.
+async fn announcements_page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(event_id): Path<i64>,
+) -> Result<Response, WebError> {
+    let Some(guest) = current_guest(&state, &jar).await? else {
+        return Ok(unknown_guest(jar));
+    };
+    let guest_id = guest.id;
+    let found = state
+        .db(move |c| {
+            let Some(invite) = data::guest_invitation(c, guest_id, event_id)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                invite,
+                data::banner_changes(c, &[event_id])?,
+                data::announcements(c, &[event_id])?,
+            )))
+        })
+        .await?;
+    let Some((invite, changes, announcements)) = found else {
+        return Ok(ErrorPage::not_found().into_response());
+    };
+    let no_threads = HashMap::new();
+    let announcements: Vec<CommentView> = announcements
+        .into_iter()
+        .rev()
+        .map(|c| CommentView::new(c, guest_id, &state.tz, None, &no_threads))
+        .collect();
+    let now = state.now();
+    render(
+        &state,
+        "event_form.html",
+        minijinja::context! {
+            page => "announcements",
+            heading => "Announcements",
+            guest => Serde(&guest),
+            invite => Serde(InviteView::new(invite, &guest.name, now.datetime(), &changes, &state)),
+            announcements => Serde(announcements),
+        },
+    )
 }
 
 /// Nothing lives at the comments' own address: someone who opens it (a

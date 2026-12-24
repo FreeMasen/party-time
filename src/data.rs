@@ -161,13 +161,42 @@ ALTER TABLE guests ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMP;
 UPDATE guests SET email_invites = false, email_changes = false, email_reminders = false, email_requests = false,
     email_notifications = true WHERE email_notifications = false;
 
--- A host's comment can be an announcement: pinned at the top of the party
--- and emailed to the guests.
+-- Announcements by email, apart from changes. NULL (everyone, until they
+-- choose) follows `email_changes`, which used to cover them.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS email_announcements BOOLEAN;
+
+-- Browser notifications (Web Push, see push.rs), by kind like email. They
+-- only reach browsers the guest turned them on in (`push_subscriptions`),
+-- so every kind is on until they turn it off.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS push_invites BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS push_announcements BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS push_changes BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS push_reminders BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS push_requests BOOLEAN DEFAULT true;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS push_replies BOOLEAN DEFAULT true;
+-- A browser that turned notifications on: where its push service takes
+-- them, and its keys. Tied to the browser's session, so signing out (or a
+-- new link signing everyone out) stops them: a subscription whose session
+-- is gone is never sent to, and is cleared out.
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint   VARCHAR PRIMARY KEY,
+    guest_id   BIGINT NOT NULL,
+    session    VARCHAR NOT NULL,
+    p256dh     VARCHAR NOT NULL,
+    auth       VARCHAR NOT NULL,
+    created_at TIMESTAMP NOT NULL
+);
+
+-- A host's comment can be an announcement: marked out among the comments,
+-- linked from the top of the party, and emailed to the guests.
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS announcement BOOLEAN DEFAULT false;
 -- A reply: the comment that starts its thread (threads are one level deep).
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS parent_id BIGINT;
 -- When its author last edited it (NULL: never).
 ALTER TABLE comments ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;
+-- When its author deleted it (UTC), which they can undo. A deleted
+-- comment with replies still holds its thread's place, without its words.
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;
 -- A note to the hosts with an RSVP ('no nuts, please'); only hosts see it.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS host_note VARCHAR DEFAULT '';
 -- Keep my answer private: other guests don't see my name among who's going.
@@ -196,6 +225,9 @@ CREATE TABLE IF NOT EXISTS bring_items (
 );
 -- When the day-before reminder went out (UTC). Cleared when the time moves.
 ALTER TABLE invitations ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMP;
+-- When a host last sent the invitation again (UTC): inviting someone who
+-- hasn't answered, a while after the last one went out (RESEND_AFTER).
+ALTER TABLE invitations ADD COLUMN IF NOT EXISTS resent_at TIMESTAMP;
 
 -- A guest asking an event's hosts to invite someone (who'd get their own
 -- invitation, unlike a plus-one). `outcome` is NULL while pending, then
@@ -1052,6 +1084,36 @@ pub struct HostInvited {
     /// A new guest made for this invitation: the host sends them their link.
     pub created: bool,
     pub already_invited: bool,
+    /// Already invited, but they hadn't answered and the last invitation
+    /// went out `RESEND_AFTER` ago or more, so it goes out again.
+    pub resent: bool,
+}
+
+/// How long after an invitation went out a host inviting the same person
+/// again sends it again, if they haven't answered. Sooner, it's taken for
+/// a slip, so resubmitting a list doesn't email everyone twice.
+pub const RESEND_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_hours(3 * 24);
+pub const RESEND_AFTER_TEXT: &str = "3 days";
+
+/// For a guest who was already invited: sends the invitation again (notes
+/// it, for the caller to email) if they haven't answered, aren't a host,
+/// get invitations by email or in a browser, and the last one went out
+/// `RESEND_AFTER` ago.
+fn resend_if_due(c: &Connection, event_id: i64, guest_id: i64) -> anyhow::Result<bool> {
+    let now = crate::clock::now();
+    let due = utc_civil(now.checked_sub(RESEND_AFTER)?).to_string();
+    let updated = c.execute(
+        &format!(
+            "UPDATE invitations SET resent_at = CAST(? AS TIMESTAMP) \
+             WHERE event_id = ? AND guest_id = ? AND response IS NULL AND NOT coalesce(host, false) \
+               AND coalesce(resent_at, invited_at, TIMESTAMP '1970-01-01') <= CAST(? AS TIMESTAMP) \
+               AND guest_id IN (SELECT g.id FROM guests g WHERE {} OR {})",
+            EmailKind::Invites.by_email(),
+            EmailKind::Invites.by_push(),
+        ),
+        params![utc_civil(now).to_string(), event_id, guest_id, due],
+    )?;
+    Ok(updated > 0)
 }
 
 pub enum HostInviteOutcome {
@@ -1068,12 +1130,16 @@ pub enum HostInviteOutcome {
 /// Invites people to an event on behalf of one of its hosts, matching them
 /// by email (case-insensitively) and creating guests for new emails. All
 /// or nothing.
+///
+/// With `resend` (the site sends email), someone already invited who
+/// hasn't answered gets the invitation again (see `RESEND_AFTER`).
 pub fn host_invite(
     c: &mut Connection,
     event_id: i64,
     host_id: i64,
     rows: &[HostInviteRow],
     now: DateTime,
+    resend: bool,
 ) -> anyhow::Result<HostInviteOutcome> {
     let t = c.transaction()?;
     let state: Option<(bool, bool, bool)> = t
@@ -1136,10 +1202,12 @@ pub fn host_invite(
                 host_id
             ],
         )?;
+        let resent = inserted == 0 && resend && resend_if_due(&t, event_id, guest.id)?;
         done.push(HostInvited {
             guest,
             created,
             already_invited: inserted == 0,
+            resent,
         });
     }
     t.commit()?;
@@ -1191,6 +1259,7 @@ pub fn host_invite_from(
     from_event: i64,
     only_yes: bool,
     now: DateTime,
+    resend: bool,
 ) -> anyhow::Result<HostInviteOutcome> {
     let hosted: bool = c.query_row(
         "SELECT count(*) > 0 FROM invitations WHERE event_id = ? AND guest_id = ? AND coalesce(host, false)",
@@ -1208,7 +1277,7 @@ pub fn host_invite_from(
         stmt.query_map(params![from_event, only_yes], |r| r.get(0))?
             .collect::<Result<_, _>>()?
     };
-    host_invite_ids(c, event_id, host_id, &ids, now)
+    host_invite_ids(c, event_id, host_id, &ids, now, resend)
 }
 
 /// Invites existing guests by ID on behalf of one of the event's hosts.
@@ -1218,6 +1287,7 @@ fn host_invite_ids(
     host_id: i64,
     ids: &[i64],
     now: DateTime,
+    resend: bool,
 ) -> anyhow::Result<HostInviteOutcome> {
     let t = c.transaction()?;
     let state: Option<(bool, bool, bool)> = t
@@ -1251,10 +1321,12 @@ fn host_invite_ids(
                 host_id
             ],
         )?;
+        let resent = inserted == 0 && resend && resend_if_due(&t, event_id, guest.id)?;
         done.push(HostInvited {
             guest,
             created: false,
             already_invited: inserted == 0,
+            resent,
         });
     }
     t.commit()?;
@@ -1651,19 +1723,22 @@ pub struct Comment {
     /// Visible only to the author, the hosts and (in a reply) whoever
     /// started the thread.
     pub private: bool,
-    /// A host's announcement, pinned at the top of the party.
+    /// A host's announcement: marked out among the comments, and emailed.
     pub announcement: bool,
     /// A reply: the comment that starts its thread.
     pub parent_id: Option<i64>,
     /// When its author last edited it.
     pub edited_at: Option<Timestamp>,
+    /// Its author deleted it (and can undo that).
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 fn comment_select() -> String {
     format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
                 c.content, c.private, coalesce(c.announcement, false), c.parent_id, \
-                strftime(c.edited_at, {SQL_ISO}) \
+                strftime(c.edited_at, {SQL_ISO}), c.deleted_at IS NOT NULL \
          FROM comments c JOIN guests g ON g.id = c.guest_id"
     )
 }
@@ -1691,6 +1766,7 @@ fn comment_from_row(r: &Row<'_>) -> duckdb::Result<Comment> {
         edited_at: parse_datetime(r, 9)?
             .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok())
             .map(|z| z.timestamp()),
+        deleted: r.get(10)?,
     })
 }
 
@@ -1705,19 +1781,53 @@ pub fn edit_comment(
     now: Timestamp,
 ) -> anyhow::Result<bool> {
     Ok(c.execute(
-        "UPDATE comments SET content = ?, edited_at = CAST(? AS TIMESTAMP) WHERE id = ? AND guest_id = ?",
+        "UPDATE comments SET content = ?, edited_at = CAST(? AS TIMESTAMP) \
+         WHERE id = ? AND guest_id = ? AND deleted_at IS NULL",
         params![content, utc_civil(now).to_string(), comment_id, guest_id],
     )? == 1)
 }
 
-/// One of the guest's own comments, to edit.
+/// Deletes one of the guest's own comments on `event_id`, so that it can be
+/// undone (`restore_comment`). False if it isn't theirs, or is already gone.
+pub fn delete_comment(
+    c: &Connection,
+    event_id: i64,
+    comment_id: i64,
+    guest_id: i64,
+    now: Timestamp,
+) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE comments SET deleted_at = CAST(? AS TIMESTAMP) \
+         WHERE id = ? AND event_id = ? AND guest_id = ? AND deleted_at IS NULL",
+        params![utc_civil(now).to_string(), comment_id, event_id, guest_id],
+    )? == 1)
+}
+
+/// Undoes `delete_comment`. False if it isn't theirs, or isn't deleted.
+pub fn restore_comment(
+    c: &Connection,
+    event_id: i64,
+    comment_id: i64,
+    guest_id: i64,
+) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE comments SET deleted_at = NULL \
+         WHERE id = ? AND event_id = ? AND guest_id = ? AND deleted_at IS NOT NULL",
+        params![comment_id, event_id, guest_id],
+    )? == 1)
+}
+
+/// One of the guest's own comments (not deleted), to edit.
 pub fn own_comment(
     c: &Connection,
     comment_id: i64,
     guest_id: i64,
 ) -> anyhow::Result<Option<Comment>> {
     Ok(c.query_row(
-        &format!("{} WHERE c.id = ? AND c.guest_id = ?", comment_select()),
+        &format!(
+            "{} WHERE c.id = ? AND c.guest_id = ? AND c.deleted_at IS NULL",
+            comment_select()
+        ),
         [comment_id, guest_id],
         comment_from_row,
     )
@@ -1817,7 +1927,8 @@ pub fn announcements(c: &Connection, event_ids: &[i64]) -> anyhow::Result<Vec<Co
     }
     let placeholders = vec!["?"; event_ids.len()].join(", ");
     let mut stmt = c.prepare(&format!(
-        "{} WHERE c.event_id IN ({placeholders}) AND coalesce(c.announcement, false) ORDER BY c.created_at, c.id",
+        "{} WHERE c.event_id IN ({placeholders}) AND coalesce(c.announcement, false) AND c.deleted_at IS NULL \
+         ORDER BY c.created_at, c.id",
         comment_select()
     ))?;
     let rows = stmt.query_map(duckdb::params_from_iter(event_ids.iter()), comment_from_row)?;
@@ -1981,7 +2092,7 @@ pub fn unseen(
     let mut stmt = c.prepare(&format!(
         "SELECT i.event_id, \
             (SELECT count(*) FROM comments cm WHERE cm.event_id = i.event_id AND cm.guest_id <> i.guest_id \
-               AND cm.created_at > coalesce(i.seen_at, TIMESTAMP '1970-01-01') \
+               AND cm.deleted_at IS NULL AND cm.created_at > coalesce(i.seen_at, TIMESTAMP '1970-01-01') \
                AND (NOT cm.private OR coalesce(i.host, false) \
                     OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id))), \
             i.seen_at IS NOT NULL AND EXISTS (SELECT 1 FROM event_changes ch WHERE ch.event_id = i.event_id \
@@ -2654,8 +2765,9 @@ pub fn feed_invite_requests(
 pub enum EmailKind {
     /// "You're invited" (on unless turned off).
     Invites,
-    /// A new time or place, a cancellation, a restore, a host's announcement
-    /// (on unless turned off).
+    /// A host's announcement (by email: as for changes, until they choose).
+    Announcements,
+    /// A new time or place, a cancellation, a restore (on unless turned off).
     Changes,
     /// The day before a party they said yes or maybe to (off unless on).
     Reminders,
@@ -2670,11 +2782,34 @@ impl EmailKind {
     fn column(self) -> &'static str {
         match self {
             EmailKind::Invites => "coalesce(g.email_invites, true)",
+            EmailKind::Announcements => "coalesce(g.email_announcements, g.email_changes, true)",
             EmailKind::Changes => "coalesce(g.email_changes, true)",
             EmailKind::Reminders => "coalesce(g.email_reminders, false)",
             EmailKind::Requests => "coalesce(g.email_requests, false)",
             EmailKind::Replies => "coalesce(g.email_replies, true)",
         }
+    }
+
+    /// SQL: guest `g` gets this kind by email (has an address, wants it).
+    fn by_email(self) -> String {
+        format!("(g.email IS NOT NULL AND {})", self.column())
+    }
+
+    /// SQL: guest `g` gets this kind in a browser (wants it, and has a
+    /// browser that turned notifications on and is still signed in).
+    fn by_push(self) -> String {
+        let column = match self {
+            EmailKind::Invites => "push_invites",
+            EmailKind::Announcements => "push_announcements",
+            EmailKind::Changes => "push_changes",
+            EmailKind::Reminders => "push_reminders",
+            EmailKind::Requests => "push_requests",
+            EmailKind::Replies => "push_replies",
+        };
+        format!(
+            "(coalesce(g.{column}, true) AND EXISTS (SELECT 1 FROM push_subscriptions ps \
+             JOIN sessions s ON s.token = ps.session WHERE ps.guest_id = g.id))"
+        )
     }
 }
 
@@ -2685,6 +2820,7 @@ pub const DIGESTS: [&str; 3] = ["off", "daily", "weekly"];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmailPrefs {
     pub invites: bool,
+    pub announcements: bool,
     pub changes: bool,
     pub reminders: bool,
     pub requests: bool,
@@ -2698,7 +2834,8 @@ pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> 
         .query_row(
             "SELECT coalesce(g.email_invites, true), coalesce(g.email_changes, true), \
                     coalesce(g.email_reminders, false), coalesce(g.email_requests, false), \
-                    coalesce(g.comment_digest, 'off'), coalesce(g.email_replies, true) FROM guests g WHERE g.id = ?",
+                    coalesce(g.comment_digest, 'off'), coalesce(g.email_replies, true), \
+                    coalesce(g.email_announcements, g.email_changes, true) FROM guests g WHERE g.id = ?",
             [guest_id],
             |r| {
                 Ok(EmailPrefs {
@@ -2708,12 +2845,14 @@ pub fn email_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<EmailPrefs> 
                     requests: r.get(3)?,
                     digest: r.get(4)?,
                     replies: r.get(5)?,
+                    announcements: r.get(6)?,
                 })
             },
         )
         .optional()?
         .unwrap_or(EmailPrefs {
             invites: false,
+            announcements: false,
             changes: false,
             reminders: false,
             requests: false,
@@ -2730,11 +2869,191 @@ pub fn set_email_prefs(c: &Connection, guest_id: i64, p: &EmailPrefs) -> anyhow:
     };
     c.execute(
         "UPDATE guests SET email_invites = ?, email_changes = ?, email_reminders = ?, email_requests = ?, \
-         email_replies = ?, digest_sent_at = CASE WHEN coalesce(comment_digest, 'off') = ? THEN digest_sent_at END, \
+         email_replies = ?, email_announcements = ?, \
+         digest_sent_at = CASE WHEN coalesce(comment_digest, 'off') = ? THEN digest_sent_at END, \
          comment_digest = ? WHERE id = ?",
-        params![p.invites, p.changes, p.reminders, p.requests, p.replies, digest, digest, guest_id],
+        params![
+            p.invites,
+            p.changes,
+            p.reminders,
+            p.requests,
+            p.replies,
+            p.announcements,
+            digest,
+            digest,
+            guest_id
+        ],
     )?;
     Ok(())
+}
+
+/// A guest's browser-notification choices, by kind (for every browser
+/// they turned notifications on in).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushPrefs {
+    pub invites: bool,
+    pub announcements: bool,
+    pub changes: bool,
+    pub reminders: bool,
+    pub requests: bool,
+    pub replies: bool,
+}
+
+pub fn push_prefs(c: &Connection, guest_id: i64) -> anyhow::Result<PushPrefs> {
+    Ok(c.query_row(
+        "SELECT coalesce(push_invites, true), coalesce(push_announcements, true), \
+                    coalesce(push_changes, true), coalesce(push_reminders, true), \
+                    coalesce(push_requests, true), coalesce(push_replies, true) \
+             FROM guests WHERE id = ?",
+        [guest_id],
+        |r| {
+            Ok(PushPrefs {
+                invites: r.get(0)?,
+                announcements: r.get(1)?,
+                changes: r.get(2)?,
+                reminders: r.get(3)?,
+                requests: r.get(4)?,
+                replies: r.get(5)?,
+            })
+        },
+    )
+    .optional()?
+    .unwrap_or(PushPrefs {
+        invites: false,
+        announcements: false,
+        changes: false,
+        reminders: false,
+        requests: false,
+        replies: false,
+    }))
+}
+
+pub fn set_push_prefs(c: &Connection, guest_id: i64, p: &PushPrefs) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE guests SET push_invites = ?, push_announcements = ?, push_changes = ?, \
+         push_reminders = ?, push_requests = ?, push_replies = ? WHERE id = ?",
+        params![
+            p.invites,
+            p.announcements,
+            p.changes,
+            p.reminders,
+            p.requests,
+            p.replies,
+            guest_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Saves a browser's push subscription for the guest signed in there with
+/// `session`. The same browser subscribing again (or for someone else, on
+/// a shared computer) replaces what it had. Also clears out subscriptions
+/// of browsers that have since signed out.
+pub fn save_push_subscription(
+    c: &Connection,
+    guest_id: i64,
+    session: &str,
+    sub: &crate::push::Subscription,
+    now: Timestamp,
+) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM push_subscriptions WHERE session NOT IN (SELECT token FROM sessions)",
+        [],
+    )?;
+    c.execute(
+        "INSERT OR REPLACE INTO push_subscriptions (endpoint, guest_id, session, p256dh, auth, created_at) \
+         VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP))",
+        params![
+            sub.endpoint,
+            guest_id,
+            session,
+            sub.p256dh,
+            sub.auth,
+            utc_civil(now).to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Forgets a subscription: the browser turned notifications off, or its
+/// push service says it's gone. `guest_id` None: whoever's it was.
+pub fn delete_push_subscription(
+    c: &Connection,
+    endpoint: &str,
+    guest_id: Option<i64>,
+) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM push_subscriptions WHERE endpoint = ? AND (? IS NULL OR guest_id = ?)",
+        params![endpoint, guest_id, guest_id],
+    )?;
+    Ok(())
+}
+
+/// Forgets whatever subscription the browser signed in with `session`
+/// had: it found it has none (its notifications were blocked or reset in
+/// the browser's settings), so whatever the site kept for it is dead.
+pub fn delete_session_push_subscriptions(c: &Connection, session: &str) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM push_subscriptions WHERE session = ?",
+        [session],
+    )?;
+    Ok(())
+}
+
+/// Forgets every browser's subscription (after a new site key: see
+/// `AppState::new_push_key`). Returns how many there were.
+pub fn delete_all_push_subscriptions(c: &Connection) -> anyhow::Result<usize> {
+    Ok(c.execute("DELETE FROM push_subscriptions", [])?)
+}
+
+/// Browsers with notifications on (still signed in), and how many guests
+/// they belong to.
+pub fn push_totals(c: &Connection) -> anyhow::Result<(i64, i64)> {
+    Ok(c.query_row(
+        "SELECT count(*), count(DISTINCT ps.guest_id) FROM push_subscriptions ps \
+         JOIN sessions s ON s.token = ps.session",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// How many browsers the guest has notifications on in (still signed in).
+pub fn push_browsers(c: &Connection, guest_id: i64) -> anyhow::Result<i64> {
+    Ok(c.query_row(
+        "SELECT count(*) FROM push_subscriptions ps JOIN sessions s ON s.token = ps.session \
+         WHERE ps.guest_id = ?",
+        [guest_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The browsers to notify for each of these guests (signed in ones only).
+pub fn push_subscriptions(
+    c: &Connection,
+    guest_ids: &[i64],
+) -> anyhow::Result<Vec<(i64, crate::push::Subscription)>> {
+    if guest_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = c.prepare(
+        "SELECT ps.guest_id, ps.endpoint, ps.p256dh, ps.auth FROM push_subscriptions ps \
+         JOIN sessions s ON s.token = ps.session ORDER BY ps.guest_id, ps.created_at",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            crate::push::Subscription {
+                endpoint: r.get(1)?,
+                p256dh: r.get(2)?,
+                auth: r.get(3)?,
+            },
+        ))
+    })?;
+    let all: Vec<_> = rows.collect::<Result<_, _>>()?;
+    Ok(all
+        .into_iter()
+        .filter(|(g, _)| guest_ids.contains(g))
+        .collect())
 }
 
 /// A comment for someone's digest.
@@ -2803,7 +3122,7 @@ pub fn take_due_digests(
                 "SELECT e.id, e.title, a.name, cm.content, cm.private \
                  FROM comments cm JOIN events e ON e.id = cm.event_id JOIN guests a ON a.id = cm.guest_id \
                  JOIN invitations i ON i.event_id = cm.event_id AND i.guest_id = ? \
-                 WHERE cm.created_at > CAST(? AS TIMESTAMP) AND cm.guest_id <> ? \
+                 WHERE cm.created_at > CAST(? AS TIMESTAMP) AND cm.guest_id <> ? AND cm.deleted_at IS NULL \
                    AND (NOT cm.private OR coalesce(i.host, false) \
                         OR EXISTS (SELECT 1 FROM comments root WHERE root.id = cm.parent_id AND root.guest_id = i.guest_id)) \
                  ORDER BY e.starts_at, e.id, cm.created_at, cm.id",
@@ -2839,9 +3158,14 @@ pub struct Recipient {
     pub guest: Guest,
     pub response: Option<String>,
     pub is_host: bool,
+    /// Wants this kind by email (and has an address).
+    pub by_email: bool,
+    /// Wants this kind in a browser (and has one signed in with it on).
+    pub by_push: bool,
 }
 
-/// Everyone invited to the event who wants email, or just `only` of them.
+/// Everyone invited to the event who wants this kind of notification, by
+/// email or in a browser, or just `only` of them.
 pub fn recipients(
     c: &Connection,
     event_id: i64,
@@ -2849,17 +3173,20 @@ pub fn recipients(
     kind: EmailKind,
 ) -> anyhow::Result<Vec<Recipient>> {
     let mut stmt = c.prepare(&format!(
-        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false) \
+        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), {email}, {push} \
          FROM invitations i JOIN guests g ON g.id = i.guest_id \
-         WHERE i.event_id = ? AND g.email IS NOT NULL AND {} \
+         WHERE i.event_id = ? AND ({email} OR {push}) \
          ORDER BY g.id",
-        kind.column()
+        email = kind.by_email(),
+        push = kind.by_push(),
     ))?;
     let rows = stmt.query_map([event_id], |r| {
         Ok(Recipient {
             guest: guest_from_row(r)?,
             response: r.get(GUEST_COL_COUNT)?,
             is_host: r.get(GUEST_COL_COUNT + 1)?,
+            by_email: r.get(GUEST_COL_COUNT + 2)?,
+            by_push: r.get(GUEST_COL_COUNT + 3)?,
         })
     })?;
     let all: Vec<Recipient> = rows.collect::<Result<_, _>>()?;
@@ -2872,14 +3199,14 @@ pub fn recipients(
     })
 }
 
-/// Who to email about a new reply `reply_id`: everyone else in its thread
-/// (whoever started it, and whoever has replied) who is still invited, has
-/// an email and wants replies. A private thread only ever reaches its
-/// starter and hosts. Also returns the thread's first comment.
+/// Who to tell about a new reply `reply_id`: everyone else in its thread
+/// (whoever started it, and whoever has replied) who is still invited and
+/// wants replies, by email or in a browser. A private thread only ever
+/// reaches its starter and hosts. Also returns the thread's first comment.
 pub fn reply_recipients(
     c: &Connection,
     reply_id: i64,
-) -> anyhow::Result<Option<(Comment, Vec<Guest>)>> {
+) -> anyhow::Result<Option<(Comment, Vec<Recipient>)>> {
     let root: Option<Comment> = c
         .query_row(
             &format!(
@@ -2892,16 +3219,17 @@ pub fn reply_recipients(
         .optional()?;
     let Some(root) = root else { return Ok(None) };
     let mut stmt = c.prepare(&format!(
-        "SELECT {GUEST_COLS_G} FROM guests g \
+        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), {email}, {push} FROM guests g \
          JOIN invitations i ON i.guest_id = g.id AND i.event_id = ? \
          WHERE g.id IN (SELECT guest_id FROM comments WHERE id = ? OR parent_id = ?) \
            AND g.id <> (SELECT guest_id FROM comments WHERE id = ?) \
-           AND g.email IS NOT NULL AND {} \
+           AND ({email} OR {push}) \
            AND (NOT ? OR g.id = ? OR coalesce(i.host, false)) \
            AND NOT EXISTS (SELECT 1 FROM reply_mails rm WHERE rm.guest_id = g.id AND rm.root_id = ? \
                 AND rm.sent_at >= coalesce(i.seen_at, TIMESTAMP '1970-01-01')) \
          ORDER BY g.id",
-        EmailKind::Replies.column()
+        email = EmailKind::Replies.by_email(),
+        push = EmailKind::Replies.by_push(),
     ))?;
     let rows = stmt.query_map(
         params![
@@ -2913,7 +3241,15 @@ pub fn reply_recipients(
             root.guest_id,
             root.id
         ],
-        guest_from_row,
+        |r| {
+            Ok(Recipient {
+                guest: guest_from_row(r)?,
+                response: r.get(GUEST_COL_COUNT)?,
+                is_host: r.get(GUEST_COL_COUNT + 1)?,
+                by_email: r.get(GUEST_COL_COUNT + 2)?,
+                by_push: r.get(GUEST_COL_COUNT + 3)?,
+            })
+        },
     )?;
     let guests = rows.collect::<Result<_, _>>()?;
     Ok(Some((root, guests)))
@@ -3044,15 +3380,17 @@ pub fn take_due_reminders(
     let until = now.checked_add(REMINDER_AHEAD)?;
     let quiet = utc_civil(now_utc.checked_sub(REMINDER_QUIET)?);
     let mut stmt = t.prepare(&format!(
-        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), e.id \
+        "SELECT {GUEST_COLS_G}, i.response, coalesce(i.host, false), e.id, {email}, {push} \
          FROM invitations i JOIN guests g ON g.id = i.guest_id JOIN events e ON e.id = i.event_id \
          WHERE i.response IN ('yes', 'maybe') AND i.reminded_at IS NULL AND e.cancelled_at IS NULL \
            AND NOT coalesce(i.host, false) \
            AND e.starts_at > CAST(? AS TIMESTAMP) AND e.starts_at <= CAST(? AS TIMESTAMP) \
            AND (i.invited_at IS NULL OR i.invited_at <= CAST(? AS TIMESTAMP)) \
            AND (i.responded_at IS NULL OR epoch_us(i.responded_at) <= ?) \
-           AND g.email IS NOT NULL AND coalesce(g.email_reminders, false) \
-         ORDER BY e.starts_at, g.id"
+           AND ({email} OR {push}) \
+         ORDER BY e.starts_at, g.id",
+        email = EmailKind::Reminders.by_email(),
+        push = EmailKind::Reminders.by_push(),
     ))?;
     // Someone who answered within the quiet time has the party in mind.
     let answered_before = now_utc.checked_sub(REMINDER_QUIET)?.as_microsecond();
@@ -3069,6 +3407,8 @@ pub fn take_due_reminders(
                     guest: guest_from_row(r)?,
                     response: r.get(GUEST_COL_COUNT)?,
                     is_host: r.get(GUEST_COL_COUNT + 1)?,
+                    by_email: r.get(GUEST_COL_COUNT + 3)?,
+                    by_push: r.get(GUEST_COL_COUNT + 4)?,
                 },
                 r.get::<_, i64>(GUEST_COL_COUNT + 2)?,
             ))
@@ -4084,12 +4424,12 @@ pub fn feed_comments(
     let mut stmt = c.prepare(&format!(
         "SELECT c.id, c.event_id, c.guest_id, g.name, strftime(c.created_at, {SQL_ISO}), \
                 c.content, c.private, coalesce(c.announcement, false), c.parent_id, \
-                strftime(c.edited_at, {SQL_ISO}), e.title \
+                strftime(c.edited_at, {SQL_ISO}), c.deleted_at IS NOT NULL, e.title \
          FROM comments c \
          JOIN guests g ON g.id = c.guest_id \
          JOIN events e ON e.id = c.event_id \
          WHERE c.event_id IN (SELECT event_id FROM invitations WHERE guest_id = ?) \
-           AND c.guest_id <> ? \
+           AND c.guest_id <> ? AND c.deleted_at IS NULL \
            AND (NOT c.private \
                 OR EXISTS (SELECT 1 FROM comments root WHERE root.id = c.parent_id AND root.guest_id = ?) \
                 OR EXISTS (SELECT 1 FROM invitations h \
@@ -4101,7 +4441,7 @@ pub fn feed_comments(
         |r| {
             Ok(FeedComment {
                 comment: comment_from_row(r)?,
-                event_title: r.get(10)?,
+                event_title: r.get(11)?,
             })
         },
     )?;
@@ -5004,6 +5344,113 @@ mod notification_tests {
     }
 
     #[test]
+    fn announcement_emails_follow_change_emails_until_chosen() {
+        let (c, ev) = db("2099-05-15T18:00", 48);
+        let told = |c: &Connection, kind| {
+            recipients(c, ev, None, kind)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.guest.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(email_prefs(&c, 1).unwrap().announcements);
+        // Someone who turned change emails off before announcements had
+        // their own choice doesn't start getting them.
+        c.execute(
+            "UPDATE guests SET email_changes = false, email_announcements = NULL WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(!email_prefs(&c, 1).unwrap().announcements);
+        assert!(!told(&c, EmailKind::Announcements).contains(&1));
+        // Once chosen, each is its own.
+        let p = email_prefs(&c, 1).unwrap();
+        set_email_prefs(
+            &c,
+            1,
+            &EmailPrefs {
+                announcements: true,
+                ..p
+            },
+        )
+        .unwrap();
+        assert!(told(&c, EmailKind::Announcements).contains(&1));
+        assert!(!told(&c, EmailKind::Changes).contains(&1));
+    }
+
+    #[test]
+    fn browser_notifications_follow_their_own_choices_and_sign_ins() {
+        let (c, ev) = db("2099-05-15T18:00", 48);
+        // Ben has no email: only a browser can reach him.
+        c.execute("UPDATE guests SET email = NULL WHERE id = 2", [])
+            .unwrap();
+        let told = |c: &Connection, kind| {
+            recipients(c, ev, None, kind)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.guest.id, r.by_email, r.by_push))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(told(&c, EmailKind::Changes), vec![(1, true, false)]);
+
+        let session = create_session(&c, 2).unwrap();
+        let sub = crate::push::Subscription {
+            endpoint: "https://push.example.net/ben".into(),
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+                .into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        };
+        save_push_subscription(&c, 2, &session, &sub, crate::clock::now()).unwrap();
+        // Subscribing again from the same browser doesn't double up.
+        save_push_subscription(&c, 2, &session, &sub, crate::clock::now()).unwrap();
+        assert_eq!(push_browsers(&c, 2).unwrap(), 1);
+        assert_eq!(push_subscriptions(&c, &[2]).unwrap().len(), 1);
+        assert_eq!(
+            told(&c, EmailKind::Changes),
+            vec![(1, true, false), (2, false, true)]
+        );
+
+        // Every kind is on in browsers until he turns one off.
+        let mut p = push_prefs(&c, 2).unwrap();
+        assert!(
+            p.invites && p.announcements && p.changes && p.reminders && p.requests && p.replies
+        );
+        p.announcements = false;
+        set_push_prefs(&c, 2, &p).unwrap();
+        assert_eq!(told(&c, EmailKind::Announcements), vec![(1, true, false)]);
+        assert_eq!(told(&c, EmailKind::Changes).len(), 2);
+
+        // Signing that browser out stops its notifications.
+        end_session(&c, &session).unwrap();
+        assert_eq!(told(&c, EmailKind::Changes), vec![(1, true, false)]);
+        assert_eq!(push_browsers(&c, 2).unwrap(), 0);
+        assert!(push_subscriptions(&c, &[2]).unwrap().is_empty());
+
+        // A browser turning them off (or its push service saying it's gone)
+        // forgets it; only its own guest can turn it off.
+        let session = create_session(&c, 2).unwrap();
+        save_push_subscription(&c, 2, &session, &sub, crate::clock::now()).unwrap();
+        delete_push_subscription(&c, &sub.endpoint, Some(1)).unwrap();
+        assert_eq!(push_browsers(&c, 2).unwrap(), 1);
+        delete_push_subscription(&c, &sub.endpoint, Some(2)).unwrap();
+        assert_eq!(push_browsers(&c, 2).unwrap(), 0);
+
+        // A browser that finds it has no subscription anymore (blocked in
+        // its settings) clears what the site kept for it, and only that.
+        let other = create_session(&c, 2).unwrap();
+        let other_sub = crate::push::Subscription {
+            endpoint: "https://push.example.net/ben-laptop".into(),
+            ..sub.clone()
+        };
+        save_push_subscription(&c, 2, &session, &sub, crate::clock::now()).unwrap();
+        save_push_subscription(&c, 2, &other, &other_sub, crate::clock::now()).unwrap();
+        delete_session_push_subscriptions(&c, &session).unwrap();
+        let left = push_subscriptions(&c, &[2]).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1.endpoint, other_sub.endpoint);
+    }
+
+    #[test]
     fn reminders_and_request_emails_are_opt_in() {
         let (mut c, ev) = db("2099-05-15T18:00", 48);
         c.execute("UPDATE guests SET email_reminders = NULL", [])
@@ -5355,11 +5802,11 @@ mod notification_tests {
             (1, ev, 2)
         );
         assert!(matches!(
-            host_invite_from(&mut c, picnic.id, 2, ev, false, at).unwrap(),
+            host_invite_from(&mut c, picnic.id, 2, ev, false, at, false).unwrap(),
             HostInviteOutcome::NotHost
         ));
         let HostInviteOutcome::Done(done) =
-            host_invite_from(&mut c, picnic.id, 1, ev, true, at).unwrap()
+            host_invite_from(&mut c, picnic.id, 1, ev, true, at, false).unwrap()
         else {
             panic!()
         };
@@ -5375,6 +5822,78 @@ mod notification_tests {
             1,
             "Sam's left"
         );
+    }
+
+    #[test]
+    fn inviting_someone_again_resends_if_they_havent_answered_in_a_while() {
+        let (mut c, ev) = db("2099-05-15T18:00", 0);
+        c.execute(
+            "UPDATE invitations SET response = NULL WHERE guest_id = 2",
+            [],
+        )
+        .unwrap();
+        let at: DateTime = "2099-05-01T12:00".parse().unwrap();
+        let ben = HostInviteRow {
+            line: 1,
+            name: None,
+            email: "ben@example.test".into(),
+        };
+        let again = |c: &mut Connection, resend: bool| {
+            let HostInviteOutcome::Done(done) =
+                host_invite(c, ev, 1, std::slice::from_ref(&ben), at, resend).unwrap()
+            else {
+                panic!()
+            };
+            (done[0].already_invited, done[0].resent)
+        };
+        let sql = |c: &Connection, q: &str| c.execute(q, []).unwrap();
+        assert_eq!(again(&mut c, true), (true, false), "invited just now");
+        sql(
+            &c,
+            "UPDATE invitations SET invited_at = invited_at - INTERVAL 4 DAY WHERE guest_id = 2",
+        );
+        assert_eq!(
+            again(&mut c, false),
+            (true, false),
+            "the site doesn't email"
+        );
+        assert_eq!(again(&mut c, true), (true, true), "4 days on, no answer");
+        assert_eq!(again(&mut c, true), (true, false), "sent again just now");
+        sql(
+            &c,
+            "UPDATE invitations SET resent_at = resent_at - INTERVAL 4 DAY WHERE guest_id = 2",
+        );
+        sql(&c, "UPDATE guests SET email_invites = false WHERE id = 2");
+        assert_eq!(again(&mut c, true), (true, false), "invitation emails off");
+        sql(&c, "UPDATE guests SET email_invites = true WHERE id = 2");
+        sql(
+            &c,
+            "UPDATE invitations SET response = 'no' WHERE guest_id = 2",
+        );
+        assert_eq!(again(&mut c, true), (true, false), "they answered");
+        sql(
+            &c,
+            "UPDATE invitations SET response = NULL WHERE guest_id = 2",
+        );
+        assert_eq!(
+            again(&mut c, true),
+            (true, true),
+            "4 days after the last resend"
+        );
+        let ines = HostInviteRow {
+            line: 1,
+            name: None,
+            email: "ines@example.test".into(),
+        };
+        sql(
+            &c,
+            "UPDATE invitations SET invited_at = invited_at - INTERVAL 4 DAY WHERE guest_id = 1",
+        );
+        let HostInviteOutcome::Done(done) = host_invite(&mut c, ev, 1, &[ines], at, true).unwrap()
+        else {
+            panic!()
+        };
+        assert!(!done[0].resent, "a host isn't sent their own invitation");
     }
 
     #[test]
@@ -5474,7 +5993,7 @@ mod notification_tests {
                 .unwrap()
                 .1
                 .into_iter()
-                .map(|g| g.name)
+                .map(|g| g.guest.name)
                 .collect()
         };
         assert_eq!(
@@ -5680,6 +6199,78 @@ mod notification_tests {
         assert!(mine.private, "still private");
         assert!(mine.edited_at.is_some());
         assert!(own_comment(&c, id, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_the_author_deletes_a_comment_and_can_undo_it() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let CommentAdded::Added { id, .. } = add_comment(
+            &mut c,
+            ev,
+            2,
+            NewComment {
+                content: "Bringing chips",
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(
+            !delete_comment(&c, ev, id, 1, now()).unwrap(),
+            "not even a host deletes someone else's"
+        );
+        assert!(
+            !delete_comment(&c, ev + 1, id, 2, now()).unwrap(),
+            "only on its party"
+        );
+        assert!(delete_comment(&c, ev, id, 2, now()).unwrap());
+        assert!(
+            !delete_comment(&c, ev, id, 2, now()).unwrap(),
+            "already gone"
+        );
+        // Still there for the page (to hold its replies' place), marked.
+        let seen = comments_visible_to(&mut c, 1, &[ev]).unwrap();
+        assert!(seen.iter().any(|x| x.id == id && x.deleted));
+        // Gone from the feed, unread counts and editing.
+        assert!(feed_comments(&mut c, 1, 50).unwrap().is_empty());
+        assert_eq!(unseen(&c, 1, &[ev]).unwrap()[&ev].0, 0);
+        assert!(own_comment(&c, id, 2).unwrap().is_none());
+        assert!(!edit_comment(&c, id, 2, "Changed", now()).unwrap());
+        // Undo: back as it was.
+        assert!(!restore_comment(&c, ev, id, 1).unwrap(), "only its author");
+        assert!(restore_comment(&c, ev, id, 2).unwrap());
+        assert!(!restore_comment(&c, ev, id, 2).unwrap(), "not deleted now");
+        let back = own_comment(&c, id, 2).unwrap().unwrap();
+        assert_eq!(
+            (back.content.as_str(), back.deleted),
+            ("Bringing chips", false)
+        );
+        assert_eq!(feed_comments(&mut c, 1, 50).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_announcement_leaves_the_calendar() {
+        let (mut c, ev) = db("2099-05-15T18:00", 48);
+        let CommentAdded::Added { id, announcement } = add_comment(
+            &mut c,
+            ev,
+            1,
+            NewComment {
+                content: "Moved inside: rain",
+                announce: true,
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(announcement);
+        assert_eq!(announcements(&c, &[ev]).unwrap().len(), 1);
+        assert!(delete_comment(&c, ev, id, 1, now()).unwrap());
+        assert!(announcements(&c, &[ev]).unwrap().is_empty());
     }
 
     fn comment_at(c: &mut Connection, ev: i64, guest: i64, text: &str, private: bool, at: &str) {

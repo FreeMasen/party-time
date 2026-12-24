@@ -28,7 +28,8 @@ bringing what, and the talk about each party, in one place.
   (`Name <email>`), with an optional note for the invitation email, or invite
   everyone from another party they hosted. With email on, invitations go out
   by email by themselves; without it, the page gives each new person's link
-  to send.
+  to send. Inviting someone again who hasn't answered, 3 days or more after
+  their last invitation, sends it again.
 - Guests can ask the host to invite someone; hosts invite or decline.
 - Who's coming: names of who's going (unless they keep their answer private),
   counts of maybe and can't make it, and a guest list download for hosts.
@@ -41,9 +42,10 @@ bringing what, and the talk about each party, in one place.
   still needed, or give it back. This is where "what are you bringing"
   goes, not the comments.
 - Comments, the only form on the page: newest conversation first, replies
-  under each in order. Reply to a comment, edit your own, or post
-  privately (only the hosts see it, and they can answer just you). Hosts
-  can make a comment an announcement: pinned, and emailed to everyone.
+  under each in order. Reply to a comment, edit or delete your own (with
+  an undo), or post privately (only the hosts see it, and they can answer
+  just you). Hosts can make a comment an announcement: marked out among
+  the comments, linked from the top of the party, and emailed to everyone.
 - "Since you last looked" sums up what's new.
 
 **Keeping up**
@@ -63,7 +65,61 @@ bringing what, and the talk about each party, in one place.
   (PARTY_LINK_DAYS), letting guests ask to host (PARTY_HOST_REQUESTS) and
   passkeys (PARTY_PASSKEYS).
 
-## 0.1.0-rc5 (unreleased)
+## 0.1.0-rc6 (unreleased)
+
+- Browser notifications (Web Push): guests turn them on per browser on
+  "Your link and settings", and choose kind by kind, beside email, what
+  they're told about: invitations, announcements, changes, day-before
+  reminders, replies and invite requests. They reach a browser even with
+  the site closed, stop when that browser signs out, and need HTTPS.
+  `PARTY_PUSH` (asked by `party-time init`, on by default) turns them off
+  for the site; the site's key is made on first start and kept in the
+  database. A browser whose notifications were blocked in its settings is
+  forgotten the next time it opens "Your link and settings" (or the next
+  time a push to it is refused), and one holding a subscription from an
+  older site key quietly gets a new one there.
+- `party-time push show` says how many browsers have notifications on;
+  `push new-key` replaces the key they're signed with (say, after a
+  snapshot got out). Every browser's notifications stop until its guest
+  next opens "Your link and settings", which renews them without asking.
+- `snapshot` saves its file readable only by you: it holds every guest's
+  link and sign-ins, and the key browser notifications are signed with.
+- Announcements by email are their own choice now, apart from changes
+  (guests who turned change emails off keep announcements off).
+
+- Reply opens its own box under the thread it answers, with the cursor
+  already in it, instead of turning the comment box at the top into a
+  reply. The comment box at the top stays as it was.
+
+- Each party on the events page (and past events) sits in its own
+  bordered box, in every look, drawn in the look's text colour so it
+  stands out as much as the words do (white on axist's dark). Comments'
+  and replies' left edges are drawn the same way. New, private and
+  announcement comments take their colours from the look where it has
+  them (its link, secondary and warning colours); private ones also have
+  a dashed edge, so they stand apart in every look. Under magick it's framed like a grimoire
+  page: a fine double rule, with ☾ ✦ ☽ breaking the top and a ✦ the bottom.
+
+- Delete your own comments, from "Edit or delete". The party's page offers
+  Undo straight after. Others see a deleted comment only while it has
+  replies that aren't deleted, as "Message deleted", so the replies keep
+  their place; otherwise it's gone. Its author still sees it, struck
+  through, with Undo.
+  Deleted comments leave feeds, digests, calendars and "new" counts, and
+  `party-time comments` marks them.
+- Announcements sit among the comments, with an amber border, instead of in
+  boxes at the top of the party. The top links to the latest ("Jump to the
+  latest announcement") and, when there are more, to a page of all of them;
+  each announcement links to the one before it. Links into folded older
+  comments open them.
+
+- A host inviting someone who's already invited sends the invitation again
+  ("Still invited: …") if they haven't answered and the last one went out
+  3 days ago or more, in case it never reached them. Sooner than that, or
+  once they've answered, it's still "Already invited", and the page now
+  says when inviting again would resend.
+
+## 0.1.0-rc5
 
 - Eight more looks for `party-time css set`: classless, spcss, sumi,
   bahunya, magick, axist, mercury and fieber. Each follows the visitor's

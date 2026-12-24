@@ -179,6 +179,27 @@
     <button type="submit" class="{{ cls.button }}">Save</button>
     <a href="/events/{{ invite.id }}#comment-{{ comment.id }}">Cancel</a>
 </form>
+<form method="post" action="/events/{{ invite.id }}/comments/{{ comment.id }}/delete" class="comment-delete">
+    <p>Or take it down: <button type="submit" class="{{ cls.button_secondary or cls.button }}">Delete it</button>
+        <small class="{{ cls.muted }}">You can undo that from the party's page{% if not comment.reply %}, and any
+            replies stay, under “Message deleted”{% endif %}.</small></p>
+</form>
+
+{% elif page == "announcements" %}
+<section class="announcements">
+    {% for a in announcements %}
+    <div id="announcement-{{ a.id }}" class="comment comment-announcement">
+        <p class="comment-meta"><strong>📌 {% if a.mine %}You{% else %}{{ a.author }}{% endif %}</strong>
+            <span class="{{ cls.muted }}">· {{ a.submitted }}</span>{% if a.edited %}
+            <span class="{{ cls.muted }}">(edited {{ a.edited }})</span>{% endif %}</p>
+        <p class="comment-content">{{ a.content }}</p>
+        <p class="comment-edit-link"><a href="/events/{{ invite.id }}#comment-{{ a.id }}">See it among the comments</a></p>
+    </div>
+    {% else %}
+    <p>No announcements on this party.</p>
+    {% endfor %}
+    <p><a href="/events/{{ invite.id }}">Back to {{ invite.title }}</a></p>
+</section>
 
 {% elif page == "restore" %}
 <section class="{{ cls.card }}">

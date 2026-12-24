@@ -1,8 +1,10 @@
 //! Optional passwords: a guest can set one on `/me` and sign in with their
 //! email and it. Stored as Argon2id hashes (PHC strings); never the password.
 
-use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier},
+};
 
 /// Shortest and longest passwords taken, in characters. The cap keeps a
 /// huge paste from tying up a thread hashing it.
@@ -19,10 +21,10 @@ pub fn hash(password: &str) -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|e| anyhow::anyhow!("no random numbers for a salt: {e}"))?;
-    let salt =
-        SaltString::encode_b64(&bytes).map_err(|e| anyhow::anyhow!("encoding a salt: {e}"))?;
+    // The PHC string ($argon2id$v=19$m=...$salt$hash), which carries the
+    // parameters and salt with it; hash_password_into gives only raw bytes.
     Ok(Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &bytes)
         .map_err(|e| anyhow::anyhow!("hashing a password: {e}"))?
         .to_string())
 }
@@ -33,11 +35,8 @@ pub fn hash(password: &str) -> anyhow::Result<String> {
 pub fn verify(password: &str, stored: Option<&str>) -> bool {
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let dummy = DUMMY.get_or_init(|| hash("not anyone's password").unwrap_or_default());
-    let Ok(parsed) = PasswordHash::new(stored.unwrap_or(dummy)) else {
-        return false;
-    };
     Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
+        .verify_password(password.as_bytes(), stored.unwrap_or(dummy))
         .is_ok()
         && stored.is_some()
 }

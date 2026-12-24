@@ -357,13 +357,17 @@ html[data-fw="mvp"] body > header h1 {
 }
 
 .comment {
-  border-left: 3px solid var(--border, rgba(127, 127, 127, 0.4));
+  /* The text's own colour, like the events page's boxes: looks' border
+     colours are often too faint to see (axist's dark one). Private, new
+     and announcements keep their own colours. */
+  border-left: 3px solid currentColor;
   padding-left: 0.75rem;
   margin-bottom: 1rem;
 }
 
 .comment-private {
-  border-left-color: var(--accent-hover, #d4a72c);
+  border-left-color: var(--pt-private);
+  border-left-style: dashed;
 }
 
 .comment-meta {
@@ -396,6 +400,60 @@ html[data-fw="mvp"] body > header h1 {
 .event.card,
 .event.nes-container {
   margin-bottom: 2rem;
+}
+
+/* Each party on the events page sits in its own bordered box, in every
+   look (NES.css draws its own thick frame). The border is the text's own
+   colour, so it matches each look, light or dark: looks' own border
+   colours are often a muted grey that all but vanishes (axist's dark one
+   is #27272a on black). */
+.event-card:not(.nes-container) {
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 1rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+/* magick.css: each party framed like a page of a grimoire, a fine double
+   rule with a moon-and-star ornament breaking the top line (the ✦ magick
+   already puts around the site's title) and a star closing the bottom. */
+html[data-fw="magick"] .event-card {
+  position: relative;
+  border: 3px double var(--fg, currentColor);
+  border-radius: 2px;
+  /* magick's rem is 10px: room inside the rules, and for the ornaments. */
+  padding: 2.6rem 2.4rem 2.2rem;
+  margin: 2.6rem 0 3.4rem;
+}
+html[data-fw="magick"] .event-card::before,
+html[data-fw="magick"] .event-card::after {
+  position: absolute;
+  left: 50%;
+  padding: 0 1rem;
+  background: var(--bg, Canvas);
+  color: var(--fg, currentColor);
+  font-family: "Noto Sans Symbols 2", "Averia Serif Libre", serif;
+  font-size: 1.6rem;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
+html[data-fw="magick"] .event-card::before {
+  content: "☾ ✦ ☽";
+  top: 0;
+  transform: translate(-50%, -60%);
+  letter-spacing: 0.3rem;
+}
+html[data-fw="magick"] .event-card::after {
+  content: "✦";
+  bottom: 0;
+  transform: translate(-50%, 55%);
+  font-size: 1.2rem;
+}
+.event-card > :first-child {
+  margin-top: 0;
+}
+.event-card > :last-child {
+  margin-bottom: 0;
 }
 
 /* Separate the event page's description from the RSVP button above it. */
@@ -566,6 +624,55 @@ html[data-fw="mvp"] body > header h1 {
     margin: 0.75rem 0;
     padding: 0.25rem 0.75rem 0.5rem;
 }
+/* What to be told about, by email and in browsers: a row per kind, a
+   checkbox per way. */
+.notify-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.5rem 0;
+}
+.notify-table th,
+.notify-table td {
+    padding: 0.4rem 0.5rem;
+    border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+    text-align: left;
+    vertical-align: middle;
+}
+.notify-table th[scope="row"] {
+    font-weight: normal;
+}
+.notify-table thead th:not(:first-child),
+.notify-table td {
+    width: 6.5rem;
+    text-align: center;
+    white-space: nowrap;
+}
+.notify-table input[type="checkbox"] {
+    margin: 0;
+}
+.notify-table td label {
+    display: inline-flex;
+    margin: 0;
+}
+/* Row labels read like the rest of the page (classless.css styles every
+   th as a white-on-colour header). */
+.notify-table tbody th {
+    background: none;
+    color: inherit;
+    text-transform: none;
+    letter-spacing: normal;
+}
+/* magick.css lays forms out in two columns; this one reads top to bottom. */
+html[data-fw="magick"] form.email-prefs {
+    display: block;
+}
+.push-browser button {
+    width: auto;
+}
+/* Frameworks style buttons display: inline-block, over [hidden]. */
+.push-browser button[hidden] {
+    display: none;
+}
 
 /* "✓ Saved: you're going, bringing Ana. 19 going now." after an RSVP. */
 .rsvp-saved,
@@ -583,6 +690,46 @@ html[data-fw="mvp"] body > header h1 {
     margin: 0.5rem 0;
 }
 
+/* Colours that mark comments out: new ones, announcements and private
+   ones. Each look's own colour where it has one, read from its variables
+   so it follows light and dark: new is its link or primary colour,
+   announcements its warning colour, private its secondary or accent.
+   Looks without one keep ours (and private falls back to the text colour,
+   its dashed edge setting it apart). */
+:root {
+  --pt-new: #3b6fb6;
+  --pt-notice: #c98a00;
+  --pt-private: currentColor;
+}
+html[data-fw="simple"] { --pt-new: var(--accent); }
+html[data-fw="pico"] {
+  --pt-new: var(--pico-primary);
+  --pt-private: var(--pico-secondary);
+}
+html[data-fw="water"] { --pt-new: var(--links); }
+html[data-fw="new"] {
+  --pt-new: var(--nc-lk-1);
+  --pt-private: var(--nc-ac-1);
+}
+html[data-fw="mvp"] {
+  --pt-new: var(--color-link);
+  --pt-private: var(--color-secondary);
+}
+html[data-fw="holiday"] { --pt-new: var(--link-color); }
+html[data-fw="chota"] { --pt-new: var(--color-primary); }
+html[data-fw="classless"] {
+  --pt-new: var(--link-color);
+  --pt-notice: var(--warning);
+  --pt-private: var(--secondary);
+}
+html[data-fw="sumi"] {
+  --pt-new: var(--s-primary);
+  --pt-notice: var(--s-warning);
+  --pt-private: var(--s-secondary);
+}
+html[data-fw="bahunya"] { --pt-new: var(--links); }
+html[data-fw="mercury"] { --pt-new: var(--m-color-link); }
+
 /* "New since you looked" on the list and the party page. */
 .event-unseen a,
 .whats-new p {
@@ -591,24 +738,47 @@ html[data-fw="mvp"] body > header h1 {
 .whats-new {
     margin: 0 0 1rem;
     padding: 0.5rem 0.75rem;
-    border-left: 4px solid #3b6fb6;
-    background: color-mix(in srgb, #3b6fb6 10%, transparent);
+    border-left: 4px solid var(--pt-new);
+    background: color-mix(in srgb, var(--pt-new) 10%, transparent);
 }
 .comment-new {
-    border-left: 3px solid #3b6fb6;
+    border-left: 3px solid var(--pt-new);
     padding-left: 0.5rem;
 }
 
-/* A host's pinned announcement. */
-.announcement {
-    margin: 0.75rem 0;
-    padding: 0.5rem 0.75rem;
-    border: 2px solid #c98a00;
+/* A host's announcement, among the comments: an amber border all round
+   (a new one keeps the blue edge on the left), and the top of the party
+   links to the latest. */
+.comment-announcement {
+    border: 2px solid var(--pt-notice);
+    border-left-width: 3px;
     border-radius: 4px;
-    background: color-mix(in srgb, #c98a00 10%, transparent);
+    padding: 0.5rem 0.75rem;
+    background: color-mix(in srgb, var(--pt-notice) 8%, transparent);
 }
-.announcement .comment-content {
-    white-space: pre-wrap;
+.comment-announcement.comment-new {
+    border-left-color: var(--pt-new);
+}
+.announcement-links {
+    margin: 0.75rem 0;
+}
+.comment-previous-announcement {
+    margin: 0.25rem 0 0;
+    font-size: 0.9em;
+}
+/* "✓ Deleted. Undo" after deleting a comment. */
+.comment-deleted-note p {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+.comment-deleted-note button[type="submit"] {
+    /* Small, beside the words: Pico makes form buttons full width. */
+    width: auto;
+    margin: 0;
+    padding: 0.15rem 0.75rem;
+    font-size: 0.9em;
 }
 .comments-older summary {
     cursor: pointer;
@@ -681,15 +851,32 @@ html[data-fw="mvp"] body > header h1 {
     margin-left: 1.5rem;
     padding-left: 0.75rem;
     border-left: 3px solid currentColor;
-    border-left-color: color-mix(in srgb, currentColor 25%, transparent);
+}
+/* A reply that's private or new keeps that colour. */
+.comment-reply.comment-private {
+    border-left-color: var(--pt-private);
+    border-left-style: dashed;
+}
+.comment-reply.comment-new {
+    border-left-color: var(--pt-new);
 }
 .comment-reply-link {
     margin: 0.25rem 0 0;
     font-size: 0.9em;
 }
-.replying-to {
+/* Reply's own box, under the thread it answers: indented like a reply,
+   its edge in the look's link colour, as where you're writing. */
+.reply-form {
+    margin: 0.5rem 0 1rem 1.5rem;
     padding: 0.5rem 0.75rem;
-    border-left: 3px solid color-mix(in srgb, currentColor 40%, transparent);
+    border-left: 3px solid var(--pt-new);
+}
+.reply-form .replying-to {
+    margin: 0 0 0.5rem;
+}
+.reply-form button[type="submit"] {
+    width: auto;
+    margin-right: 1rem;
 }
 
 /* The hosts' guest list folds away behind its counts. */

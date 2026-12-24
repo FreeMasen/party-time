@@ -12,7 +12,7 @@ use party::{
         ChangeNote, CommentRow, CssInfo, EmailTest, EmailTestResult, EventChangeResult,
         EventCreation, GuestEdit, GuestLink, GuestSummary, HostChangeBody, HostRequests,
         ImportGuests, ImportedRow, InviteResult, MergeRequest, MergeResult, NewEvent, NewGuest,
-        NewInvite, RsvpRow, SetCss,
+        NewInvite, PushInfo, RsvpRow, SetCss,
     },
     client::AdminClient,
     data::{self, Event},
@@ -49,7 +49,7 @@ struct Cli {
     #[arg(long, env = "PARTY_DB", default_value = "data.duckdb", global = true)]
     db: PathBuf,
 
-    /// Base URL used in invite links, e.g. https://mashton.party. Used by
+    /// Base URL used in invite links; Used by
     /// `serve` and `init`.
     #[arg(
         long,
@@ -134,12 +134,22 @@ enum Command {
         #[arg(long, env = "PARTY_PASSKEYS", default_value = "on",
               value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         passkeys: bool,
+        /// Let guests turn on notifications in their browsers, beside email
+        /// ("on" or "off"). Browsers only allow them over HTTPS (or on
+        /// localhost).
+        #[arg(long, env = "PARTY_PUSH", default_value = "on",
+              value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        push: bool,
         #[command(flatten)]
         email: party::email::EmailConfig,
     },
     /// Show or change the site's CSS framework. Takes effect immediately.
     #[command(subcommand)]
     Css(CssCommand),
+    /// Browser notifications (PARTY_PUSH): how many browsers have them on,
+    /// or a new key for them.
+    #[command(subcommand)]
+    Push(PushCommand),
     /// Add or remove an event's hosts.
     #[command(subcommand)]
     Host(HostCommand),
@@ -175,7 +185,9 @@ enum Command {
     /// Save a backup of the database as a .tar.xz, while the server keeps
     /// running. Restore by stopping the server, deleting any leftover .wal
     /// file next to the database, and extracting it in place of the
-    /// database file.
+    /// database file. Keep it private (it's saved readable only by you): it
+    /// holds every guest's link and sign-ins, and the key browser
+    /// notifications are signed with.
     Snapshot {
         /// Where to save it. Defaults to party-snapshot-<time>.tar.xz here.
         #[arg(long, short)]
@@ -321,6 +333,18 @@ enum CssCommand {
         /// e.g. pico, water, or https://example.com/theme.css
         framework: String,
     },
+}
+
+#[derive(Subcommand)]
+enum PushCommand {
+    /// Whether guests can turn on browser notifications, and how many have.
+    Show,
+    /// Replace the key browser notifications are signed with, say after a
+    /// snapshot (which holds it) got out: whoever has the old key could
+    /// send notifications to guests' browsers as the site. Every browser's
+    /// notifications stop until its guest next opens "Your link and
+    /// settings", which renews them without asking again.
+    NewKey,
 }
 
 #[derive(Subcommand)]
@@ -478,6 +502,7 @@ fn main() -> anyhow::Result<()> {
             link_days,
             host_requests,
             passkeys,
+            push,
             email,
         } => {
             let (db, public_url) = (cli.db, cli.public_url);
@@ -497,6 +522,7 @@ fn main() -> anyhow::Result<()> {
                 link_days,
                 host_requests,
                 passkeys,
+                push,
                 &email,
                 &cli.admin_token_file,
             ))
@@ -590,6 +616,7 @@ async fn serve(
     link_days: u32,
     host_requests: bool,
     passkeys: bool,
+    push: bool,
     email: &party::email::EmailConfig,
     token_file: &Path,
 ) -> anyhow::Result<()> {
@@ -632,7 +659,18 @@ async fn serve(
         .with_mailer(mailer)
         .with_host_requests(host_requests)
         .with_passkeys(passkeys)
-        .with_link_days(link_days);
+        .with_link_days(link_days)
+        .with_push(push)
+        .await
+        .context("browser notifications' key")?;
+    match (state.push(), state.public_url.starts_with("https://")) {
+        (Some(_), false) if !state.public_url.contains("://localhost") => tracing::warn!(
+            "browser notifications are on, but browsers only allow them over HTTPS; {} isn't",
+            state.public_url
+        ),
+        (Some(_), _) => tracing::info!("guests can turn on notifications in their browsers"),
+        (None, _) => tracing::info!("browser notifications are off"),
+    }
     match &state.passkeys {
         Some(rp) if !rp.origin.starts_with("https://") && rp.id != "localhost" => {
             tracing::warn!(
@@ -683,6 +721,18 @@ async fn serve(
 }
 
 /// Writes `contents` to `path`, readable only by the current user.
+fn print_push(info: &PushInfo) {
+    if !info.on {
+        println!("Browser notifications are off (PARTY_PUSH=off).");
+    }
+    match (info.browsers, info.guests) {
+        (0, _) => println!("No browser has notifications on."),
+        (1, _) => println!("1 browser has notifications on."),
+        (b, 1) => println!("{b} browsers have notifications on, all one guest's."),
+        (b, g) => println!("{b} browsers have notifications on, for {g} guests."),
+    }
+}
+
 fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -951,6 +1001,32 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let info: CssInfo = client.post("/css", &SetCss { spec: framework })?;
             println!("Switched; pages use it on their next load.");
             print_css(&info);
+        }
+        Command::Push(PushCommand::Show) => {
+            let info: PushInfo = client.get("/push")?;
+            print_push(&info);
+        }
+        Command::Push(PushCommand::NewKey) => {
+            let info: PushInfo = client.post("/push/new-key", &serde_json::json!({}))?;
+            let dropped = info.dropped.unwrap_or(0);
+            println!(
+                "New key saved; the old one can't send to anyone now. {}",
+                match dropped {
+                    0 => "No browser had notifications on.".to_string(),
+                    1 => "One browser's notifications stop until its guest opens \
+                          \"Your link and settings\" again, which renews them."
+                        .to_string(),
+                    n => format!(
+                        "{n} browsers' notifications stop until their guests open \
+                         \"Your link and settings\" again, which renews them."
+                    ),
+                }
+            );
+            if !info.on {
+                println!(
+                    "(Browser notifications are off: PARTY_PUSH. The key is kept for when they're on.)"
+                );
+            }
         }
         Command::Host(HostCommand::Add { event, guest }) => {
             let g: GuestLink = client.post(
@@ -1318,7 +1394,15 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             } in comments
             {
                 let private = if c.private { "  [private]" } else { "" };
-                println!("{submitted}  {} (guest {}){private}", c.author, c.guest_id);
+                let deleted = if c.deleted {
+                    "  [deleted by its author]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{submitted}  {} (guest {}){private}{deleted}",
+                    c.author, c.guest_id
+                );
                 for line in c.content.lines() {
                     println!("    {line}");
                 }
@@ -1329,10 +1413,14 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
             let path = output.unwrap_or_else(|| {
                 PathBuf::from(suggested.unwrap_or_else(|| "party-snapshot.tar.xz".into()))
             });
-            // create_new: never overwrite an existing backup.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            // create_new: never overwrite an existing backup. Only its owner
+            // can read it: it holds every guest's link and sign-ins, and the
+            // key browser notifications are signed with.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options
                 .open(&path)
                 .with_context(|| format!("creating {}", path.display()))?;
             std::io::Write::write_all(&mut file, &archive)

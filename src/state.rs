@@ -22,7 +22,7 @@ pub struct AppState {
     /// so no write is in flight while it checkpoints and reads the file.
     gate: Arc<tokio::sync::RwLock<()>>,
     pub templates: Arc<minijinja::Environment<'static>>,
-    /// Where guests reach the site, e.g. `https://mashton.party`. Used to
+    /// Where guests reach the site; Used to
     /// build invite links.
     pub public_url: Arc<str>,
     /// Shared secret the CLI must present to the admin API.
@@ -42,6 +42,9 @@ pub struct AppState {
     pub link_days: Option<u32>,
     /// Who passkeys are for, when they're on (`PARTY_PASSKEYS`).
     pub passkeys: Option<Arc<crate::passkey::RelyingParty>>,
+    /// The site's key for browser notifications, when they're on
+    /// (`PARTY_PUSH`). Replaced live by `party-time push new-key`.
+    push: Option<Arc<RwLock<Arc<crate::push::Vapid>>>>,
     /// Recent sign-in-email requests per client address (see
     /// `sign_in_allowed`). In memory: a restart forgets them, which is fine.
     sign_in_ips: Arc<Mutex<HashMap<IpAddr, Vec<jiff::Timestamp>>>>,
@@ -84,6 +87,7 @@ impl AppState {
             host_requests: false,
             link_days: None,
             passkeys: None,
+            push: None,
             sign_in_ips: Arc::default(),
             password_ips: Arc::default(),
             css: Arc::new(RwLock::new(CssChoice::default_choice())),
@@ -103,7 +107,13 @@ impl AppState {
         Ok(state)
     }
 
-    /// The site's host name, e.g. "mashton.party", for emails.
+    /// Whether anything can reach guests: outgoing email, or browser
+    /// notifications.
+    pub fn notifies(&self) -> bool {
+        self.mailer.is_some() || self.push_on()
+    }
+
+    /// The site's host name
     pub fn site_name(&self) -> String {
         let rest = self
             .public_url
@@ -158,6 +168,67 @@ impl AppState {
             .flatten()
             .map(Arc::new);
         self
+    }
+
+    /// Lets guests turn on browser notifications. The site's key pair is
+    /// made the first time and kept in the database, so browsers that
+    /// subscribed keep working across restarts.
+    pub async fn with_push(mut self, on: bool) -> anyhow::Result<Self> {
+        if !on {
+            self.push = None;
+            return Ok(self);
+        }
+        let saved = self
+            .db(|c| data::get_setting(c, crate::push::VAPID_KEY))
+            .await?;
+        let pkcs8 = match saved.as_deref().and_then(crate::passkey::from_b64url) {
+            Some(k) => k,
+            None => {
+                let k = crate::push::Vapid::generate()?;
+                let text = crate::passkey::b64url(&k);
+                self.db(move |c| data::set_setting(c, crate::push::VAPID_KEY, &text))
+                    .await?;
+                k
+            }
+        };
+        let vapid = crate::push::Vapid::from_pkcs8(&pkcs8, &self.public_url)?;
+        self.push = Some(Arc::new(RwLock::new(Arc::new(vapid))));
+        Ok(self)
+    }
+
+    /// The site's key for browser notifications; None when they're off.
+    pub fn push(&self) -> Option<Arc<crate::push::Vapid>> {
+        self.push.as_ref().map(|k| k.read().unwrap().clone())
+    }
+
+    /// Whether guests can turn on browser notifications.
+    pub fn push_on(&self) -> bool {
+        self.push.is_some()
+    }
+
+    /// Replaces the site's key for browser notifications, as after a
+    /// snapshot (which holds it) got out. Every subscription was made for
+    /// the old key and push services refuse them now, so they're dropped;
+    /// each browser gets a new one the next time its guest opens their
+    /// "Your link" page. Saved even with notifications off, for when
+    /// they're turned on. Returns how many subscriptions were dropped.
+    pub async fn new_push_key(&self) -> anyhow::Result<usize> {
+        let pkcs8 = crate::push::Vapid::generate()?;
+        let vapid = crate::push::Vapid::from_pkcs8(&pkcs8, &self.public_url)?;
+        let text = crate::passkey::b64url(&pkcs8);
+        let dropped = self
+            .db(move |c| {
+                let t = c.transaction()?;
+                data::set_setting(&t, crate::push::VAPID_KEY, &text)?;
+                let dropped = data::delete_all_push_subscriptions(&t)?;
+                t.commit()?;
+                Ok(dropped)
+            })
+            .await?;
+        if let Some(key) = &self.push {
+            *key.write().unwrap() = Arc::new(vapid);
+        }
+        Ok(dropped)
     }
 
     /// Lets guests ask to host parties from their page.

@@ -143,7 +143,7 @@
 
 {#- An event's card on the list page (and in lazy-loaded past events). -#}
 {% macro invite_card(invite) %}
-<article id="event-{{ invite.id }}" class="event {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
+<article id="event-{{ invite.id }}" class="event event-card {{ cls.card }}{% if invite.over %} event-over{% endif %}{% if invite.cancelled %} event-cancelled{% endif %}">
     <h2 class="event-title"><a href="/events/{{ invite.id }}">{{ invite.title }}</a></h2>
     {% if invite.unseen_comments or invite.changed_since_seen %}
     <p class="event-unseen"><a href="/events/{{ invite.id }}">New since you looked:

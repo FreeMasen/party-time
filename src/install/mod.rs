@@ -61,6 +61,9 @@ pub struct Answers {
     /// Guests can add passkeys and sign in with them (PARTY_PASSKEYS).
     #[serde(default = "yes")]
     pub passkeys: bool,
+    /// Guests can turn on notifications in their browsers (PARTY_PUSH).
+    #[serde(default = "yes")]
+    pub push: bool,
 }
 
 fn yes() -> bool {
@@ -448,6 +451,15 @@ impl Form<'_> {
             .default(d.passkeys && public_url.starts_with("https://"))
             .interact()?;
 
+        let push = Confirm::with_theme(self.theme)
+            .with_prompt(if public_url.starts_with("https://") {
+                "Let guests turn on notifications in their browsers (announcements, replies, changes...)?"
+            } else {
+                "Let guests turn on browser notifications? (Browsers only allow them over HTTPS, which this address isn't.)"
+            })
+            .default(d.push && public_url.starts_with("https://"))
+            .interact()?;
+
         // A proxy reaches party-time on loopback; without one guests do.
         let listen_default = match (d.listen.parse::<SocketAddr>(), proxy) {
             (Ok(a), Proxy::None) if a.ip().is_loopback() => format!("0.0.0.0:{}", a.port()),
@@ -477,6 +489,7 @@ impl Form<'_> {
             rsvp_grace: rsvp_grace.trim().to_string(),
             host_requests,
             passkeys,
+            push,
             listen: listen.trim().to_string(),
             ..d.clone()
         };
@@ -965,6 +978,10 @@ fn print_summary(plan: &Plan) {
             if a.passkeys { "on" } else { "off" }.to_string(),
         ),
         (
+            "Browser notifications",
+            if a.push { "on" } else { "off" }.to_string(),
+        ),
+        (
             "Personal links work",
             match (a.email.transport, a.link_days) {
                 (Transport::Off, _) | (_, 0) => "forever".to_string(),
@@ -1323,6 +1340,10 @@ fn env_settings(a: &Answers) -> Vec<(&'static str, Option<String>)> {
             "PARTY_PASSKEYS",
             Some(if a.passkeys { "on" } else { "off" }.to_string()),
         ),
+        (
+            "PARTY_PUSH",
+            Some(if a.push { "on" } else { "off" }.to_string()),
+        ),
         // What applies: links can't expire without email to sign in by.
         (
             "PARTY_LINK_DAYS",
@@ -1445,6 +1466,7 @@ fn fresh_answers() -> Answers {
         email: EmailAnswers::default(),
         host_requests: false,
         passkeys: true,
+        push: true,
         // Only asked once email is on; a new install suggests 90 days unused.
         link_days: 90,
     }
@@ -1505,6 +1527,14 @@ fn previous_answers(config_dir: &Path, target: &files::Target) -> (Option<Answer
     // Before PARTY_PASSKEYS existed the server didn't have them; they're on
     // by default now, where browsers allow them.
     a.passkeys = match env.get("PARTY_PASSKEYS") {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "on" | "yes" | "true" | "1"
+        ),
+        None => a.public_url.starts_with("https://"),
+    };
+    // New in rc6: on where browsers allow it, unless turned off.
+    a.push = match env.get("PARTY_PUSH") {
         Some(v) => matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "on" | "yes" | "true" | "1"
@@ -1717,8 +1747,8 @@ mod tests {
     #[test]
     fn hosts_from_urls() {
         assert_eq!(
-            url_host("https://Mashton.Party/").as_deref(),
-            Some("mashton.party")
+            url_host("https://example.com/").as_deref(),
+            Some("example.com")
         );
         assert_eq!(
             url_host("http://party.example.com:6565/x?y").as_deref(),

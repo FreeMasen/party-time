@@ -69,7 +69,8 @@ bringing what, and the talk about each party, in one place.
 
 - Each party on the events page (and past events) sits in its own
   bordered box, in every look, drawn in the look's text colour so it
-  stands out as much as the words do (white on axist's dark). Under magick it's framed like a grimoire
+  stands out as much as the words do (white on axist's dark). Comments'
+  and replies' left edges are drawn the same way. Under magick it's framed like a grimoire
   page: a fine double rule, with ☾ ✦ ☽ breaking the top and a ✦ the bottom.
 
 - Delete your own comments, from "Edit or delete". The party's page offers

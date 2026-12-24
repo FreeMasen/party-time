@@ -357,7 +357,10 @@ html[data-fw="mvp"] body > header h1 {
 }
 
 .comment {
-  border-left: 3px solid var(--border, rgba(127, 127, 127, 0.4));
+  /* The text's own colour, like the events page's boxes: looks' border
+     colours are often too faint to see (axist's dark one). Private, new
+     and announcements keep their own colours. */
+  border-left: 3px solid currentColor;
   padding-left: 0.75rem;
   margin-bottom: 1rem;
 }
@@ -758,7 +761,13 @@ html[data-fw="magick"] .event-card::after {
     margin-left: 1.5rem;
     padding-left: 0.75rem;
     border-left: 3px solid currentColor;
-    border-left-color: color-mix(in srgb, currentColor 25%, transparent);
+}
+/* A reply that's private or new keeps that colour. */
+.comment-reply.comment-private {
+    border-left-color: var(--accent-hover, #d4a72c);
+}
+.comment-reply.comment-new {
+    border-left-color: #3b6fb6;
 }
 .comment-reply-link {
     margin: 0.25rem 0 0;

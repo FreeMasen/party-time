@@ -399,9 +399,12 @@ html[data-fw="mvp"] body > header h1 {
 }
 
 /* Each party on the events page sits in its own bordered box, in every
-   look (NES.css draws its own thick frame). */
+   look (NES.css draws its own thick frame). The border is the text's own
+   colour, so it matches each look, light or dark: looks' own border
+   colours are often a muted grey that all but vanishes (axist's dark one
+   is #27272a on black). */
 .event-card:not(.nes-container) {
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.45));
+  border: 1px solid currentColor;
   border-radius: 6px;
   padding: 1rem 1.25rem;
   margin-bottom: 1.5rem;

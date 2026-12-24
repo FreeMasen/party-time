@@ -398,6 +398,21 @@ html[data-fw="mvp"] body > header h1 {
   margin-bottom: 2rem;
 }
 
+/* Each party on the events page sits in its own bordered box, in every
+   look (NES.css draws its own thick frame). */
+.event-card:not(.nes-container) {
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.45));
+  border-radius: 6px;
+  padding: 1rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+.event-card > :first-child {
+  margin-top: 0;
+}
+.event-card > :last-child {
+  margin-bottom: 0;
+}
+
 /* Separate the event page's description from the RSVP button above it. */
 .event-description {
   margin-top: 1.5rem;

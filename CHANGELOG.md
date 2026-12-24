@@ -67,6 +67,9 @@ bringing what, and the talk about each party, in one place.
 
 ## 0.1.0-rc6 (unreleased)
 
+- Each party on the events page (and past events) sits in its own
+  bordered box, in every look.
+
 - Delete your own comments, from "Edit or delete". The party's page offers
   Undo straight after. Others see a deleted comment only while it has
   replies that aren't deleted, as "Message deleted", so the replies keep

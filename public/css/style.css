@@ -406,6 +406,46 @@ html[data-fw="mvp"] body > header h1 {
   padding: 1rem 1.25rem;
   margin-bottom: 1.5rem;
 }
+/* magick.css is hand-lettered (Averia, Caveat), so its boxes look drawn
+   by hand too: two pencil strokes with uneven corners, each a hair off
+   straight, on pseudo-elements so the words themselves stay level. */
+html[data-fw="magick"] .event-card {
+  position: relative;
+  border: none;
+  border-radius: 0;
+  /* magick's rem is 10px: room inside the lines, and between boxes. */
+  padding: 2rem 2.4rem;
+  margin-bottom: 3rem;
+}
+html[data-fw="magick"] .event-card::before,
+html[data-fw="magick"] .event-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border: 2px solid var(--fg, currentColor);
+  border-radius: 255px 15px 225px 15px / 15px 225px 15px 255px;
+  transform: rotate(-0.4deg);
+}
+html[data-fw="magick"] .event-card::after {
+  border-width: 1px;
+  opacity: 0.5;
+  border-radius: 15px 225px 15px 255px / 255px 15px 225px 15px;
+  transform: rotate(0.5deg) translate(2px, -1px);
+}
+/* No two boxes drawn quite alike. */
+html[data-fw="magick"] .event-card:nth-of-type(2n)::before {
+  border-radius: 25px 225px 20px 255px / 225px 20px 255px 15px;
+  transform: rotate(0.35deg);
+}
+html[data-fw="magick"] .event-card:nth-of-type(2n)::after {
+  border-radius: 225px 25px 255px 20px / 20px 255px 15px 225px;
+  transform: rotate(-0.45deg) translate(-2px, 1px);
+}
+html[data-fw="magick"] .event-card:nth-of-type(3n)::before {
+  border-radius: 200px 30px 240px 20px / 25px 240px 20px 200px;
+  transform: rotate(-0.25deg) translate(1px, 0);
+}
 .event-card > :first-child {
   margin-top: 0;
 }

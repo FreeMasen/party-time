@@ -626,8 +626,12 @@ html[data-fw="mvp"] body > header h1 {
     align-items: center;
     gap: 0.5rem;
 }
-.comment-deleted-note button {
+.comment-deleted-note button[type="submit"] {
+    /* Small, beside the words: Pico makes form buttons full width. */
+    width: auto;
     margin: 0;
+    padding: 0.15rem 0.75rem;
+    font-size: 0.9em;
 }
 .comments-older summary {
     cursor: pointer;

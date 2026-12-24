@@ -68,8 +68,10 @@ bringing what, and the talk about each party, in one place.
 ## 0.1.0-rc6 (unreleased)
 
 - Delete your own comments, from "Edit or delete". The party's page offers
-  Undo straight after. A deleted comment with replies stays as "Message
-  deleted", so the replies keep their place; without replies it's gone.
+  Undo straight after. Others see a deleted comment only while it has
+  replies that aren't deleted, as "Message deleted", so the replies keep
+  their place; otherwise it's gone. Its author still sees it, struck
+  through, with Undo.
   Deleted comments leave feeds, digests, calendars and "new" counts, and
   `party-time comments` marks them.
 - Announcements sit among the comments, with an amber border, instead of in

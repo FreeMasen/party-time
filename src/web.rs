@@ -1795,8 +1795,12 @@ struct CommentView {
     new: bool,
     /// "Mar 3 at 2:05 PM" if its author edited it.
     edited: String,
-    /// Deleted by its author, but kept (without its words) for its replies.
+    /// Deleted by its author: shown to them (to undo), and to others only
+    /// as "Message deleted", for replies that aren't deleted.
     deleted: bool,
+    /// Deleted, and others see "Message deleted" in its place (it has
+    /// replies), rather than nothing.
+    others_see_placeholder: bool,
     /// For an announcement: the one before it, if any.
     previous_announcement: Option<i64>,
 }
@@ -1873,6 +1877,7 @@ impl CommentView {
             new: c.guest_id != viewer_id && !c.deleted && since.is_some_and(|s| c.created_at > s),
             announcement: c.announcement,
             deleted: c.deleted,
+            others_see_placeholder: false,
             previous_announcement: None,
             mine: c.guest_id == viewer_id,
             submitted: c
@@ -2570,17 +2575,29 @@ async fn event_page(
     });
     let description_html = render_markdown(&invite.event.description);
     let is_host = invite.is_host;
-    // A deleted comment is gone, unless replies still hang off it: then
-    // it keeps the thread's place, without its words.
+    // A deleted comment is gone, unless replies that aren't deleted still
+    // hang off it: then it keeps the thread's place, without its words.
+    // Its author still sees it, words and all, to undo it.
     let mut comments = comments;
-    let answered: std::collections::HashSet<i64> = comments
+    let live_replies: std::collections::HashSet<i64> = comments
         .iter()
         .filter(|c| !c.deleted)
         .filter_map(|c| c.parent_id)
         .collect();
-    comments.retain(|c| !c.deleted || (c.parent_id.is_none() && answered.contains(&c.id)));
+    let shown_replies: std::collections::HashSet<i64> = comments
+        .iter()
+        .filter(|c| !c.deleted || c.guest_id == guest_id)
+        .filter_map(|c| c.parent_id)
+        .collect();
+    comments.retain(|c| {
+        !c.deleted
+            || c.guest_id == guest_id
+            || (c.parent_id.is_none() && shown_replies.contains(&c.id))
+    });
     for c in comments.iter_mut().filter(|c| c.deleted) {
-        c.content.clear();
+        if c.guest_id != guest_id {
+            c.content.clear();
+        }
         c.announcement = false;
     }
     let whats_new = since.map(|since| {
@@ -2614,7 +2631,12 @@ async fn event_page(
     }
     let comments: Vec<CommentView> = threaded
         .into_iter()
-        .map(|c| CommentView::new(c, guest_id, &state.tz, since, &starters))
+        .map(|c| {
+            let placeholder = c.deleted && c.parent_id.is_none() && live_replies.contains(&c.id);
+            let mut v = CommentView::new(c, guest_id, &state.tz, since, &starters);
+            v.others_see_placeholder = placeholder;
+            v
+        })
         .collect();
     // Announcements sit among the comments, each linking to the one before
     // it; the top of the page jumps to the latest, or lists them all.

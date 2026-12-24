@@ -215,7 +215,15 @@
         <summary>Show {{ folded }} older {{ "comment" if folded == 1 else "comments" }}</summary>
     {% endif %}
     <div id="comment-{{ comment.id }}" class="comment{% if comment.reply %} comment-reply{% endif %}{% if comment.private %} comment-private{% endif %}{% if comment.announcement %} comment-announcement{% endif %}{% if comment.new %} comment-new{% endif %}{% if comment.deleted %} comment-deleted{% endif %}">
-        {% if comment.deleted %}
+        {% if comment.deleted and comment.mine %}
+        <form method="post" action="/events/{{ invite.id }}/comments/{{ comment.id }}/restore" class="comment-deleted-note">
+            <p class="comment-meta">{% if comment.reply %}<span class="comment-reply-mark">↳ </span>{% endif %}<strong>You deleted this</strong>
+                <span class="{{ cls.muted }}">· {% if comment.others_see_placeholder %}others see “Message deleted”, for its
+                replies{% else %}nobody else sees it{% endif %}</span>
+                <button type="submit" class="{{ cls.button_secondary or cls.button }}">Undo</button></p>
+        </form>
+        <p class="comment-content {{ cls.muted }}"><s>{{ comment.content }}</s></p>
+        {% elif comment.deleted %}
         <p class="comment-content {{ cls.muted }}"><em>Message deleted</em></p>
         {% else %}
         <p class="comment-meta">
@@ -236,7 +244,7 @@
         {% if comment.mine %}<p class="comment-edit-link"><a href="/events/{{ invite.id }}/comments/{{ comment.id }}/edit">Edit or delete</a></p>{% endif %}
         {% endif %}
         {#- One Reply per thread, after its last reply: replies answer the thread. -#}
-        {% if loop.last or not loop.nextitem.reply %}
+        {% if (loop.last or not loop.nextitem.reply) and not (comment.deleted and not comment.reply) %}
         <p class="comment-reply-link"><a href="/events/{{ invite.id }}?reply={{ comment.id }}#comment-form">Reply{% if comment.reply %} to this thread{% endif %}</a></p>
         {% endif %}
     </div>

@@ -67,6 +67,10 @@ bringing what, and the talk about each party, in one place.
 
 ## 0.1.0-rc6 (unreleased)
 
+- Reply opens its own box under the thread it answers, with the cursor
+  already in it, instead of turning the comment box at the top into a
+  reply. The comment box at the top stays as it was.
+
 - Each party on the events page (and past events) sits in its own
   bordered box, in every look, drawn in the look's text colour so it
   stands out as much as the words do (white on axist's dark). Comments'

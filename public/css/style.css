@@ -815,9 +815,19 @@ html[data-fw="mercury"] { --pt-new: var(--m-color-link); }
     margin: 0.25rem 0 0;
     font-size: 0.9em;
 }
-.replying-to {
+/* Reply's own box, under the thread it answers: indented like a reply,
+   its edge in the look's link colour, as where you're writing. */
+.reply-form {
+    margin: 0.5rem 0 1rem 1.5rem;
     padding: 0.5rem 0.75rem;
-    border-left: 3px solid color-mix(in srgb, currentColor 40%, transparent);
+    border-left: 3px solid var(--pt-new);
+}
+.reply-form .replying-to {
+    margin: 0 0 0.5rem;
+}
+.reply-form button[type="submit"] {
+    width: auto;
+    margin-right: 1rem;
 }
 
 /* The hosts' guest list folds away behind its counts. */

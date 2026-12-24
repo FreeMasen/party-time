@@ -1780,6 +1780,8 @@ struct CommentView {
     id: i64,
     /// A reply, shown under the comment that starts its thread.
     reply: bool,
+    /// The comment that starts its thread (its own id, if it does).
+    thread: i64,
     /// For private comments: who besides the hosts can see it ("you", or
     /// the name of whoever started the thread).
     private_with: String,
@@ -1869,6 +1871,7 @@ impl CommentView {
             id: c.id,
             edited,
             reply: c.parent_id.is_some(),
+            thread: c.parent_id.unwrap_or(c.id),
             private_with: if starter == viewer_id {
                 "you".to_string()
             } else {
@@ -2673,7 +2676,7 @@ async fn event_page(
         0
     };
     let shown = comments.len() - folded;
-    // "Reply" on a comment: the comment form answers its thread.
+    // "Reply" on a comment: a box to answer its thread opens under it.
     let replying_to = q.reply.and_then(|id| {
         let c = comments.iter().find(|c| c.id == id)?;
         let root = if c.reply {

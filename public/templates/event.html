@@ -173,18 +173,6 @@
     <h2>Comments</h2>
     {#- Newest first, so the box to write in is at the top. -#}
     <form method="post" action="/events/{{ invite.id }}/comments" id="comment-form">
-        {% if replying_to %}
-        <input type="hidden" name="parent" value="{{ replying_to.id }}" />
-        <p class="replying-to">Replying in {{ replying_to.author }}'s thread: “{{ replying_to.excerpt }}”
-            {%- if replying_to.private %}<br /><small>Private, like the comment you're answering: only
-            {{ replying_to.private_with }} and the hosts will see it.</small>{% endif %}
-            <a href="/events/{{ invite.id }}#comments">Cancel</a></p>
-        <label>
-            Your reply
-            <textarea name="content" class="{{ cls.textarea }}" required></textarea>
-        </label>
-        <button type="submit" class="{{ cls.button }}">Post reply</button>
-        {% else %}
         <label>
             Add a comment
             <textarea name="content" class="{{ cls.textarea }}" required></textarea>
@@ -201,7 +189,6 @@
         </label>
         {% endif %}
         <button type="submit" class="{{ cls.button }}">Post comment</button>
-        {% endif %}
     </form>
     {% if deleted %}
     <form method="post" action="/events/{{ invite.id }}/comments/{{ deleted }}/restore" class="comment-deleted-note" role="status">
@@ -245,7 +232,23 @@
         {% endif %}
         {#- One Reply per thread, after its last reply: replies answer the thread. -#}
         {% if (loop.last or not loop.nextitem.reply) and not (comment.deleted and not comment.reply) %}
-        <p class="comment-reply-link"><a href="/events/{{ invite.id }}?reply={{ comment.id }}#comment-form">Reply{% if comment.reply %} to this thread{% endif %}</a></p>
+        {% if replying_to and replying_to.id == comment.thread %}
+        {#- Reply opens its own box here, under the thread it answers. -#}
+        <form method="post" action="/events/{{ invite.id }}/comments" id="reply-form" class="reply-form">
+            <input type="hidden" name="parent" value="{{ replying_to.id }}" />
+            <p class="replying-to">Replying in {{ replying_to.author }}'s thread
+                {%- if replying_to.private %}<br /><small>Private, like the comment you're answering: only
+                {{ replying_to.private_with }} and the hosts will see it.</small>{% endif %}</p>
+            <label>
+                Your reply
+                <textarea name="content" class="{{ cls.textarea }}" required autofocus></textarea>
+            </label>
+            <button type="submit" class="{{ cls.button }}">Post reply</button>
+            <a href="/events/{{ invite.id }}#comment-{{ comment.id }}">Cancel</a>
+        </form>
+        {% else %}
+        <p class="comment-reply-link"><a href="/events/{{ invite.id }}?reply={{ comment.id }}#reply-form">Reply{% if comment.reply %} to this thread{% endif %}</a></p>
+        {% endif %}
         {% endif %}
     </div>
     {% else %}
@@ -272,6 +275,11 @@
         };
         addEventListener("hashchange", reveal);
         reveal();
+        // Reply's box: ready to type in, even when it was folded away. After
+        // load, as the browser drops focus when it scrolls to the #reply-form.
+        addEventListener("load", () => setTimeout(() => {
+            document.querySelector("#reply-form textarea")?.focus({ preventScroll: true });
+        }));
     })();
 </script>
 {% endblock %}

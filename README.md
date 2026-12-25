@@ -8,19 +8,6 @@ A self-hosted party planning and invitation platform.
 
 The app supports authorizing guests from something as simple as invite links to passwords and passkeys
 
-### Email
-
-If you have a way to send email, the app can be configured to use SMTP with or without TLS to send emails
-to guests and hosts.
-
-Guest have a fine grained control of the emails they recieve.
-
-### Web Push
-
-An admin can choose to enable WebPush to allow users to get push notifications for updates.
-
-Guest have a fine grained control of the notifications they recieve.
-
 ### Flexible hosting and invites
 
 Admins can enable guests to host their own events from the site. There is also an option to allow
@@ -44,6 +31,19 @@ to call when arriving.
 
 Multiple styles are provided out of the box, an admin can choose from a handuful of styles and
 it supports any CDN hosted "classless" stylesheets.
+
+### Subscriptions
+
+The service offers a handful of methods for guests to subscript
+
+- RSS: A unique RSS feed that will include all comments and invitations
+- iCal: A unique .ics url that will include all of the invitations
+- Email: If the service is configured with outgoing email enabled
+- Web Push: If the service is configured with web push enabled
+
+For both the email and push notifications, guests have per-category control to enable/disable
+notifications.
+
 
 ## Installing
 

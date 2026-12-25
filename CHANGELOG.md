@@ -82,6 +82,9 @@ bringing what, and the talk about each party, in one place.
   `push new-key` replaces the key they're signed with (say, after a
   snapshot got out). Every browser's notifications stop until its guest
   next opens "Your link and settings", which renews them without asking.
+- `party-time push test --guest ID` sends a test notification to each
+  browser that guest has them on in and says how each went, forgetting
+  any that had turned them off.
 - `snapshot` saves its file readable only by you: it holds every guest's
   link and sign-ins, and the key browser notifications are signed with.
 - Announcements by email are their own choice now, apart from changes

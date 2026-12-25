@@ -12,7 +12,7 @@ use party::{
         ChangeNote, CommentRow, CssInfo, EmailTest, EmailTestResult, EventChangeResult,
         EventCreation, GuestEdit, GuestLink, GuestSummary, HostChangeBody, HostRequests,
         ImportGuests, ImportedRow, InviteResult, MergeRequest, MergeResult, NewEvent, NewGuest,
-        NewInvite, PushInfo, RsvpRow, SetCss,
+        NewInvite, PushInfo, PushTest, PushTestResult, RsvpRow, SetCss,
     },
     client::AdminClient,
     data::{self, Event},
@@ -147,7 +147,7 @@ enum Command {
     #[command(subcommand)]
     Css(CssCommand),
     /// Browser notifications (PARTY_PUSH): how many browsers have them on,
-    /// or a new key for them.
+    /// a test one, or a new key for them.
     #[command(subcommand)]
     Push(PushCommand),
     /// Add or remove an event's hosts.
@@ -345,6 +345,13 @@ enum PushCommand {
     /// notifications stop until its guest next opens "Your link and
     /// settings", which renews them without asking again.
     NewKey,
+    /// Send a test notification to every browser a guest has them on in,
+    /// and say how each went.
+    Test {
+        /// Guest ID, from `guest list`.
+        #[arg(long)]
+        guest: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1026,6 +1033,28 @@ fn run_admin_command(command: Command, client: AdminClient) -> anyhow::Result<()
                 println!(
                     "(Browser notifications are off: PARTY_PUSH. The key is kept for when they're on.)"
                 );
+            }
+        }
+        Command::Push(PushCommand::Test { guest }) => {
+            let r: PushTestResult = client.post("/push/test", &PushTest { guest })?;
+            let name = &r.name;
+            match r.delivered {
+                0 => {}
+                1 => println!("Sent a test notification to {name}'s browser."),
+                n => println!("Sent a test notification to {n} of {name}'s browsers."),
+            }
+            match r.gone {
+                0 => {}
+                1 => println!("One browser had turned them off or expired; it's forgotten now."),
+                n => {
+                    println!("{n} browsers had turned them off or expired; they're forgotten now.")
+                }
+            }
+            for e in &r.failed {
+                println!("Couldn't reach a browser: {e}");
+            }
+            if r.delivered == 0 {
+                anyhow::bail!("no browser of {name}'s took the test notification");
             }
         }
         Command::Host(HostCommand::Add { event, guest }) => {

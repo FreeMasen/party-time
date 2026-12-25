@@ -101,7 +101,7 @@ allow for updating configuration, fetching data, and creating a backup.
                with sensible defaults, then installs with sudo. Rerun it to upgrade or change the answers
   serve        Run the web server and the local admin API
   css          Show or change the site's CSS framework. Takes effect immediately
-  push         Browser notifications (PARTY_PUSH): how many browsers have them on, or a new key for them
+  push         Browser notifications (PARTY_PUSH): how many browsers have them on, a test one, or a new key for them
   host         Add or remove an event's hosts
   event        Manage events
   guest        Manage guests

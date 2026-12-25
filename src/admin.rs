@@ -16,7 +16,7 @@ use axum_extra::{
 use jiff::civil::DateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::{data, state::AppState};
+use crate::{data, push, state::AppState};
 
 // ---- request / response bodies, shared with the CLI client ----
 
@@ -71,6 +71,23 @@ pub struct PushInfo {
     /// After `new-key`: how many subscriptions the old key took with it.
     #[serde(default)]
     pub dropped: Option<usize>,
+}
+
+/// Body of `POST /push/test`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PushTest {
+    pub guest: i64,
+}
+
+/// What happened to each of the guest's browsers.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PushTestResult {
+    pub name: String,
+    pub delivered: usize,
+    /// Unsubscribed or expired: forgotten now.
+    pub gone: usize,
+    /// The push service's refusals, one per browser.
+    pub failed: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -297,6 +314,7 @@ pub fn router(state: AppState) -> Router {
         .route("/css", get(get_css).post(set_css))
         .route("/push", get(get_push))
         .route("/push/new-key", post(new_push_key))
+        .route("/push/test", post(push_test))
         .route("/snapshot", post(snapshot))
         .route("/events/{id}/hosts", post(add_host))
         .route("/events/{id}/hosts/remove", post(remove_host))
@@ -787,6 +805,67 @@ async fn new_push_key(State(state): State<AppState>) -> Result<Json<PushInfo>, A
     let dropped = state.new_push_key().await?;
     tracing::info!("new key for browser notifications; dropped {dropped} subscriptions");
     Ok(Json(push_info(&state, Some(dropped)).await?))
+}
+
+/// Sends a test notification to every browser a guest has them on in, and
+/// waits to say how each went.
+async fn push_test(
+    State(state): State<AppState>,
+    Json(req): Json<PushTest>,
+) -> Result<Json<PushTestResult>, ApiError> {
+    let Some(vapid) = state.push() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "browser notifications are off; turn them on with `sudo party-time init` (or PARTY_PUSH in party-time.env) and restart",
+        ));
+    };
+    let id = req.guest;
+    let Some(guest) = state.db(move |c| data::get_guest(c, id)).await? else {
+        return Err(ApiError::not_found(format!("no guest with id {id}")));
+    };
+    let subs = state
+        .db(move |c| data::push_subscriptions(c, &[id]))
+        .await?;
+    if subs.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} has no browser with notifications on (they turn them on in \"Your link and settings\")",
+                guest.name
+            ),
+        ));
+    }
+    let site = state.site_name();
+    let msg = push::Message::new(
+        format!("Test from {site}"),
+        "If you can see this, browser notifications work.",
+        "/me".to_string(),
+        "test".to_string(),
+    );
+    let mut result = PushTestResult {
+        name: guest.name,
+        delivered: 0,
+        gone: 0,
+        failed: Vec::new(),
+    };
+    for (_, sub) in subs {
+        let (vapid, msg) = (vapid.clone(), msg.clone());
+        let endpoint = sub.endpoint.clone();
+        let sent = tokio::task::spawn_blocking(move || push::send(&vapid, &sub, &msg))
+            .await
+            .map_err(anyhow::Error::from)?;
+        match sent {
+            Ok(push::Sent::Delivered) => result.delivered += 1,
+            Ok(push::Sent::Gone) => {
+                result.gone += 1;
+                state
+                    .db(move |c| data::delete_push_subscription(c, &endpoint, None))
+                    .await?;
+            }
+            Err(e) => result.failed.push(format!("{e:#}")),
+        }
+    }
+    Ok(Json(result))
 }
 
 async fn add_host(

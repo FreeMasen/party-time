@@ -169,7 +169,8 @@ pub fn send(vapid: &Vapid, sub: &Subscription, msg: &Message) -> anyhow::Result<
     let auth = from_b64url(&sub.auth).context("bad browser secret")?;
     let body = encrypt(&ua_public, &auth, serde_json::to_string(msg)?.as_bytes())?;
     let now = jiff::Timestamp::now().as_second().max(0) as u64;
-    let resp = agent()
+    tracing::debug!("Sending notification to {}", sub.endpoint);
+    let mut resp = agent()
         .post(&sub.endpoint)
         .header("TTL", TTL_SECS.to_string())
         .header("Content-Encoding", "aes128gcm")
@@ -178,9 +179,19 @@ pub fn send(vapid: &Vapid, sub: &Subscription, msg: &Message) -> anyhow::Result<
         .header("Authorization", vapid.authorization(&sub.endpoint, now)?)
         .send(&body[..])?;
     match resp.status().as_u16() {
-        200..=299 => Ok(Sent::Delivered),
-        404 | 410 => Ok(Sent::Gone),
-        code => bail!("the push service said {code}"),
+        200..=299 => {
+            tracing::debug!("Successfully sent subscrption request: {}", resp.status());
+            Ok(Sent::Delivered)
+        },
+        404 | 410 => {
+            tracing::warn!("Failed to send subscription request to {}: {}", sub.endpoint, resp.status());
+            Ok(Sent::Gone)
+        },
+        code => {
+            let b = resp.body_mut();
+            tracing::warn!("Unknown response status from subscription request: {code}\n{}", b.read_to_string().unwrap_or_default());
+            bail!("the push service said {code}")
+        },
     }
 }
 

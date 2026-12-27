@@ -5,18 +5,14 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use deadpool_r2d2::Pool;
-use duckdb::{Config, Connection, DuckdbConnectionManager};
+use duckdb::Connection;
 use jiff::{SignedDuration, ZonedDateTime, civil::DateTime, tz::TimeZone};
 
-use crate::{css::CssChoice, data};
-
-type DuckManager = deadpool_r2d2::Manager<DuckdbConnectionManager>;
-type DuckPool = deadpool_r2d2::Pool<DuckManager>;
+use crate::{css::CssChoice, data, platform::Db};
 
 #[derive(Clone)]
 pub struct AppState {
-    db: DuckPool,
+    db: Db,
     db_path: PathBuf,
     /// Every database call holds this shared; `snapshot` holds it exclusively
     /// so no write is in flight while it checkpoints and reads the file.
@@ -69,9 +65,7 @@ impl AppState {
         tz: TimeZone,
         rsvp_grace: SignedDuration,
     ) -> anyhow::Result<Self> {
-        let mgr = DuckdbConnectionManager::file_with_flags(db_path.as_ref(), Config::default())?;
-        let mgr = DuckManager::new(mgr, deadpool_r2d2::Runtime::Tokio1);
-        let db = Pool::builder(mgr).build()?;
+        let db = Db::open(db_path.as_ref())?;
         let mut templates = templates;
         // Shown in every page's footer.
         templates.add_global("version", env!("CARGO_PKG_VERSION"));
@@ -272,10 +266,7 @@ impl AppState {
         F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = self.db.get().await?;
-        conn.interact(f)
-            .await
-            .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
+        self.db.run(f).await
     }
 
     /// A consistent backup of the database file as a `.tar.xz`.

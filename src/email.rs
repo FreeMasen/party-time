@@ -11,8 +11,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use lettre::{
-    AsyncFileTransport, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    AsyncFileTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, header::ContentType},
+};
+// SMTP needs sockets, which the browser-only demo doesn't have.
+#[cfg(not(browser))]
+use lettre::{
+    AsyncSmtpTransport,
     transport::smtp::{
         authentication::Credentials,
         client::{Tls, TlsParameters},
@@ -122,6 +127,7 @@ impl std::fmt::Debug for Mailer {
 }
 
 enum Inner {
+    #[cfg(not(browser))]
     Smtp(AsyncSmtpTransport<Tokio1Executor>),
     File(AsyncFileTransport<Tokio1Executor>),
 }
@@ -163,6 +169,9 @@ impl EmailConfig {
                 let description = format!("files in {}", dir.display());
                 (Inner::File(AsyncFileTransport::new(dir)), description)
             }
+            #[cfg(browser)]
+            Transport::Smtp => bail!("the browser demo can't send email over SMTP"),
+            #[cfg(not(browser))]
             Transport::Smtp => {
                 let host = empty(&self.smtp_host)
                     .context("PARTY_SMTP_HOST is needed for PARTY_EMAIL=smtp")?;
@@ -230,6 +239,7 @@ impl Mailer {
         }
         let message = message.header(ContentType::TEXT_PLAIN).body(body)?;
         match &self.inner {
+            #[cfg(not(browser))]
             Inner::Smtp(t) => {
                 t.send(message).await.context("sending email")?;
             }
@@ -242,6 +252,7 @@ impl Mailer {
 
     /// Connects (and logs in) without sending, to check the settings.
     pub async fn check(&self) -> anyhow::Result<()> {
+        #[cfg(not(browser))]
         if let Inner::Smtp(t) = &self.inner
             && !t
                 .test_connection()
@@ -254,7 +265,8 @@ impl Mailer {
     }
 }
 
-#[cfg(test)]
+// Tests what the browser demo leaves out.
+#[cfg(all(test, not(browser)))]
 mod tests {
     use super::*;
 

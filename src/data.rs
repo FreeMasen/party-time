@@ -321,6 +321,10 @@ CREATE TABLE IF NOT EXISTS passkey_challenges (
 ";
 
 pub fn init(c: &mut Connection) -> anyhow::Result<()> {
+    // Only does anything in the browser demo. Too late for `c` itself
+    // (registering only reaches databases opened after it; demo::start does
+    // it first), but covers every later one.
+    crate::platform::register_duckdb_extensions();
     c.execute_batch(SCHEMA)?;
     migrate_notes_to_comments(c)?;
     backfill_feed_columns(c)?;
@@ -6890,7 +6894,8 @@ pub fn delete_passkey(c: &Connection, guest_id: i64, id: i64) -> anyhow::Result<
     )? == 1)
 }
 
-#[cfg(test)]
+// Uses passkey.rs's test device, which the browser demo leaves out.
+#[cfg(all(test, not(browser)))]
 mod passkey_tests {
     use super::*;
     use crate::passkey::{RelyingParty, tests::Device, verify_assertion, verify_registration};

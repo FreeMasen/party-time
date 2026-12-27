@@ -1,0 +1,33 @@
+{#- The browser-only demo's front page (src/demo.rs): who to visit as. -#}
+{% extends "base.html" %}
+
+{% block title %}Try Party Time{% endblock %}
+
+{% block header %}<h1>Try Party Time</h1>{% endblock %}
+
+{% block content %}
+<p>
+    This is the whole site running in your browser: nothing you do here leaves
+    it, and nobody else sees it. Pick someone to be. You can come back here to
+    switch at any time.
+</p>
+{% if current %}<p>You're visiting as <strong>{{ current }}</strong>.</p>{% endif %}
+<ul>
+    {% for p in people %}
+    <li>
+        <a href="{{ p.link }}">{{ p.name }}</a>
+        {%- if p.host %}: hosts the parties and can invite people{% elif p.can_host %}: a guest who can plan parties too{% else %}: a guest{% endif %}
+        {%- if p.current %} (you){% endif %}
+    </li>
+    {% endfor %}
+</ul>
+<p><a href="/events">Go to the parties</a></p>
+<form method="post" action="/demo/reset">
+    <button type="submit" class="{{ cls.button_secondary }}">Start over</button>
+    <small>Puts the demo back the way it started.</small>
+</form>
+<p><small>
+    Email and browser notifications are off in the demo, since there's no
+    server to send them.
+</small></p>
+{% endblock %}

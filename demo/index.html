@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Try Party Time</title>
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/water.css" />
+    </head>
+    <body>
+        <h1>Try Party Time</h1>
+        <p id="status">Starting the demo. The first visit downloads about 7&nbsp;MB, so give it a moment&hellip;</p>
+        <noscript><p>The demo runs in your browser, so it needs JavaScript.</p></noscript>
+        <script>
+            // Served as both index.html and 404.html: GitHub Pages answers any
+            // page it doesn't have with 404.html, so a visitor who arrives at
+            // a deep link before the demo is installed lands here too. Once
+            // the service worker (demo-worker.js) is in charge, it answers
+            // every page, so this reloads into the demo.
+            const BASE = "__BASE__"; // filled in by demo/build.sh
+            const status = document.getElementById("status");
+            (async () => {
+                // Browsers only allow service workers on https:// pages and
+                // localhost; plain http on any other address (a LAN IP, say)
+                // isn't a "secure context".
+                if (!window.isSecureContext) {
+                    status.textContent =
+                        "The demo needs a secure page: open it over https://, or at localhost on the machine serving it.";
+                    return;
+                }
+                if (!("serviceWorker" in navigator)) {
+                    status.textContent =
+                        "This browser can't run the demo (it needs service workers, and a private window may turn them off).";
+                    return;
+                }
+                // Served at another path than it was built for, the worker's
+                // address is a 404 page, which browsers refuse with a
+                // confusing "insecure" error. Say what's wrong instead.
+                const worker = await fetch(`${BASE}/demo-worker.js`, { method: "HEAD" });
+                if (!worker.ok || !/javascript/.test(worker.headers.get("content-type") ?? "")) {
+                    status.textContent =
+                        `This copy of the demo was built to be served at "${BASE}/", but it's being served somewhere else. ` +
+                        `Serve it there, or rebuild it for this path with demo/build.sh.`;
+                    return;
+                }
+                await navigator.serviceWorker.register(`${BASE}/demo-worker.js`, { scope: `${BASE}/` });
+                await navigator.serviceWorker.ready;
+                const here = location.pathname;
+                const front = here === BASE || here === `${BASE}/` || here === `${BASE}/index.html`;
+                location.replace(front ? `${BASE}/demo` : location.href);
+            })().catch((e) => {
+                status.textContent = `The demo couldn't start: ${e}`;
+            });
+        </script>
+    </body>
+</html>

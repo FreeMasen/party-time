@@ -1,0 +1,61 @@
+# The browser-only demo (demo/, src/demo.rs): builds the site to WebAssembly
+# and publishes it with GitHub Pages at https://<owner>.github.io/<repo>/.
+# Needs Settings > Pages > Source set to "GitHub Actions".
+name: Demo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push replaces one still building.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-emscripten
+          rustup default stable
+
+      # The version demo/build.sh was tested with.
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 7.0.5
+
+      # DuckDB is compiled in (for WebAssembly here), which dominates a cold
+      # build; cache it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: demo
+
+      - name: Build
+        run: demo/build.sh "/${{ github.event.repository.name }}" _site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

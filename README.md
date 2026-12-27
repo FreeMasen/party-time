@@ -51,7 +51,7 @@ Currently, installing is only supported on linux sytems and will create a system
 
 ```shellsession
 # -L will follow redirects to the actual location
-curl -L https://github.com/FreeMasen/party-time/releases/download/v0.1.0-rc6/party-x86_64-unknown-linux-gnu.tar.xz \
+curl -L https://github.com/FreeMasen/party-time/releases/download/v0.1.0/party-x86_64-unknown-linux-gnu.tar.xz \
  -o party-time.tar.xz
 tar -xf ./party-time.tar.xz
 # This will request elevated permissions and prompt you for the initial configuration

@@ -1,0 +1,20 @@
+# Settings for the browser-only demo build (`wasm32-unknown-emscripten`).
+# They apply only to that target; native builds are unaffected.
+[target.wasm32-unknown-emscripten]
+rustflags = [
+    # DuckDB is C++ and throws; Rust and C++ must agree on exceptions.
+    "-C", "link-arg=-fwasm-exceptions",
+    "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
+    # Emscripten's default stack is 64 KiB; Rust code expects megabytes
+    # (template rendering and DuckDB recurse deeply).
+    "-C", "link-arg=-sSTACK_SIZE=5MB",
+    # Link libc++ (DuckDB needs it).
+    "-C", "link-arg=-sDEFAULT_TO_CXX",
+    # rustc passes -sWASM_BIGINT, which emcc now warns is deprecated.
+    "-C", "link-arg=-Wno-deprecated",
+]
+
+[env]
+# DUCKDB_NO_THREADS: the browser build has no threads (as in DuckDB's own WASM build).
+CXXFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions -DDUCKDB_NO_THREADS"
+CFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions -DDUCKDB_NO_THREADS"

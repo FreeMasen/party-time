@@ -460,7 +460,8 @@ pub fn from_b64url(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
+// Tests what the browser demo leaves out (it has no RNG for ring).
+#[cfg(all(test, not(browser)))]
 pub(crate) mod tests {
     //! A software authenticator, like the study harness's, to test against.
     use super::*;

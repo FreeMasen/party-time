@@ -2,7 +2,7 @@
 //! their invite link; visiting the link stores it in an HttpOnly cookie.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use axum::{
     Json, Router,
@@ -122,7 +122,10 @@ pub fn router(state: AppState) -> Router {
 
 /// Looks up the guest from their cookie. `None` means no cookie or a token
 /// that no longer exists (e.g. the link was rotated).
-async fn current_guest(state: &AppState, jar: &CookieJar) -> Result<Option<data::Guest>, WebError> {
+pub(crate) async fn current_guest(
+    state: &AppState,
+    jar: &CookieJar,
+) -> Result<Option<data::Guest>, WebError> {
     let Some(token) = jar.get(GUEST_COOKIE).map(|c| c.value().to_string()) else {
         return Ok(None);
     };
@@ -358,10 +361,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
         parts: &mut axum::http::request::Parts,
         _: &S,
     ) -> Result<Self, Self::Rejection> {
-        let peer = parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip());
+        let peer = crate::platform::peer_ip(parts);
         let forwarded = || -> Option<IpAddr> {
             parts
                 .headers
@@ -1066,7 +1066,7 @@ async fn password_sign_in(
         login.as_ref().and_then(|l| l.hash.clone()),
     );
     let ok =
-        tokio::task::spawn_blocking(move || crate::password::verify(&password, stored.as_deref()))
+        crate::platform::blocking(move || crate::password::verify(&password, stored.as_deref()))
             .await
             .unwrap_or(false);
     let Some(login) = login.filter(|l| l.hash.is_some()) else {
@@ -1155,9 +1155,7 @@ async fn me_password(
         return render_me(&state, &guest, None, Some(problem)).await;
     }
     let password = form.password;
-    let hash = tokio::task::spawn_blocking(move || crate::password::hash(&password))
-        .await
-        .map_err(|e| anyhow::anyhow!("hashing thread: {e}"))??;
+    let hash = crate::platform::blocking(move || crate::password::hash(&password)).await??;
     state
         .db(move |c| data::set_password(c, guest_id, Some(&hash)))
         .await?;
@@ -4630,7 +4628,11 @@ async fn add_comment(
 }
 
 /// Renders a full page or fragment template to an HTML response.
-fn render(state: &AppState, template: &str, ctx: minijinja::Value) -> Result<Response, WebError> {
+pub(crate) fn render(
+    state: &AppState,
+    template: &str,
+    ctx: minijinja::Value,
+) -> Result<Response, WebError> {
     let html = state
         .templates
         .get_template(template)?
